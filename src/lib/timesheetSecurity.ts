@@ -611,66 +611,38 @@ export async function verifyTimesheetPasscode(
     }
   }
 
-  // 2. Remote Edge Function Verification
-  // 2a. Attempt branch-specific verification via edge function
+  // 2. The server is the judge: it knows every saved passcode (store and master) and the current mode.
+  //    It also answers "verified" when protection is switched off or no passcode exists at all.
+  let serverAnswered = false;
   try {
-    const { data: branchRes } = await supabase.functions.invoke('resend-2fa', {
+    const { data: res, error } = await supabase.functions.invoke('resend-2fa', {
       body: {
         action: 'verify_timesheet_passcode',
         passcode: cleanInput,
         branchId: branchId || undefined,
       },
     });
-
-    if (branchRes?.verified) {
-      setTimesheetSessionVerified();
+    if (!error && res) {
+      serverAnswered = true;
+      if (res.verified) {
+        setTimesheetSessionVerified();
+        return { success: true, verified: true, message: res.message || 'Passcode verified successfully' };
+      }
       return {
-        success: true,
-        verified: true,
-        message: branchRes.message || 'Passcode verified successfully',
+        success: false,
+        verified: false,
+        error: res.error || 'Incorrect passcode. Please enter the valid authorization passcode provided by Super Admin for this branch.',
       };
     }
   } catch {}
 
-  // 2b. Attempt Universal / Global Master Passcode verification on the server
-  // If branchId is supplied and failed branch verification, verify against the universal server passcode directly
-  try {
-    const { data: globalRes } = await supabase.functions.invoke('resend-2fa', {
-      body: {
-        action: 'verify_timesheet_passcode',
-        passcode: cleanInput,
-        // Omit branchId to verify against the global default passcode directly
-      },
-    });
-
-    if (globalRes?.verified) {
-      setTimesheetSessionVerified();
-      return {
-        success: true,
-        verified: true,
-        message: globalRes.message || 'Authorized by universal master passcode',
-      };
-    }
-  } catch {}
-
-  // A passcode only unlocks the branch it belongs to (or the Super Admin master passcode,
-  // which the server checks above). Other branches' passcodes are never tried.
-
-  // 3. Fallback check: if disabled or not configured
-  const mode = getTimesheetVerificationModeSync();
-  if (mode === 'disabled') {
-    setTimesheetSessionVerified();
-    return { success: true, verified: true, message: 'Verification disabled' };
-  }
-  if (mode === 'passcode' && !isTimesheetPasscodeConfiguredSync(branchId)) {
-    setTimesheetSessionVerified();
-    return { success: true, verified: true, message: 'No passcode configured. Normal access granted.' };
-  }
-
+  // No answer from the server: never unlock on a guess.
   return {
     success: false,
     verified: false,
-    error: 'Incorrect passcode. Please enter the valid authorization passcode provided by Super Admin for this branch.',
+    error: serverAnswered
+      ? 'Incorrect passcode. Please enter the valid authorization passcode provided by Super Admin for this branch.'
+      : 'Could not check the passcode right now. Check your connection and try again.',
   };
 }
 

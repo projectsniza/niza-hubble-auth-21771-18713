@@ -762,53 +762,56 @@ serve(async (req) => {
         );
       }
 
-      // 2. Fetch stored passcode configuration
-      const { data: passcodeData } = await supabaseAdmin
+      // 2. Read every place a passcode can be stored. The settings screen saves store passcodes as
+      //    plain text (timesheet_branch_passcodes_config, and inside timesheet_passcode_config.branches),
+      //    older saves used a hash or an encrypted copy, and the master passcode has its own row.
+      //    Before, a store passcode saved as plain text was not recognised, the store was treated as
+      //    having "no passcode", and ANY password unlocked it.
+      const { data: secretRows } = await supabaseAdmin
         .from("message_settings")
-        .select("setting_value")
-        .eq("setting_key", "timesheet_passcode_config")
-        .maybeSingle();
+        .select("setting_key, setting_value")
+        .in("setting_key", ["timesheet_passcode_config", "timesheet_master_passcode", "timesheet_branch_passcodes_config"]);
+      const settingOf = (key: string): any => {
+        const v = (secretRows || []).find((r: any) => r.setting_key === key)?.setting_value;
+        return v && typeof v === "object" ? v : {};
+      };
+      const legacyConfig = settingOf("timesheet_passcode_config");
+      const masterRow = settingOf("timesheet_master_passcode");
+      const branchRows = settingOf("timesheet_branch_passcodes_config");
 
-      let isGlobalPasscodeSet = false;
-      let globalStoredHash = "";
-      let globalRawEncrypted = "";
-      let branchConfigs: Record<string, any> = {};
+      type Secret = { hash: string; encrypted: string; plain: string };
+      const usable = (s: Secret) => Boolean(s.hash || s.encrypted || s.plain);
 
-      if (passcodeData?.setting_value) {
-        const pv = passcodeData.setting_value;
-        if (typeof pv === "object" && pv !== null) {
-          isGlobalPasscodeSet = Boolean((pv as any).is_set);
-          globalStoredHash = (pv as any).hash || "";
-          globalRawEncrypted = (pv as any).encrypted || "";
-          if ((pv as any).branches && typeof (pv as any).branches === "object") {
-            branchConfigs = (pv as any).branches;
-          }
+      const globalSecret: Secret = {
+        hash: legacyConfig.is_set ? String(legacyConfig.hash || "") : "",
+        encrypted: legacyConfig.is_set ? String(legacyConfig.encrypted || "") : "",
+        plain: masterRow.is_set !== false && masterRow.passcode_plain ? String(masterRow.passcode_plain).trim() : "",
+      };
+
+      const legacyBranch = branchId && legacyConfig.branches ? legacyConfig.branches[branchId] : null;
+      const rowBranch = branchId ? branchRows[branchId] : null;
+      const branchMarkedSet = Boolean((legacyBranch && legacyBranch.is_set) || (rowBranch && rowBranch.is_set));
+      const branchSecret: Secret = {
+        hash: legacyBranch?.is_set ? String(legacyBranch.hash || "") : "",
+        encrypted: legacyBranch?.is_set ? String(legacyBranch.encrypted || "") : "",
+        plain: String(
+          (rowBranch?.is_set && rowBranch.passcode_plain) || (legacyBranch?.is_set && legacyBranch.passcode_plain) || "",
+        ).trim(),
+      };
+
+      // Nothing set anywhere: normal access, as before.
+      if (!usable(branchSecret) && !usable(globalSecret)) {
+        if (branchMarkedSet) {
+          // The store is marked as protected but its passcode cannot be read: never open it.
+          return new Response(
+            JSON.stringify({
+              success: false,
+              verified: false,
+              error: "This store's passcode needs to be set again by the Super Admin.",
+            }),
+            { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
+          );
         }
-      }
-
-      // Check if this specific branch has its own passcode
-      const specificBranchConfig = branchId && branchConfigs[branchId] ? branchConfigs[branchId] : null;
-      const isBranchPasscodeSet = Boolean(specificBranchConfig?.is_set);
-
-      // Determine active target hash / encrypted passcode:
-      // If branch has unique passcode -> use branch passcode.
-      // Else -> fallback to global default passcode.
-      let targetHash = "";
-      let targetEncrypted = "";
-      let hasConfiguredPasscode = false;
-
-      if (isBranchPasscodeSet && specificBranchConfig) {
-        targetHash = specificBranchConfig.hash || "";
-        targetEncrypted = specificBranchConfig.encrypted || "";
-        hasConfiguredPasscode = Boolean(targetHash || targetEncrypted);
-      } else if (isGlobalPasscodeSet && (globalStoredHash || globalRawEncrypted)) {
-        targetHash = globalStoredHash;
-        targetEncrypted = globalRawEncrypted;
-        hasConfiguredPasscode = true;
-      }
-
-      // UNTIL A PASSCODE IS CONFIGURED, GRANT NORMAL DIRECT ACCESS
-      if (!hasConfiguredPasscode) {
         return new Response(
           JSON.stringify({
             success: true,
@@ -816,52 +819,32 @@ serve(async (req) => {
             isDefaultDirectAccess: true,
             message: "No passcode configured for this branch. Normal access granted.",
           }),
-          {
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-            status: 200,
-          }
+          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
         );
       }
 
       const cleanInput = String(passcode).trim();
       if (!cleanInput) {
         return new Response(
-          JSON.stringify({
-            success: false,
-            verified: false,
-            error: "Please enter the passcode",
-          }),
-          {
-            headers: { ...corsHeaders, "Content-Type": "application/json" },
-            status: 200,
-          }
+          JSON.stringify({ success: false, verified: false, error: "Please enter the passcode" }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" }, status: 200 },
         );
       }
 
       const salt = "niza-ts-salt-2026";
       const inputHash = await sha256Hex(`${cleanInput}:${salt}`);
-
-      let isMatch = false;
-      if (targetHash && inputHash === targetHash) {
-        isMatch = true;
-      } else if (targetEncrypted) {
-        const decrypted = await decryptPasscode(targetEncrypted, supabaseServiceKey);
-        if (decrypted && decrypted.trim() === cleanInput) {
-          isMatch = true;
+      const matches = async (s: Secret): Promise<boolean> => {
+        if (s.plain && s.plain === cleanInput) return true;
+        if (s.hash && s.hash === inputHash) return true;
+        if (s.encrypted) {
+          const decrypted = await decryptPasscode(s.encrypted, supabaseServiceKey);
+          if (decrypted && decrypted.trim() === cleanInput) return true;
         }
-      }
+        return false;
+      };
 
-      // Also allow the Super Admin global master passcode to unlock any branch as failover
-      if (!isMatch && (globalStoredHash || globalRawEncrypted)) {
-        if (globalStoredHash && inputHash === globalStoredHash) {
-          isMatch = true;
-        } else if (globalRawEncrypted) {
-          const decryptedGlobal = await decryptPasscode(globalRawEncrypted, supabaseServiceKey);
-          if (decryptedGlobal && decryptedGlobal.trim() === cleanInput) {
-            isMatch = true;
-          }
-        }
-      }
+      // The store's own passcode, or the Super Admin master passcode (which unlocks every store).
+      const isMatch = (await matches(branchSecret)) || (await matches(globalSecret));
 
       // Another branch's passcode never unlocks this branch.
 
