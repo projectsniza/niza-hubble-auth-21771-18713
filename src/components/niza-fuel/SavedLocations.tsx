@@ -9,7 +9,7 @@ import { toast } from 'sonner';
 import StationResults, { FUEL_LABEL } from '@/components/niza-fuel/StationResults';
 import SavedLocationDialog from '@/components/niza-fuel/SavedLocationDialog';
 import {
-  listSavedLocations, createSavedLocation, updateSavedLocation, deleteSavedLocation, runSavedLocation,
+  listSavedLocations, createSavedLocation, updateSavedLocation, deleteSavedLocation, runSavedLocation, setPinnedStations,
   type FuelSearchResult, type FuelType, type SavedLocation, type SavedLocationInput,
 } from '@/lib/fuelApi';
 
@@ -92,6 +92,19 @@ export default function SavedLocations() {
       toast.success('Location saved');
     }
     await load();
+  };
+
+  // Highlight / un-highlight one station in one saved location (shown at once, then saved).
+  const togglePin = async (s: SavedLocation, stationId: string) => {
+    const before = s.pinned_station_ids || [];
+    const next = before.includes(stationId) ? before.filter((x) => x !== stationId) : [...before, stationId];
+    setItems((list) => (list || []).map((x) => (x.id === s.id ? { ...x, pinned_station_ids: next } : x)));
+    try {
+      await setPinnedStations(s.id, next);
+    } catch (e) {
+      setItems((list) => (list || []).map((x) => (x.id === s.id ? { ...x, pinned_station_ids: before } : x)));
+      toast.error((e as Error).message);
+    }
   };
 
   const remove = async (s: SavedLocation) => {
@@ -212,7 +225,13 @@ export default function SavedLocations() {
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {state.error}
                 </div>
               ) : state.result ? (
-                <StationResults result={state.result} fuel={s.fuel} compact />
+                <StationResults
+                  result={state.result}
+                  fuel={s.fuel}
+                  compact
+                  pinnedIds={s.pinned_station_ids || []}
+                  onTogglePin={(stationId) => togglePin(s, stationId)}
+                />
               ) : null}
             </CardContent>
           </Card>

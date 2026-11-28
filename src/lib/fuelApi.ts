@@ -116,9 +116,11 @@ export interface SavedLocation {
   sort: 'price' | 'distance';
   result_limit: number;
   position: number;
+  /** Stations this person highlighted in this location (shown first, in another colour). */
+  pinned_station_ids?: string[];
 }
 
-export type SavedLocationInput = Omit<SavedLocation, 'id' | 'position'>;
+export type SavedLocationInput = Omit<SavedLocation, 'id' | 'position' | 'pinned_station_ids'>;
 
 export async function listSavedLocations(): Promise<SavedLocation[]> {
   const { data, error } = await supabase
@@ -127,7 +129,11 @@ export async function listSavedLocations(): Promise<SavedLocation[]> {
     .order('position', { ascending: true })
     .order('created_at', { ascending: true });
   if (error) throw new Error(error.message);
-  return (data || []).map((r) => ({ ...r, radius_miles: Number(r.radius_miles) })) as SavedLocation[];
+  return (data || []).map((r: any) => ({
+    ...r,
+    radius_miles: Number(r.radius_miles),
+    pinned_station_ids: Array.isArray(r.pinned_station_ids) ? r.pinned_station_ids : [],
+  })) as SavedLocation[];
 }
 
 export async function createSavedLocation(input: SavedLocationInput, position: number): Promise<void> {
@@ -138,6 +144,17 @@ export async function createSavedLocation(input: SavedLocationInput, position: n
 export async function updateSavedLocation(id: string, input: SavedLocationInput): Promise<void> {
   const { error } = await supabase.from('fuel_saved_searches').update(input).eq('id', id);
   if (error) throw new Error(error.message);
+}
+
+/** Save which stations are highlighted (pinned) in one saved location. */
+export async function setPinnedStations(id: string, stationIds: string[]): Promise<void> {
+  const { error } = await supabase.from('fuel_saved_searches').update({ pinned_station_ids: stationIds } as any).eq('id', id);
+  if (error) {
+    if (/pinned_station_ids/.test(error.message)) {
+      throw new Error('Highlighting needs a one-time database update (20261128100000_fuel_pinned_stations.sql).');
+    }
+    throw new Error(error.message);
+  }
 }
 
 export async function deleteSavedLocation(id: string): Promise<void> {

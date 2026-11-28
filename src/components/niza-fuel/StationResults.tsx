@@ -1,7 +1,7 @@
 import { useMemo } from 'react';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { MapPin, Navigation, AlertTriangle, Fuel, Crown } from 'lucide-react';
+import { MapPin, Navigation, AlertTriangle, Fuel, Crown, Pin } from 'lucide-react';
 import { KM_PER_MILE, type FuelSearchResult, type FuelType } from '@/lib/fuelApi';
 import { LEVEL_LABEL, levelStats, priceLevel, type PriceLevel } from '@/lib/fuelLevels';
 
@@ -33,10 +33,14 @@ interface Props {
   fuel: FuelType;
   /** Smaller layout for a saved-location card: no summary line, no footnotes. */
   compact?: boolean;
+  /** Highlighted stations: shown first, in another colour. */
+  pinnedIds?: string[];
+  /** When given, each row gets a pin button to highlight / un-highlight it. */
+  onTogglePin?: (stationId: string) => void;
 }
 
 /** The summary cards and the station table for one search. */
-export default function StationResults({ result, fuel, compact = false }: Props) {
+export default function StationResults({ result, fuel, compact = false, pinnedIds, onTogglePin }: Props) {
   // Compare each station with the others in THIS list, for the fuel that was searched.
   const stats = useMemo(() => {
     const priced = result.stations.filter((s) => s.prices[fuel] !== null);
@@ -48,6 +52,13 @@ export default function StationResults({ result, fuel, compact = false }: Props)
   }, [result, fuel]);
 
   const levels = useMemo(() => levelStats(result.stations.map((s) => s.prices[fuel])), [result, fuel]);
+
+  // Pinned stations go to the top (in their usual order); the # column keeps each station's real rank.
+  const pinned = useMemo(() => new Set(pinnedIds || []), [pinnedIds]);
+  const rows = useMemo(() => {
+    const ranked = result.stations.map((s, i) => ({ s, rank: i + 1 }));
+    return [...ranked.filter((r) => pinned.has(r.s.id)), ...ranked.filter((r) => !pinned.has(r.s.id))];
+  }, [result, pinned]);
 
   return (
     <div className="space-y-4">
@@ -117,6 +128,7 @@ export default function StationResults({ result, fuel, compact = false }: Props)
               <Table className="min-w-[860px]">
                 <TableHeader>
                   <TableRow>
+                    {onTogglePin && <TableHead className="w-10"><span className="sr-only">Highlight</span></TableHead>}
                     <TableHead className="w-10">#</TableHead>
                     <TableHead>Station</TableHead>
                     <TableHead className="text-right">Distance</TableHead>
@@ -129,13 +141,42 @@ export default function StationResults({ result, fuel, compact = false }: Props)
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {result.stations.map((s, i) => {
+                  {rows.map(({ s, rank }) => {
                     const level = priceLevel(s.prices[fuel], levels);
+                    const isPinned = pinned.has(s.id);
                     return (
-                      <TableRow key={s.id} className={level === 'cheapest' ? 'bg-emerald-50/60 dark:bg-emerald-950/20' : undefined}>
-                        <TableCell className="text-muted-foreground">{i + 1}</TableCell>
+                      <TableRow
+                        key={s.id}
+                        className={
+                          isPinned
+                            ? 'bg-amber-50 shadow-[inset_4px_0_0_#f59e0b] hover:bg-amber-100/70 dark:bg-amber-950/30 dark:hover:bg-amber-950/40'
+                            : level === 'cheapest' ? 'bg-emerald-50/60 dark:bg-emerald-950/20' : undefined
+                        }
+                      >
+                        {onTogglePin && (
+                          <TableCell className="pr-0">
+                            <button
+                              type="button"
+                              onClick={() => onTogglePin(s.id)}
+                              aria-pressed={isPinned}
+                              aria-label={isPinned ? 'Remove highlight' : 'Highlight and pin to top'}
+                              title={isPinned ? 'Remove highlight' : 'Highlight and pin to top'}
+                              className={`rounded-md p-1.5 transition-colors ${isPinned ? 'text-amber-600 hover:bg-amber-100 dark:hover:bg-amber-900/40' : 'text-muted-foreground/60 hover:bg-muted hover:text-amber-600'}`}
+                            >
+                              <Pin className={`h-4 w-4 ${isPinned ? 'fill-current' : ''}`} />
+                            </button>
+                          </TableCell>
+                        )}
+                        <TableCell className="text-muted-foreground">{rank}</TableCell>
                         <TableCell>
-                          <div className="font-medium">{s.brand || s.name || 'Fuel station'}</div>
+                          <div className="flex flex-wrap items-center gap-2 font-medium">
+                            {s.brand || s.name || 'Fuel station'}
+                            {isPinned && (
+                              <span className="rounded-full border border-amber-400 bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:bg-amber-900/40 dark:text-amber-100">
+                                Pinned
+                              </span>
+                            )}
+                          </div>
                           <div className="text-xs text-muted-foreground">
                             {[s.name && s.brand && s.name !== s.brand ? s.name : null, s.address, s.city, s.postcode].filter(Boolean).join(', ')}
                           </div>
