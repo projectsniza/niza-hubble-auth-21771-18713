@@ -271,7 +271,7 @@ export default function FuelCharts({ onGoToSaved }: { onGoToSaved: () => void })
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
             <Tile icon={Gauge} label={`UK average ${overview.fuel.toUpperCase()}`} value={p1(overview.stats.avg)} sub={`median ${p1(overview.stats.median)}`} tone="bg-sky-100 text-sky-700 dark:bg-sky-950/50" />
             <Tile icon={ArrowDownToLine} label="Cheapest in the UK" value={p1(overview.stats.min)} tone="bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50" />
-            <Tile icon={ArrowUpToLine} label="Dearest in the UK" value={p1(overview.stats.max)} tone="bg-rose-100 text-rose-700 dark:bg-rose-950/50" />
+            <Tile icon={ArrowUpToLine} label="Most expensive in the UK" value={p1(overview.stats.max)} tone="bg-rose-100 text-rose-700 dark:bg-rose-950/50" />
             <Tile icon={Store} label="Stations selling it" value={overview.stats.n.toLocaleString('en-GB')} tone="bg-violet-100 text-violet-700 dark:bg-violet-950/50" />
             <Tile
               icon={Fuel}
@@ -300,7 +300,7 @@ export default function FuelCharts({ onGoToSaved }: { onGoToSaved: () => void })
               </CardContent></Card>
             ) : (
               <div className="grid gap-4 xl:grid-cols-2">
-                <ChartCard title="Cheapest, average and dearest" description={`${fuelLabel}, pence per litre, across each saved location. The dashed line is the UK average.`} icon={BarChart3}>
+                <ChartCard title="Cheapest, average and most expensive" description={`${fuelLabel}, pence per litre, across each saved location. The dashed line is the UK average.`} icon={BarChart3}>
                   <div className="h-[340px]">
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={compareData} margin={{ top: 22, right: 12, left: -8, bottom: 0 }} barGap={4}>
@@ -312,7 +312,7 @@ export default function FuelCharts({ onGoToSaved }: { onGoToSaved: () => void })
                         <CartesianGrid strokeDasharray="3 3" stroke={GRID} vertical={false} />
                         <XAxis dataKey="name" tick={AXIS} tickLine={false} axisLine={{ stroke: GRID }} interval={0} />
                         <YAxis tick={AXIS} tickLine={false} axisLine={false} domain={['dataMin - 6', 'dataMax + 4']} tickFormatter={(v) => `${Math.round(v)}`} width={44} />
-                        <Tooltip cursor={{ fill: 'hsl(var(--muted))', opacity: 0.5 }} content={<ChartTip rows={(d) => [['Cheapest', `${p1(d.Cheapest as number)} (${d.cheapestAt})`], ['Average', p1(d.Average as number)], ['Dearest', p1(d.Dearest as number)], ['Stations', String(d.stations)]]} />} />
+                        <Tooltip cursor={{ fill: 'hsl(var(--muted))', opacity: 0.5 }} content={<ChartTip rows={(d) => [['Cheapest', `${p1(d.Cheapest as number)} (${d.cheapestAt})`], ['Average', p1(d.Average as number)], ['Most expensive', p1(d.Dearest as number)], ['Stations', String(d.stations)]]} />} />
                         {ukAvg !== null && <ReferenceLine y={ukAvg} stroke={C.violet} strokeDasharray="6 4" />}
                         <Bar dataKey="Cheapest" fill="url(#gCheap)" radius={[6, 6, 0, 0]} animationDuration={900}><LabelList dataKey="Cheapest" position="top" fontSize={10} formatter={(v: number) => v.toFixed(1)} fill="hsl(var(--foreground))" /></Bar>
                         <Bar dataKey="Average" fill="url(#gAvg)" radius={[6, 6, 0, 0]} animationDuration={1100} />
@@ -405,7 +405,7 @@ export default function FuelCharts({ onGoToSaved }: { onGoToSaved: () => void })
 
               <div className="grid gap-4">
                 <CityChart title="Cheapest cities" description="Average price, cities with 8 or more stations." data={overview.cities_cheapest} color={C.green} ukAvg={ukAvg} icon={ArrowDownToLine} />
-                <CityChart title="Dearest cities" description="Average price, cities with 8 or more stations." data={overview.cities_dearest} color={C.rose} ukAvg={ukAvg} icon={ArrowUpToLine} />
+                <CityChart title="Most expensive cities" description="Average price, cities with 8 or more stations." data={overview.cities_dearest} color={C.rose} ukAvg={ukAvg} icon={ArrowUpToLine} />
               </div>
             </div>
           </div>
@@ -441,7 +441,7 @@ function Dot({ color, children }: { color: string; children: React.ReactNode }) 
   return <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-2.5 rounded-sm" style={{ background: color }} />{children}</span>;
 }
 function Legend3() {
-  return <div className="mt-2 flex flex-wrap justify-center gap-x-5 gap-y-1 text-xs text-muted-foreground"><Dot color={C.deepGreen}>Cheapest</Dot><Dot color="#0ea5e9">Average</Dot><Dot color="#e11d48">Dearest</Dot></div>;
+  return <div className="mt-2 flex flex-wrap justify-center gap-x-5 gap-y-1 text-xs text-muted-foreground"><Dot color={C.deepGreen}>Cheapest</Dot><Dot color="#0ea5e9">Average</Dot><Dot color="#e11d48">Most expensive</Dot></div>;
 }
 function LevelLegend() {
   return <div className="mt-2 flex flex-wrap justify-center gap-x-5 gap-y-1 text-xs text-muted-foreground"><Dot color={LEVEL_COLOR.cheapest}>Cheapest</Dot><Dot color={LEVEL_COLOR.low}>Low</Dot><Dot color={LEVEL_COLOR.average}>Average</Dot><Dot color={LEVEL_COLOR.high}>High</Dot></div>;

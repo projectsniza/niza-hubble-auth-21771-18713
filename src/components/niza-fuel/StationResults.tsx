@@ -47,8 +47,9 @@ export default function StationResults({ result, fuel, compact = false, pinnedId
     if (priced.length === 0) return null;
     const cheapest = priced.reduce((a, b) => (b.prices[fuel]! < a.prices[fuel]! ? b : a));
     const avg = priced.reduce((sum, s) => sum + s.prices[fuel]!, 0) / priced.length;
-    const dearest = Math.max(...priced.map((s) => s.prices[fuel]!));
-    return { cheapest, avg, dearest, count: priced.length };
+    const dearestStation = priced.reduce((a, b) => (b.prices[fuel]! > a.prices[fuel]! ? b : a));
+    const dearest = dearestStation.prices[fuel]!;
+    return { cheapest, avg, dearest, dearestStation, count: priced.length };
   }, [result, fuel]);
 
   const levels = useMemo(() => levelStats(result.stations.map((s) => s.prices[fuel])), [result, fuel]);
@@ -110,10 +111,10 @@ export default function StationResults({ result, fuel, compact = false, pinnedId
               </Card>
               <Card className="border-rose-200 bg-gradient-to-br from-rose-50 to-transparent dark:border-rose-900 dark:from-rose-950/30">
                 <CardContent className="p-4">
-                  <div className="text-xs text-muted-foreground">Dearest</div>
+                  <div className="text-xs text-muted-foreground">Most expensive {FUEL_LABEL[fuel]}</div>
                   <div className="text-2xl font-semibold text-rose-600">{pence(stats.dearest)}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {(stats.dearest - stats.cheapest.prices[fuel]!).toFixed(1)}p more than the cheapest
+                  <div className="truncate text-xs text-muted-foreground">
+                    {stats.dearestStation.brand || stats.dearestStation.name} · {(stats.dearestStation.distance_km / KM_PER_MILE).toFixed(1)} mi · {(stats.dearest - stats.cheapest.prices[fuel]!).toFixed(1)}p more than the cheapest
                   </div>
                 </CardContent>
               </Card>

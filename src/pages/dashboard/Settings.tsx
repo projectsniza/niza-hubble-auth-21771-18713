@@ -46,8 +46,15 @@ export default function Settings() {
     }
   }, [user]);
 
+  // Only a Super Admin may change their email or display name here. Store, HR and staff logins see them read-only.
+  const canEditProfile = user?.role === 'super_admin';
+
   const handleProfileUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditProfile) {
+      toast.error('Only a Super Admin can change profile details');
+      return;
+    }
 
     if (!displayName.trim()) {
       toast.error('Name cannot be empty');
@@ -125,6 +132,10 @@ export default function Settings() {
   };
 
   const handleRequestEmailChange = async () => {
+    if (!canEditProfile) {
+      toast.error('Only a Super Admin can change the email address');
+      return;
+    }
     const normalized = newEmail.trim().toLowerCase();
     if (!normalized || !/^\S+@\S+\.\S+$/.test(normalized)) {
       toast.error('Please enter a valid email address');
@@ -279,20 +290,24 @@ export default function Settings() {
                       disabled
                       className="bg-muted flex-1"
                     />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={() => {
-                        setChangeEmailOpen(true);
-                        setChangeEmailStage('email');
-                        setNewEmail('');
-                      }}
-                    >
-                      Change
-                    </Button>
+                    {canEditProfile && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={() => {
+                          setChangeEmailOpen(true);
+                          setChangeEmailStage('email');
+                          setNewEmail('');
+                        }}
+                      >
+                        Change
+                      </Button>
+                    )}
                   </div>
                   <p className="text-xs text-muted-foreground">
-                    Changing your email requires a 6-digit code sent to the new address
+                    {canEditProfile
+                      ? 'Changing your email requires a 6-digit code sent to the new address'
+                      : 'Only a Super Admin can change these details'}
                   </p>
                 </div>
 
@@ -303,6 +318,8 @@ export default function Settings() {
                     value={displayName}
                     onChange={(e) => setDisplayName(e.target.value)}
                     placeholder="Enter your name"
+                    disabled={!canEditProfile}
+                    className={canEditProfile ? undefined : 'bg-muted'}
                   />
                 </div>
 
@@ -315,6 +332,7 @@ export default function Settings() {
                   />
                 </div>
 
+                {canEditProfile && (
                 <Button 
                   type="submit" 
                   className="w-full"
@@ -329,6 +347,7 @@ export default function Settings() {
                     'Update Profile'
                   )}
                 </Button>
+                )}
               </form>
             </CardContent>
           </Card>
