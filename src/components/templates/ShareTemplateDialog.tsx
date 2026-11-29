@@ -98,12 +98,12 @@ export default function ShareTemplateDialog({ open, onOpenChange }: ShareTemplat
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md max-h-[85vh] overflow-y-auto">
+      <DialogContent className="sm:max-w-md max-h-[85vh] overflow-y-auto overflow-x-hidden">
         <DialogHeader>
           <DialogTitle>Share Template with Stores</DialogTitle>
         </DialogHeader>
 
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <div className="space-y-2">
             <Label htmlFor="title">Template Title *</Label>
             <Input
@@ -190,9 +190,9 @@ export default function ShareTemplateDialog({ open, onOpenChange }: ShareTemplat
           <div className="space-y-2">
             <Label>Template File (Optional)</Label>
             {file ? (
-              <div className="flex items-center gap-2 p-3 bg-muted rounded-lg">
-                <span className="text-sm flex-1 truncate">{file.name}</span>
-                <Button variant="ghost" size="icon" onClick={() => setFile(null)}>
+              <div className="flex min-w-0 items-center gap-2 p-3 bg-muted rounded-lg">
+                <span className="min-w-0 flex-1 truncate text-sm" title={file.name}>{file.name}</span>
+                <Button variant="ghost" size="icon" className="shrink-0" aria-label="Remove file" onClick={() => setFile(null)}>
                   <X className="h-4 w-4" />
                 </Button>
               </div>
@@ -205,7 +205,7 @@ export default function ShareTemplateDialog({ open, onOpenChange }: ShareTemplat
             )}
           </div>
 
-          <div className="flex justify-end gap-2 pt-4">
+          <div className="flex flex-wrap justify-end gap-2 pt-4">
             <Button variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
             <Button onClick={handleSubmit} disabled={!title.trim() || isSubmitting}>
               {isSubmitting ? 'Sharing...' : 'Share Template'}
