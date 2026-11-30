@@ -11,7 +11,7 @@ import { toast } from 'sonner';
 import { format, startOfMonth, endOfMonth } from 'date-fns';
 import {
   emptyCoopTotals, normalizeCoopParsedTotals, buildBranchSummaryWorkbook,
-  isHoundsmillsBranch, weekStartSaturday, resolveWeeklyExtras, type CoopXeroRow,
+  isHoundsmillsBranch, weekStartSaturday, resolveWeeklyExtras, CARD_BRAND_ORDER, type CoopXeroRow,
 } from '@/lib/coopFuelParser';
 import OutputReviewPanel from '@/components/niza-analysis/OutputReviewPanel';
 import { useAuth } from '@/contexts/AuthContext';
@@ -119,8 +119,7 @@ export default function LivePreview() {
             visa_mc: num(v.visa_mc), amex: num(v.amex), fuel_card: num(v.fuel_card),
             other: num(v.other), total: num(v.total), brands: v.brands || {},
           };
-          cards[`${c.branch_id}|${d}`] = entry;
-          if (!cards[d]) cards[d] = entry;
+          cards[c.branch_id ? `${c.branch_id}|${d}` : d] = entry;
         }
         // Statements without usable per-day dates still carry weekly totals.
         if (Object.keys(byDate).length === 0 && (c.parsed_totals?.week_totals || c.parsed_totals?.weekTotals)) {
@@ -129,8 +128,7 @@ export default function LivePreview() {
             visa_mc: num(w.visa_mc), amex: num(w.amex), fuel_card: num(w.fuel_card),
             other: num(w.other), total: num(w.total), brands: w.brands || {},
           };
-          wkCards[weekKey] = entry;
-          if (!wkCards[pureWeekKey]) wkCards[pureWeekKey] = entry;
+          wkCards[c.branch_id ? weekKey : pureWeekKey] = entry;
         }
       } else {
         const byDate = c.parsed_totals?.litres_by_date || {};
@@ -139,8 +137,7 @@ export default function LivePreview() {
             diesel: num(v.diesel), unleaded: num(v.unleaded),
             super: num(v.super), total: num(v.total),
           };
-          litres[`${c.branch_id}|${d}`] = entry;
-          if (!litres[d]) litres[d] = entry;
+          litres[c.branch_id ? `${c.branch_id}|${d}` : d] = entry;
         }
         if (Object.keys(byDate).length === 0 && c.parsed_totals?.litres) {
           const l = c.parsed_totals.litres;
@@ -148,8 +145,7 @@ export default function LivePreview() {
             diesel: num(l.diesel), unleaded: num(l.unleaded),
             super: num(l.super), total: num(l.total),
           };
-          wkLitres[weekKey] = entry;
-          if (!wkLitres[pureWeekKey]) wkLitres[pureWeekKey] = entry;
+          wkLitres[c.branch_id ? weekKey : pureWeekKey] = entry;
         }
       }
     }
@@ -232,7 +228,7 @@ export default function LivePreview() {
   }, [rows, cardByKey, litresByKey, weekCards, weekLitres, edits]);
 
 
-  const DEFAULT_BRANDS = ['Visa/Master', 'All Star', 'Amex', 'UK Fuel', 'Texaco/Fast Fuel', 'BP', 'Euroshell', 'Shell/Routex'];
+  const DEFAULT_BRANDS = CARD_BRAND_ORDER;
   const brandCols = useMemo(() => {
     const seen = new Set<string>();
     coopRows.forEach(r => Object.keys((r.totals as any).card_brands || {}).forEach(b => b && seen.add(b)));

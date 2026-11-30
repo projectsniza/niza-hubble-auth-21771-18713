@@ -451,20 +451,33 @@ export const normaliseFisDate = (raw: string): string | null => {
 
 // Brand headings requested by the client. Anything unrecognised keeps its own
 // name so new card schemes automatically get their own C.CARD column.
+// Column names follow the client's monthly C.CARD sheet:
+//   VAC (Visa/Master) | ALL STAR | AMEX | UK FUELS | KEY FUELS | BP / SHELL (Routex) | TEXACO (Fast Fuel)
+// BP and Euroshell fuel cards arrive through the UK Fuels network, so the BRAND column decides, not the acquirer.
 const CARD_BRAND_RULES: Array<[RegExp, string]> = [
   [/american\s*express|\bamex\b/i, 'Amex'],
   [/all\s*star|allstar/i, 'All Star'],
-  [/uk\s*fuels?/i, 'UK Fuel'],
   [/fast\s*fuel|fastfuel|texaco/i, 'Texaco/Fast Fuel'],
-  [/bp\s*fuel|^bp\b/i, 'BP'],
-  [/euro\s*shell|euroshell/i, 'Euroshell'],
-  [/shell|routex/i, 'Shell/Routex'],
+  [/\bbp\b|euro\s*shell|euroshell|\bshell\b|routex/i, 'BP/Shell'],
+  [/key\s*fuels?|keyfuels/i, 'Key Fuels'],
+  [/uk\s*fuels?/i, 'UK Fuel'],
   [/master\s*card|mastercard|\bvisa\b|maestro|\bdebit\b|\bcredit\s*card\b/i, 'Visa/Master'],
 ];
 
+/** Order of the C.CARD columns (anything else seen in a statement is added after these). */
+export const CARD_BRAND_ORDER = ['Visa/Master', 'All Star', 'Amex', 'UK Fuel', 'Key Fuels', 'BP/Shell', 'Texaco/Fast Fuel'];
+
 const titleCase = (s: string) => s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase()).trim();
 
-const brandForLine = (line: string): string => {
+const brandForLine = (line: string, brandCol = -1, acquirerCol = -1): string => {
+  // With a header (FIS settlement export) test the Brand cell, then the Acquirer cell, then the whole line.
+  if (brandCol >= 0) {
+    const cells = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
+    for (const text of [cells[brandCol], acquirerCol >= 0 ? cells[acquirerCol] : '']) {
+      if (!text) continue;
+      for (const [re, label] of CARD_BRAND_RULES) if (re.test(text)) return label;
+    }
+  }
   for (const [re, label] of CARD_BRAND_RULES) if (re.test(line)) return label;
   // Fall back to the longest alphabetic cell on the row (usually the Brand column).
   const cells = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, '')).filter(c => /[a-z]{3,}/i.test(c) && !/^\d/.test(c));
@@ -477,10 +490,19 @@ export function parseFisCardStatement(text: string): FisCardParseResult {
   const weekTotals = emptyFisDay();
   let matchedLines = 0;
   let currentTxDate: string | null = null;
+  let brandCol = -1;
+  let acquirerCol = -1;
 
   for (const rawLine of (text || '').split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+    // Header row: remember where Brand / Acquirer are, so BP and Euroshell are not filed under UK Fuels.
+    if (/\bBrand\b/i.test(line) && /Transaction\s*Date|Acquirer|ValueTotal/i.test(line)) {
+      const head = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, '').toLowerCase());
+      brandCol = head.indexOf('brand');
+      acquirerCol = head.indexOf('acquirer');
+      continue;
+    }
     if (/TransactionDateTotal|SettlementDateTotal|GrandTotal|\bTotal\b/i.test(line)) continue;
 
     const cols = line.split(',').map(c => c.trim().replace(/^["']|["']$/g, ''));
@@ -512,7 +534,7 @@ export function parseFisCardStatement(text: string): FisCardParseResult {
     else if (/all\s*star|allstar|uk\s*fuels|key\s*fuels|fuel\s*card|routex|fleet|texaco|shell|bp\b|esso|keyfuels|fastfuel/i.test(line)) key = 'fuel_card';
     else if (/visa|master(?:card)?|maestro|debit|credit|v\/mc|vmc|contactless/i.test(line)) key = 'visa_mc';
 
-    const brand = brandForLine(line);
+    const brand = brandForLine(line, brandCol, acquirerCol);
 
     if (currentTxDate) {
       if (!byDate[currentTxDate]) byDate[currentTxDate] = emptyFisDay();
@@ -565,6 +587,13 @@ export const weekStartSaturday = (iso: string): string => {
 
 export type StorageLoader = (path: string) => Promise<string | ArrayBuffer | null>;
 
+/**
+ * Re-read every weekly upload (Cash Reconciliation litres, FIS card statement) from its stored file with the
+ * CURRENT reader. Figures saved at upload time by an older version of the reader could be wrong (litres only on
+ * the Monday, or a whole week of cards on one day) and used to be trusted whenever they had some days in them.
+ * The fresh result is only used when it actually found something, so a file that cannot be read keeps its
+ * saved figures.
+ */
 export async function resolveWeeklyExtras(
   items: WeeklyExtraUpload[],
   loadStorage?: StorageLoader,
@@ -575,48 +604,17 @@ export async function resolveWeeklyExtras(
     const fmt = (item.source_format || '').toLowerCase();
     let text = item.raw_text || '';
 
-    if (fmt === 'fiscard') {
-      const hasDays = Object.keys(pt.by_date || {}).length > 0;
-      if (!hasDays) {
-        if (!text && item.storage_path && loadStorage) {
-          try {
-            const data = await loadStorage(item.storage_path);
-            if (typeof data === 'string') text = data;
-            else if (data instanceof ArrayBuffer) text = await spreadsheetBufferToCsvText(data);
-          } catch (e) {
-            console.warn('Failed to load storage for fiscard:', item.storage_path, e);
-          }
-        }
-        if (text) {
-          try {
-            const parsed = parseFisCardStatement(text);
-            pt = { ...pt, ...parsed, format: 'fiscard' };
-          } catch (e) {
-            console.warn('Failed to reparse fiscard:', e);
-          }
+    if (fmt === 'fiscard' || fmt === 'cashrec') {
+      if (!text && item.storage_path && loadStorage) {
+        try {
+          const data = await loadStorage(item.storage_path);
+          if (typeof data === 'string') text = data;
+          else if (data instanceof ArrayBuffer) text = await spreadsheetBufferToCsvText(data);
+        } catch (e) {
+          console.warn(`Failed to load storage for ${fmt}:`, item.storage_path, e);
         }
       }
-    } else if (fmt === 'cashrec') {
-      const hasDays = Object.keys(pt.litres_by_date || {}).length > 1;
-      if (!hasDays) {
-        if (!text && item.storage_path && loadStorage) {
-          try {
-            const data = await loadStorage(item.storage_path);
-            if (typeof data === 'string') text = data;
-            else if (data instanceof ArrayBuffer) text = await spreadsheetBufferToCsvText(data);
-          } catch (e) {
-            console.warn('Failed to load storage for cashrec:', item.storage_path, e);
-          }
-        }
-        if (text) {
-          try {
-            const parsed = parseCashRec(text);
-            pt = { ...pt, ...parsed, format: 'cashrec' };
-          } catch (e) {
-            console.warn('Failed to reparse cashrec:', e);
-          }
-        }
-      }
+      if (text) pt = reparseWeekly(fmt, text, pt);
     }
     out.push({
       ...item,
@@ -625,6 +623,30 @@ export async function resolveWeeklyExtras(
     });
   }
   return out;
+}
+
+/** Fresh parse of a weekly file; falls back to the saved figures when the file yields nothing. */
+export function reparseWeekly(fmt: string, text: string, saved: any): any {
+  try {
+    if (fmt === 'fiscard') {
+      const parsed = parseFisCardStatement(text);
+      if (!parsed.matchedLines) return saved;
+      return { ...saved, ...parsed, by_date: parsed.byDate, week_totals: parsed.weekTotals, matched_lines: parsed.matchedLines, format: 'fiscard' };
+    }
+    if (fmt === 'cashrec') {
+      const parsed = parseCashRec(text);
+      if (!parsed.litres.total) return saved;
+      return {
+        ...saved, ...parsed,
+        week_start: parsed.week_start || saved?.week_start || null,
+        week_end: parsed.week_end || saved?.week_end || null,
+        format: 'cashrec',
+      };
+    }
+  } catch (e) {
+    console.warn(`Failed to reparse ${fmt}:`, e);
+  }
+  return saved;
 }
 
 export function attachWeeklyExtras<T extends CoopXeroRow & { branch_id?: string | null }>(
@@ -639,43 +661,22 @@ export function attachWeeklyExtras<T extends CoopXeroRow & { branch_id?: string 
 
   for (const u of weekly || []) {
     const bid = u.branch_id || '';
-    let pt = u.parsed_totals || {};
     const fmt = (u.source_format || '').toLowerCase();
+    let pt = u.parsed_totals || {};
+    if (u.raw_text) pt = reparseWeekly(fmt === 'fiscard' ? 'fiscard' : 'cashrec', u.raw_text, pt);
+    // Figures are keyed by store; only an upload without a store may serve every store.
+    const scoped = (k: string) => (bid ? `${bid}|${k}` : k);
     if (fmt === 'fiscard') {
-      let byDate = pt.by_date || {};
-      if (Object.keys(byDate).length === 0 && u.raw_text) {
-        try {
-          const re = parseFisCardStatement(u.raw_text);
-          pt = re;
-          byDate = re.by_date || {};
-        } catch {}
-      }
-      const wk = `${bid}|${weekStartSaturday(pt.week_start || u.sale_date)}`;
-      for (const [d, v] of Object.entries<any>(byDate)) {
-        cardByDay[`${bid}|${d}`] = v;
-        if (!cardByDay[d]) cardByDay[d] = v;
-      }
-      if (!Object.keys(byDate).length && pt.week_totals) {
-        cardByWeek[wk] = pt.week_totals;
-        cardByWeek[weekStartSaturday(pt.week_start || u.sale_date)] = pt.week_totals;
+      const byDate = pt.by_date || pt.byDate || {};
+      for (const [d, v] of Object.entries<any>(byDate)) cardByDay[scoped(d)] = v;
+      if (!Object.keys(byDate).length && (pt.week_totals || pt.weekTotals)) {
+        cardByWeek[scoped(weekStartSaturday(pt.week_start || u.sale_date))] = pt.week_totals || pt.weekTotals;
       }
     } else {
-      let byDate = pt.litres_by_date || {};
-      if (Object.keys(byDate).length <= 1 && u.raw_text) {
-        try {
-          const re = parseCashRec(u.raw_text);
-          pt = re;
-          byDate = re.litres_by_date || {};
-        } catch {}
-      }
-      const wk = `${bid}|${weekStartSaturday(pt.week_start || u.sale_date)}`;
-      for (const [d, v] of Object.entries<any>(byDate)) {
-        litreByDay[`${bid}|${d}`] = v;
-        if (!litreByDay[d]) litreByDay[d] = v;
-      }
+      const byDate = pt.litres_by_date || {};
+      for (const [d, v] of Object.entries<any>(byDate)) litreByDay[scoped(d)] = v;
       if (!Object.keys(byDate).length && pt.litres) {
-        litreByWeek[wk] = pt.litres;
-        litreByWeek[weekStartSaturday(pt.week_start || u.sale_date)] = pt.litres;
+        litreByWeek[scoped(weekStartSaturday(pt.week_start || u.sale_date))] = pt.litres;
       }
     }
   }
@@ -775,8 +776,8 @@ export function parseCoopFuelDetailed(input: CoopParseInput, opts: CoopParseOpti
         continue;
       }
 
-      // FORCE_GZ departments (Franchise Local, Southwater Grocery 3): the whole
-      // net value belongs to Grocery Zero, deducted from Grocery Std.
+      // Southwater GROCERY 3 only: its 20% amount moves from Grocery Std to Grocery Zero.
+      // FRANCHISE LOCAL is NOT moved: it keeps the normal split (20% stays in Grocery Std).
       if (code === 'GZ') {
         out.GZ = +(out.GZ + r.net0 + r.net20).toFixed(2);
         if (r.net5 > 0) out.DO = +(out.DO + r.net5).toFixed(2);
@@ -1064,7 +1065,7 @@ export async function buildBranchSummaryWorkbook(
   // Brands come from the weekly card statement (Visa/Master, All Star,
   // Texaco/Fast Fuel, UK Fuel, BP, Euroshell, Amex, …). Any new brand seen in a
   // statement automatically gets its own column.
-  const DEFAULT_BRANDS = ['Visa/Master', 'All Star', 'Amex', 'UK Fuel', 'Texaco/Fast Fuel', 'BP', 'Euroshell'];
+  const DEFAULT_BRANDS = CARD_BRAND_ORDER;
   const seenBrands = new Set<string>();
   for (const r of rows) {
     const bMap = r.totals.card_brands || {};
