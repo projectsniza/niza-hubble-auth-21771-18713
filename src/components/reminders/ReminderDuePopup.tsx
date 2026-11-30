@@ -100,7 +100,7 @@ export default function ReminderDuePopup() {
 
   return (
     <Dialog open={isPopupOpen} onOpenChange={(open) => !open && setIsPopupOpen(false)}>
-      <DialogContent className="max-w-[94vw] sm:max-w-xl md:max-w-2xl p-0 overflow-hidden border shadow-2xl rounded-2xl bg-card">
+      <DialogContent className="w-[94vw] max-w-[94vw] sm:max-w-xl md:max-w-2xl gap-0 p-0 overflow-hidden border shadow-2xl rounded-2xl bg-card [&>*]:min-w-0 [&>button.absolute]:hidden">
         {/* Top Highlight Banner */}
         <div className={`p-4 sm:p-5 flex items-start justify-between gap-3 border-b ${
           isOverdue 
@@ -253,15 +253,15 @@ export default function ReminderDuePopup() {
 
           {/* TO WHOM & WHICH STORE INFORMATION CARD */}
           <div className="bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 sm:p-4 text-xs shadow-xs space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 sm:divide-x divide-border/60">
+            <div className="grid grid-cols-1 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3.5 sm:divide-x divide-border/60">
               {/* TO WHOM (Employee) */}
-              <div className="space-y-1 sm:pr-2">
+              <div className="min-w-0 space-y-1 sm:pr-2">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-primary">
                   <User className="h-3.5 w-3.5 flex-shrink-0" />
                   <span>To Whom (Employee)</span>
                 </div>
-                <div className="pl-5 space-y-0.5">
-                  <p className="font-bold text-sm text-foreground leading-tight">
+                <div className="min-w-0 pl-5 space-y-0.5">
+                  <p className="font-bold text-sm text-foreground leading-tight break-words">
                     {empName || 'Unassigned / Store-wide'}
                   </p>
                   {empJobTitle && (
@@ -278,13 +278,13 @@ export default function ReminderDuePopup() {
               </div>
 
               {/* WHICH STORE (Branch / Store) */}
-              <div className="space-y-1 sm:pl-3.5">
+              <div className="min-w-0 space-y-1 sm:pl-3.5">
                 <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
                   <Store className="h-3.5 w-3.5 flex-shrink-0" />
                   <span>Which Store (Branch)</span>
                 </div>
-                <div className="pl-5 space-y-0.5">
-                  <p className="font-bold text-sm text-foreground leading-tight">
+                <div className="min-w-0 pl-5 space-y-0.5">
+                  <p className="font-bold text-sm text-foreground leading-tight break-words">
                     {storeName || 'All Stores / Company Wide'}
                   </p>
                   {orgName && (
