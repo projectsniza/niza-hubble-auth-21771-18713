@@ -22,6 +22,8 @@ import { friendlyAuthError } from '@/lib/authErrors';
 import CodeVerification from '@/components/auth/CodeVerification';
 import LoginHeroGraphic from '@/components/auth/LoginHeroGraphic';
 import nizaCloudLogo from '@/assets/niza-cloud-logo.png';
+import ctechLogo from '@/assets/ctech-logo.webp';
+import santogeLogo from '@/assets/santoge-logo.png';
 import { 
   send2FACode, 
   verify2FACode, 
@@ -454,6 +456,26 @@ export default function Login() {
                   AES-256 Encrypted · TLS 1.3 · OAuth 2.0 · GDPR Compliant ·<br />
                   SOC 2 Type II & ISO 27001 Infrastructure
                 </p>
+              </div>
+
+              {/* Joint solution partners */}
+              <div className="mt-[2.4vh]">
+                <div className="flex items-center gap-3">
+                  <span className="h-px flex-1 bg-gradient-to-r from-transparent to-gray-200" />
+                  <span className="text-[min(clamp(10.5px,1.5vh,12.5px),2.9vw)] text-gray-500">A joint solution by</span>
+                  <span className="h-px flex-1 bg-gradient-to-l from-transparent to-gray-200" />
+                </div>
+                <div className="mt-[1.4vh] flex items-center justify-center gap-[min(clamp(16px,3vh,32px),5vw)]">
+                  <div className="flex items-center gap-2.5">
+                    <img src={ctechLogo} alt="" aria-hidden="true" className="h-[clamp(30px,4.6vh,42px)] w-auto shrink-0 select-none object-contain" draggable={false} />
+                    <span className="text-[min(clamp(15px,2.3vh,21px),4.4vw)] font-bold tracking-tight text-[#14213D]">C&apos;TECH</span>
+                  </div>
+                  <span className="h-[clamp(22px,3.4vh,30px)] w-px bg-gray-300" aria-hidden="true" />
+                  <div className="flex items-center gap-2.5">
+                    <img src={santogeLogo} alt="" aria-hidden="true" className="h-[clamp(26px,4vh,36px)] w-auto shrink-0 select-none object-contain" draggable={false} />
+                    <span className="text-[min(clamp(15px,2.3vh,21px),4.4vw)] font-bold tracking-tight text-[#1F2937]">SantoGe</span>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
