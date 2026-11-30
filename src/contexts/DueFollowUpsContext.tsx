@@ -3,6 +3,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { differenceInDays, parseISO, format, addHours } from 'date-fns';
 import { toast } from 'sonner';
+import { employeeHasLeft } from '@/lib/employeeLeft';
 
 export interface DueItem {
   id: string;
@@ -206,6 +207,9 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
               last_name,
               email,
               job_title,
+              status,
+              deactivation_reason,
+              leaving_date,
               branch_id,
               organization_id,
               organizations(name),
@@ -251,6 +255,9 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
                   last_name,
                   email,
                   job_title,
+                  status,
+                  deactivation_reason,
+                  leaving_date,
                   branch_id,
                   organization_id
                 `)
@@ -261,6 +268,22 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
             } catch (empErr) {
               console.error('Error fetching missing employees for due items:', empErr);
             }
+          }
+
+          // People marked as left in Scheduling's staff list (their status may still say active).
+          const separated = new Set<string>();
+          try {
+            const ids = Array.from(new Set(docsData.map((d: any) => d.employee?.id || d.employee_id || d.folder?.employee_id).filter(Boolean)));
+            for (let i = 0; i < ids.length; i += 100) {
+              const { data: seps } = await supabase
+                .from('employee_separations')
+                .select('employee_id, left_on')
+                .in('employee_id', ids.slice(i, i + 100))
+                .lte('left_on', nowIso.slice(0, 10));
+              (seps || []).forEach((r: any) => r.employee_id && separated.add(r.employee_id));
+            }
+          } catch (sepErr) {
+            console.error('Error checking employee separations for due items:', sepErr);
           }
 
           docsData.forEach((doc: any) => {
@@ -315,6 +338,9 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
                   }
                 }
               }
+
+              // Staff who have left (resigned, dismissed, deactivated, deleted) no longer raise alerts.
+              if (employeeHasLeft(emp, separated)) return;
 
               // 2. Resolve employee display fields
               let empName: string | null = null;

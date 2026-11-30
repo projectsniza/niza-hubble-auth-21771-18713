@@ -17,7 +17,7 @@
 //   branch = their branches).   Store login (manager): their own branch(es).
 //   A custom role's organisation / branches override the profile, the same way the app does.
 //   A login whose custom role has Documents switched OFF gets no emails at all.
-//   Documents of deactivated or deleted employees are left out.
+//   Documents of staff who have left are left out (status, leaving reason, leaving date or Scheduling "left").
 //
 // Secrets: RESEND_API_KEY (already used by the login-code emails), optional RESEND_FROM_EMAIL, APP_URL.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
@@ -164,10 +164,24 @@ serve(async (req) => {
     for (const part of chunk(empIds, 100)) {
       const { data } = await admin
         .from("employees")
-        .select("id, first_name, last_name, status, branch_id, organization_id")
+        .select("id, first_name, last_name, status, deactivation_reason, leaving_date, branch_id, organization_id")
         .in("id", part);
       (data || []).forEach((e: Row) => employees.set(e.id, e));
     }
+    // People marked as left in Scheduling's staff list (their status may still say active).
+    const todayIso = new Date(today * DAY_MS).toISOString().slice(0, 10);
+    const separated = new Set<string>();
+    for (const part of chunk(empIds, 100)) {
+      const { data } = await admin.from("employee_separations").select("employee_id, left_on").in("employee_id", part).lte("left_on", todayIso);
+      (data || []).forEach((r: Row) => r.employee_id && separated.add(r.employee_id));
+    }
+    const hasLeft = (e: Row | null | undefined) => {
+      if (!e) return false;
+      if (["inactive", "terminated", "deleted", "resigned", "dismissed", "left"].includes(String(e.status || "").toLowerCase())) return true;
+      if (e.deactivation_reason && String(e.deactivation_reason).trim()) return true;
+      if (e.leaving_date && String(e.leaving_date).slice(0, 10) <= todayIso) return true;
+      return separated.has(e.id);
+    };
     const { data: branchRows } = await admin.from("branches").select("id, name");
     const branchName = new Map<string, string>((branchRows || []).map((b: Row) => [b.id, b.name]));
 
@@ -185,7 +199,7 @@ serve(async (req) => {
     for (const d of docs) {
       const empId = employeeIdOf(d);
       const emp = empId ? employees.get(empId) : null;
-      if (emp && ["inactive", "terminated", "deleted"].includes(String(emp.status || "").toLowerCase())) continue;
+      if (hasLeft(emp)) continue; // resigned, dismissed, deactivated or deleted staff: no more alerts
       const orgId: string | null = emp?.organization_id ?? null;
       const intervals = settingsFor(orgId);
       if (!intervals) continue;
