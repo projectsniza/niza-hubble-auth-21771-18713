@@ -183,6 +183,8 @@ export default function HeroArt({ className }: { className?: string }) {
         @keyframes nzh-sway { 0%,100% { transform: rotate(-1.6deg) } 50% { transform: rotate(1.6deg) } }
         @keyframes nzh-float { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-6px) } }
         @keyframes nzh-spin { to { transform: rotate(360deg) } }
+        @keyframes nzh-rise { from { transform: translateY(14px) scaleY(0.94); opacity: 0 } to { transform: none; opacity: 1 } }
+        @media (prefers-reduced-motion: reduce) { .nzh-anim { animation: none !important } }
       `}</style>
       <defs>
         <linearGradient id={id('sky')} x1="0" y1="0" x2="0" y2="1">
@@ -220,6 +222,14 @@ export default function HeroArt({ className }: { className?: string }) {
           <stop offset="0.5" stopColor="#fff" stopOpacity={night ? 0.15 : 0.7} />
           <stop offset="1" stopColor="#fff" stopOpacity="0" />
         </linearGradient>
+        <linearGradient id={id('rise')} x1="0" y1="1" x2="0" y2="0">
+          <stop offset="0" stopColor="#ffffff" stopOpacity="0" />
+          <stop offset="0.5" stopColor="#ffffff" stopOpacity="0.42" />
+          <stop offset="1" stopColor="#ffffff" stopOpacity="0" />
+        </linearGradient>
+        <filter id={id('roofGlow')} x="-20%" y="-200%" width="140%" height="500%">
+          <feGaussianBlur stdDeviation="1.6" />
+        </filter>
         <clipPath id={id('frontClip')}>
           <polygon points={poly(tower.front)} />
         </clipPath>
@@ -313,7 +323,8 @@ export default function HeroArt({ className }: { className?: string }) {
 
         {/* HQ tower */}
         <g
-          style={{ pointerEvents: 'visiblePainted' }}
+          className="nzh-anim"
+          style={{ pointerEvents: 'visiblePainted', transformBox: 'fill-box', transformOrigin: '50% 100%', animation: 'nzh-rise 1.6s cubic-bezier(.2,.75,.2,1) both' }}
           onPointerEnter={() => setTowerHover(true)}
           onPointerLeave={() => setTowerHover(false)}
         >
@@ -347,13 +358,24 @@ export default function HeroArt({ className }: { className?: string }) {
               <animate attributeName="x" values="380;700;700" keyTimes="0;0.5;1" dur="7s" repeatCount="indefinite" />
             </rect>
           </g>
-          {/* crown + antenna */}
+          {/* crown with a soft glowing roof line */}
           <polygon points={poly([[478, 58], [606, 32], [606, 40], [478, 65]])} fill={night ? '#2dd4bf' : '#ffffff'} opacity={night ? 0.7 : 0.85} className={T} />
           <polygon points={poly([[606, 32], [668, 60], [668, 66], [606, 40]])} fill="#ffffff" opacity={night ? 0.2 : 0.6} />
-          <line x1="566" y1="40" x2="566" y2="14" stroke={night ? '#94a3b8' : '#64748b'} strokeWidth="1.6" />
-          <circle cx="566" cy="13" r="2.2" fill="#ef4444">
-            <animate attributeName="opacity" values="1;0.2;1" dur="1.6s" repeatCount="indefinite" />
-          </circle>
+          <polyline points="478,58 606,32 668,60" fill="none" stroke={night ? '#5eead4' : '#a7f3d0'} strokeWidth="2.4" strokeLinejoin="round" strokeLinecap="round" filter={`url(#${id('roofGlow')})`}>
+            <animate attributeName="opacity" values="0.35;0.95;0.35" dur="4.5s" repeatCount="indefinite" />
+          </polyline>
+          {/* light that drifts up the glass now and then */}
+          <g clipPath={`url(#${id('frontClip')})`}>
+            <rect x="470" y="262" width="210" height="70" fill={`url(#${id('rise')})`}>
+              <animate attributeName="y" values="262;262;-80;-80" keyTimes="0;0.35;0.85;1" dur="11s" repeatCount="indefinite" />
+            </rect>
+          </g>
+          {/* a few windows catch the light one after another */}
+          {!night && tower.fw.filter((_, i) => i % 7 === 3).map((w, i) => (
+            <polygon key={`g${i}`} points={w.pts} fill="#ffffff" opacity="0">
+              <animate attributeName="opacity" values="0;0.75;0" dur="2.4s" begin={`${(i * 1.3) % 9}s`} repeatCount="indefinite" />
+            </polygon>
+          ))}
           {/* entrance canopy + sign */}
           <polygon points={poly([[520, 238], [600, 236], [608, 244], [514, 247]])} fill={night ? '#e2e8f0' : '#0f5132'} opacity="0.9" />
           <text x="562" y="245" textAnchor="middle" fontSize="6.5" fontWeight="700" fill={night ? '#0f5132' : '#ffffff'} letterSpacing="1.4">
@@ -420,27 +442,6 @@ export default function HeroArt({ className }: { className?: string }) {
         <Tree x={782} y={268} s={11} sway={5} delay={-3} />
       </g>
 
-      {/* floating analytics card */}
-      <g data-depth="20">
-        <g style={{ animation: 'nzh-float 6s ease-in-out infinite' }}>
-        <g transform="translate(372 66)">
-          <rect x="0" y="0" width="96" height="64" rx="10" fill="#ffffff" opacity={night ? 0.16 : 0.85} stroke="#ffffff" strokeOpacity="0.9" className={T} />
-          <rect x="10" y="10" width="34" height="4" rx="2" fill={night ? '#a7f3d0' : '#0f5132'} opacity="0.6" />
-          {[0, 1, 2, 3, 4].map((i) => {
-            const h = 10 + i * 6 + (i === 3 ? 4 : 0);
-            return (
-              <rect key={i} x={12 + i * 15} y={54 - h} width="9" height={h} rx="2.5" fill={i === 4 ? '#f59e0b' : '#10b981'} opacity={0.6 + i * 0.08}>
-                <animate attributeName="height" values={`${h};${h + 5};${h}`} dur={`${3 + i * 0.5}s`} repeatCount="indefinite" />
-                <animate attributeName="y" values={`${54 - h};${49 - h};${54 - h}`} dur={`${3 + i * 0.5}s`} repeatCount="indefinite" />
-              </rect>
-            );
-          })}
-          <polyline points="12,40 30,34 46,36 62,26 82,18" stroke="#047857" strokeWidth="1.6" fill="none" strokeLinecap="round" strokeDasharray="120" strokeDashoffset="0">
-            <animate attributeName="stroke-dashoffset" values="120;0;0" keyTimes="0;0.4;1" dur="6s" repeatCount="indefinite" />
-          </polyline>
-        </g>
-        </g>
-      </g>
     </svg>
   );
 }
