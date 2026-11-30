@@ -3,7 +3,7 @@ import {
   Home, Users, FileText, Clock, Calendar, 
   MapPin, DollarSign, TrendingUp,
   CalendarDays, GraduationCap, LogOut, LayoutDashboard, Settings,
-  User, Wrench, ClipboardList, Shield, ClipboardCheck, MessageSquare, Ticket, CheckSquare, Car, Wallet, Menu, BarChart3, Orbit
+  User, Wrench, ClipboardList, Shield, ClipboardCheck, MessageSquare, Ticket, CheckSquare, Car, Wallet, Menu, BarChart3, Orbit, Workflow
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
@@ -117,6 +117,11 @@ const getMenuItems = (role: string) => {
     { title: 'Customer Accounts', icon: Wallet, path: '/dashboard/customer-accounts' },
     { title: 'UK Compliance', icon: Shield, path: '/dashboard/uk-compliance' },
   ];
+
+  // App Workflows guide, just above Settings (Super Admin only)
+  if (role === 'super_admin') {
+    items.push({ title: 'App Workflows', icon: Workflow, path: '/dashboard/app-workflows' });
+  }
 
   // Add Settings for super_admin and HR
   if (role === 'super_admin' || role === 'hr') {

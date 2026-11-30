@@ -66,6 +66,7 @@ const SharedTemplatesPage = lazy(() => import("./pages/niza-templates/SharedTemp
 const StoreHRTemplatesPage = lazy(() => import("./pages/niza-templates/StoreHRTemplates"));
 const DashboardTemplates = lazy(() => import("./pages/dashboard/Templates"));
 const Settings = lazy(() => import("./pages/dashboard/Settings"));
+const AppWorkflows = lazy(() => import("./pages/dashboard/AppWorkflows"));
 const Maintenance = lazy(() => import("./pages/dashboard/Maintenance"));
 const AddEmployee = lazy(() => import("./pages/dashboard/AddEmployee"));
 const UKCompliance = lazy(() => import("./pages/dashboard/UKCompliance"));
@@ -151,6 +152,7 @@ const App = () => (
                   <Route path="events" element={<Events />} />
                   <Route path="elearning" element={<ELearning />} />
                   <Route path="templates" element={<DashboardTemplates />} />
+                  <Route path="app-workflows" element={<AppWorkflows />} />
                   <Route path="settings" element={<Settings />} />
                   <Route path="maintenance" element={<Maintenance />} />
                   <Route path="uk-compliance" element={<UKCompliance />} />
