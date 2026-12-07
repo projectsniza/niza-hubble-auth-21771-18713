@@ -19,6 +19,10 @@
 //   A login whose custom role has Documents switched OFF gets no emails at all.
 //   Documents of staff who have left are left out (status, leaving reason, leaving date or Scheduling "left").
 //
+//   POST { action: "explain", email }       why one address does / does not get alerts (sends nothing)
+//   POST { catch_up_email }                  send that one person everything currently due for them, once
+// The sent log is per person, so someone given access later still gets the next steps.
+//
 // Secrets: RESEND_API_KEY (already used by the login-code emails), optional RESEND_FROM_EMAIL, APP_URL.
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
@@ -106,11 +110,16 @@ serve(async (req) => {
     if (!allowed) return json({ success: false, error: "Only a Super Admin can run document alerts" }, 403);
 
     let action = "run";
+    let onlyEmail = "";
     try {
       const body = await req.json();
-      if (body?.action === "preview") action = "preview";
+      if (body?.action === "preview" || body?.action === "explain") action = body.action;
+      // explain: why one email address does / does not get alerts (sends nothing)
+      // catch_up_email: send that one person everything currently due for them, once
+      onlyEmail = String(body?.email || body?.catch_up_email || "").trim().toLowerCase();
+      if (body?.catch_up_email && action === "run") action = "catch_up";
     } catch (_e) { /* no body = run */ }
-    const dryRun = action === "preview";
+    const dryRun = action === "preview" || action === "explain";
 
     // ---- settings -------------------------------------------------------------------------------------------
     const { data: settingsRows } = await admin
@@ -186,15 +195,24 @@ serve(async (req) => {
     const branchName = new Map<string, string>((branchRows || []).map((b: Row) => [b.id, b.name]));
 
     // ---- work out what is due ----------------------------------------------------------------------------------
-    const logged = new Set<string>();
+    // The sent log is per person (recipient_id). Rows written before that existed carry the zero id and count as
+    // "already sent to everyone", so nobody is emailed a second time for a step they were already told about.
+    const ALL = "00000000-0000-0000-0000-000000000000";
+    const sentToAll = new Set<string>();
+    const sentTo = new Set<string>();
     for (const part of chunk(docs.map((d) => d.id), 100)) {
       const { data } = await admin
         .from("document_alert_log")
-        .select("document_id, kind, due_date, interval_days")
+        .select("document_id, kind, due_date, interval_days, recipient_id")
         .in("document_id", part);
-      (data || []).forEach((l: Row) => logged.add(`${l.document_id}|${l.kind}|${l.due_date}|${l.interval_days}`));
+      (data || []).forEach((l: Row) => {
+        const k = `${l.document_id}|${l.kind}|${l.due_date}|${l.interval_days}`;
+        if (!l.recipient_id || l.recipient_id === ALL) sentToAll.add(k);
+        else sentTo.add(`${k}|${l.recipient_id}`);
+      });
     }
 
+    // Every document that is in a follow-up window or overdue, with the steps it has reached.
     const alerts: Alert[] = [];
     for (const d of docs) {
       const empId = employeeIdOf(d);
@@ -209,22 +227,10 @@ serve(async (req) => {
         if (!due) continue;
         const days = toDay(due) - today;
         const dueDate = due.slice(0, 10);
-        let toLog: number[] = [];
-        let overdue = false;
-
-        if (days < 0) {
-          overdue = true;
-          if (logged.has(`${d.id}|${kind}|${dueDate}|0`)) continue;
-          toLog = [0];
-        } else {
-          const crossed = intervals.filter((i: number) => days <= i);
-          const fresh = crossed.filter((i: number) => !logged.has(`${d.id}|${kind}|${dueDate}|${i}`));
-          if (fresh.length === 0) continue;
-          toLog = crossed; // remember every step already reached, so only the next one triggers later
-        }
-
+        const steps: number[] = days < 0 ? [0] : intervals.filter((i: number) => days <= i);
+        if (!steps.length) continue;
         alerts.push({
-          docId: d.id, kind, dueDate, days, overdue, intervalsToLog: toLog,
+          docId: d.id, kind, dueDate, days, overdue: days < 0, intervalsToLog: steps,
           title: d.title || d.file_name || "Document",
           fileName: d.file_name || "",
           employeeName: emp ? `${emp.first_name || ""} ${emp.last_name || ""}`.trim() : "—",
@@ -235,9 +241,10 @@ serve(async (req) => {
         });
       }
     }
-    if (alerts.length === 0) return json({ success: true, dryRun, documents: 0, emails: 0, message: "Nothing new is due." });
 
     // ---- who gets them ------------------------------------------------------------------------------------------
+    // Candidates: everyone with a Super Admin / HR / Store row in user_roles, PLUS every login on an active custom
+    // role whose base role is HR / Store / Super Admin (their role can come from the custom role alone).
     const { data: roleRows } = await admin.from("user_roles").select("user_id, role").in("role", ["super_admin", "hr", "manager"]);
     const roleOf = new Map<string, Person["role"]>();
     const rank = { super_admin: 3, hr: 2, manager: 1 } as const;
@@ -246,67 +253,110 @@ serve(async (req) => {
       if (!cur || rank[r.role as Person["role"]] > rank[cur]) roleOf.set(r.user_id, r.role);
     });
 
-    const profiles: Row[] = [];
+    const PROFILE_COLS = "id, email, name, display_name, organization_id, branch_id, hr_access_level, is_active, custom_role_id";
+    const profileById = new Map<string, Row>();
     for (const part of chunk([...roleOf.keys()], 100)) {
-      const { data } = await admin
-        .from("profiles")
-        .select("id, email, name, display_name, organization_id, branch_id, hr_access_level, is_active, custom_role_id")
-        .in("id", part);
-      profiles.push(...(data || []));
+      const { data } = await admin.from("profiles").select(PROFILE_COLS).in("id", part);
+      (data || []).forEach((p: Row) => profileById.set(p.id, p));
     }
+    {
+      const { data } = await admin.from("profiles").select(PROFILE_COLS).not("custom_role_id", "is", null).limit(5000);
+      (data || []).forEach((p: Row) => profileById.set(p.id, p));
+    }
+    const profiles = [...profileById.values()];
 
     const customIds = [...new Set(profiles.map((p: Row) => p.custom_role_id).filter(Boolean))];
     const customRoles = new Map<string, Row>();
-    if (customIds.length) {
-      const { data } = await admin.from("custom_roles").select("id, base_role, organization_id, branch_id, branch_ids, is_active, permissions").in("id", customIds);
+    for (const part of chunk(customIds, 100)) {
+      const { data } = await admin.from("custom_roles").select("id, name, base_role, organization_id, branch_id, branch_ids, is_active, permissions").in("id", part);
       (data || []).forEach((c: Row) => customRoles.set(c.id, c));
     }
 
+    const STAFF_ROLES = ["super_admin", "hr", "manager"];
     const people: Person[] = [];
+    const why = new Map<string, string>(); // email → reason they are left out (for "explain")
     for (const p of profiles) {
-      if (p.is_active === false || !p.email) continue;
-      let role = roleOf.get(p.id)!;
+      const email = String(p.email || "").toLowerCase();
+      if (!p.email) continue;
+      if (p.is_active === false) { why.set(email, "The login is deactivated."); continue; }
+      const cr = p.custom_role_id ? customRoles.get(p.custom_role_id) : null;
+      const crActive = Boolean(cr && cr.is_active !== false);
+      // Role: Super Admin in user_roles always wins; otherwise the custom role's base role; otherwise user_roles.
+      let role: Person["role"] | undefined = roleOf.get(p.id) === "super_admin"
+        ? "super_admin"
+        : (crActive && STAFF_ROLES.includes(cr!.base_role) ? cr!.base_role : roleOf.get(p.id));
+      if (!role) { why.set(email, "Not a Super Admin, HR or Store login (no matching role, and no active custom role with one)."); continue; }
+
+      // A login on a custom role only gets these emails when that role has Documents switched on.
+      if (p.custom_role_id && role !== "super_admin") {
+        if (!cr) { why.set(email, "Its custom role could not be found."); continue; }
+        if (!crActive) { why.set(email, `Its custom role "${cr.name}" is switched off.`); continue; }
+        const perms = typeof cr.permissions === "string" ? (() => { try { return JSON.parse(cr.permissions); } catch { return {}; } })() : (cr.permissions || {});
+        if (perms.documents !== true && perms.documents !== "true") { why.set(email, `Documents is switched off in its custom role "${cr.name}".`); continue; }
+      }
+
       let level = (p.hr_access_level as Person["level"]) || "full";
       let orgId: string | null = p.organization_id ?? null;
       let branchIds: string[] = p.branch_id ? [p.branch_id] : [];
-      const cr = p.custom_role_id ? customRoles.get(p.custom_role_id) : null;
-      // A login on a custom role only gets these emails when that role has Documents switched on.
-      // (A Super Admin always does; HR and store logins without a custom role keep their default access.)
-      if (p.custom_role_id && role !== "super_admin") {
-        const documentsOn = Boolean(cr && cr.is_active !== false && cr.permissions && cr.permissions.documents === true);
-        if (!documentsOn && !(cr && cr.base_role === "super_admin")) continue;
-      }
-      if (cr && cr.is_active !== false) {
-        if (cr.base_role === "hr" || cr.base_role === "manager" || cr.base_role === "super_admin") role = cr.base_role;
-        const ids: string[] = (cr.branch_ids && cr.branch_ids.length ? cr.branch_ids : cr.branch_id ? [cr.branch_id] : []) as string[];
-        if (ids.length) { level = "branch"; branchIds = ids; orgId = cr.organization_id ?? orgId; }
-        else if (cr.organization_id) { level = "organization"; orgId = cr.organization_id; }
+      if (crActive) {
+        const ids: string[] = (cr!.branch_ids && cr!.branch_ids.length ? cr!.branch_ids : cr!.branch_id ? [cr!.branch_id] : []) as string[];
+        if (ids.length) { level = "branch"; branchIds = ids; orgId = cr!.organization_id ?? orgId; }
+        else if (cr!.organization_id) { level = "organization"; orgId = cr!.organization_id; }
       }
       people.push({ id: p.id, email: p.email, name: p.display_name || p.name || p.email, role, level, orgId, branchIds });
     }
 
-    const canSee = (person: Person, a: Alert): boolean => {
+    const canSee = (person: Person, al: Alert): boolean => {
       if (person.role === "super_admin") return true;
-      if (person.role === "manager") return Boolean(a.branchId && person.branchIds.includes(a.branchId));
-      // hr
+      if (person.role === "manager") return Boolean(al.branchId && person.branchIds.includes(al.branchId));
       if (person.level === "full") return true;
-      if (person.level === "organization") return Boolean(person.orgId && a.orgId === person.orgId);
-      return Boolean(a.branchId && person.branchIds.includes(a.branchId));
+      if (person.level === "organization") return Boolean(person.orgId && al.orgId === person.orgId);
+      return Boolean(al.branchId && person.branchIds.includes(al.branchId));
     };
+    // Has this person NOT yet been told about at least one step of the alert?
+    const isNewFor = (person: Person, al: Alert, ignoreOldGlobalLog: boolean) =>
+      al.intervalsToLog.some((i) => {
+        const k = `${al.docId}|${al.kind}|${al.dueDate}|${i}`;
+        return !sentTo.has(`${k}|${person.id}`) && (ignoreOldGlobalLog || !sentToAll.has(k));
+      });
 
+    // ---- explain one address (sends nothing) ----
+    if (action === "explain") {
+      const person = people.find((x) => x.email.toLowerCase() === onlyEmail);
+      const profile = profiles.find((x) => String(x.email || "").toLowerCase() === onlyEmail);
+      const cr = profile?.custom_role_id ? customRoles.get(profile.custom_role_id) : null;
+      const inScope = person ? alerts.filter((al) => canSee(person, al)) : [];
+      return json({
+        success: true, email: onlyEmail,
+        found_login: Boolean(profile),
+        role_in_user_roles: profile ? roleOf.get(profile.id) || null : null,
+        custom_role: cr ? { name: cr.name, base_role: cr.base_role, active: cr.is_active !== false, documents: (cr.permissions || {}).documents ?? null, organization_id: cr.organization_id, branches: cr.branch_ids || (cr.branch_id ? [cr.branch_id] : []) } : null,
+        gets_alerts: Boolean(person),
+        reason_left_out: person ? null : (why.get(onlyEmail) || (profile ? "Not a Super Admin, HR or Store login." : "No login with this email.")),
+        role_used: person?.role || null, scope: person ? { level: person.level, organization_id: person.orgId, branches: person.branchIds } : null,
+        documents_in_scope_now: inScope.length,
+        not_yet_sent_to_them: person ? inScope.filter((al) => isNewFor(person, al, false)).length : 0,
+        would_get_with_catch_up: person ? inScope.filter((al) => isNewFor(person, al, true)).length : 0,
+      });
+    }
+
+    const catchUp = action === "catch_up";
     const perPerson = new Map<string, Alert[]>();
     for (const person of people) {
-      const mine = alerts.filter((a) => canSee(person, a));
+      if (onlyEmail && person.email.toLowerCase() !== onlyEmail) continue;
+      const mine = alerts.filter((al) => canSee(person, al) && isNewFor(person, al, catchUp));
       if (mine.length) perPerson.set(person.id, mine);
     }
 
     if (dryRun) {
       return json({
-        success: true, dryRun: true, documents: new Set(alerts.map((a) => `${a.docId}|${a.kind}`)).size,
+        success: true, dryRun: true,
+        documents: new Set([...perPerson.values()].flat().map((al) => `${al.docId}|${al.kind}`)).size,
         emails: perPerson.size,
-        recipients: people.filter((p) => perPerson.has(p.id)).map((p) => ({ name: p.name, role: p.role, count: perPerson.get(p.id)!.length })),
+        recipients: people.filter((x) => perPerson.has(x.id)).map((x) => ({ name: x.name, email: x.email, role: x.role, count: perPerson.get(x.id)!.length })),
       });
     }
+    if (perPerson.size === 0) return json({ success: true, dryRun: false, documents: 0, emails: 0, message: "Nothing new is due." });
 
     // ---- send ---------------------------------------------------------------------------------------------------
     const resendKey = Deno.env.get("RESEND_API_KEY");
@@ -314,14 +364,15 @@ serve(async (req) => {
     const from = Deno.env.get("RESEND_FROM_EMAIL") || "Niza Group <alerts@nizagroup.uk>";
     const appUrl = Deno.env.get("APP_URL") || "";
 
-    const delivered = new Set<string>(); // "docId|kind|dueDate" that reached at least one person
     let sent = 0;
     let failed = 0;
+    const logRowsToWrite: Row[] = [];
+    const deliveredDocs = new Set<string>();
     for (const person of people) {
       const mine = perPerson.get(person.id);
       if (!mine) continue;
       const html = buildEmail(person, mine, appUrl);
-      const overdueN = mine.filter((a) => a.overdue).length;
+      const overdueN = mine.filter((al) => al.overdue).length;
       const soonN = mine.length - overdueN;
       const subject = `Document alerts: ${soonN ? `${soonN} due soon` : ""}${soonN && overdueN ? ", " : ""}${overdueN ? `${overdueN} overdue` : ""}`;
       const res = await fetch("https://api.resend.com/emails", {
@@ -331,26 +382,23 @@ serve(async (req) => {
       });
       if (res.ok) {
         sent++;
-        mine.forEach((a) => delivered.add(`${a.docId}|${a.kind}|${a.dueDate}`));
+        // remember, for THIS person, every step of every alert they were sent
+        for (const al of mine) {
+          deliveredDocs.add(`${al.docId}|${al.kind}|${al.dueDate}`);
+          for (const i of al.intervalsToLog) {
+            logRowsToWrite.push({ document_id: al.docId, kind: al.kind, due_date: al.dueDate, interval_days: i, recipient_id: person.id });
+          }
+        }
       } else {
         failed++;
         console.error("Resend failed", person.email, res.status, await res.text());
       }
     }
-
-    // remember what was sent
-    const logRowsToWrite: Row[] = [];
-    for (const a of alerts) {
-      if (!delivered.has(`${a.docId}|${a.kind}|${a.dueDate}`)) continue;
-      for (const i of a.intervalsToLog) {
-        logRowsToWrite.push({ document_id: a.docId, kind: a.kind, due_date: a.dueDate, interval_days: i });
-      }
-    }
     for (const part of chunk(logRowsToWrite, 500)) {
-      await admin.from("document_alert_log").upsert(part, { onConflict: "document_id,kind,due_date,interval_days", ignoreDuplicates: true });
+      await admin.from("document_alert_log").upsert(part, { onConflict: "document_id,kind,due_date,interval_days,recipient_id", ignoreDuplicates: true });
     }
 
-    return json({ success: true, dryRun: false, documents: delivered.size, emails: sent, failed });
+    return json({ success: true, dryRun: false, documents: deliveredDocs.size, emails: sent, failed });
   } catch (e) {
     console.error("document-expiry-alerts error", e);
     return json({ success: false, error: (e as Error).message }, 500);
