@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { Search, Download, Printer, Grid3x3, List } from 'lucide-react';
+import { useNavigate } from 'react-router-dom';
+import { Search, ExternalLink, Grid3x3, List } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
@@ -15,14 +16,21 @@ import { Badge } from '@/components/ui/badge';
 export default function Templates() {
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
+  const [folder, setFolder] = useState('all');
+  const navigate = useNavigate();
 
-  const templates = [
-    { id: 1, name: 'Employee ID Card', type: 'ID Card', folder: 'Identity' },
-    { id: 2, name: 'Visiting Card - Manager', type: 'Business Card', folder: 'Business Cards' },
-    { id: 3, name: 'Email Signature Standard', type: 'Email Signature', folder: 'Email' },
-    { id: 4, name: 'Letterhead Template', type: 'Document', folder: 'Documents' },
-    { id: 5, name: 'Certificate of Employment', type: 'Certificate', folder: 'HR Documents' },
+  // Each entry opens its designer in Niza Templates, where it can be filled in, downloaded and printed.
+  const allTemplates = [
+    { id: 1, name: 'Employee ID Card', type: 'ID Card', folder: 'Identity', key: 'identity', route: '/niza-templates/id-cards' },
+    { id: 2, name: 'Visiting Card - Manager', type: 'Business Card', folder: 'Business Cards', key: 'business', route: '/niza-templates/business-cards' },
+    { id: 3, name: 'Email Signature Standard', type: 'Email Signature', folder: 'Email', key: 'email', route: '/niza-templates/email-signature' },
+    { id: 4, name: 'Letterhead Template', type: 'Document', folder: 'Documents', key: 'documents', route: '/niza-templates/letterhead' },
+    { id: 5, name: 'Store & HR Documents', type: 'HR Document', folder: 'HR Documents', key: 'hr', route: '/niza-templates/store-hr' },
   ];
+  const q = searchQuery.trim().toLowerCase();
+  const templates = allTemplates.filter(t =>
+    (folder === 'all' || t.key === folder) &&
+    (!q || `${t.name} ${t.type} ${t.folder}`.toLowerCase().includes(q)));
 
   return (
     <div className="p-6 space-y-6">
@@ -41,7 +49,7 @@ export default function Templates() {
             className="pl-10"
           />
         </div>
-        <Select defaultValue="all">
+        <Select value={folder} onValueChange={setFolder}>
           <SelectTrigger className="w-48">
             <SelectValue placeholder="Filter by folder" />
           </SelectTrigger>
@@ -51,6 +59,7 @@ export default function Templates() {
             <SelectItem value="business">Business Cards</SelectItem>
             <SelectItem value="email">Email</SelectItem>
             <SelectItem value="documents">Documents</SelectItem>
+            <SelectItem value="hr">HR Documents</SelectItem>
           </SelectContent>
         </Select>
         <div className="flex gap-1 border rounded-lg p-1">
@@ -73,7 +82,9 @@ export default function Templates() {
         </div>
       </div>
 
-      {viewMode === 'grid' ? (
+      {templates.length === 0 ? (
+        <p className="text-sm text-muted-foreground text-center py-12">No templates match your search.</p>
+      ) : viewMode === 'grid' ? (
         <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
           {templates.map((template) => (
             <Card key={template.id} className="group hover:shadow-lg transition-shadow">
@@ -88,16 +99,10 @@ export default function Templates() {
                     <span className="text-xs text-muted-foreground">{template.folder}</span>
                   </div>
                 </div>
-                <div className="flex gap-2">
-                  <Button size="sm" variant="outline" className="flex-1 gap-2">
-                    <Download className="h-3 w-3" />
-                    Download
-                  </Button>
-                  <Button size="sm" variant="outline" className="gap-2">
-                    <Printer className="h-3 w-3" />
-                    Print
-                  </Button>
-                </div>
+                <Button size="sm" variant="outline" className="w-full gap-2" onClick={() => navigate(template.route)}>
+                  <ExternalLink className="h-3 w-3" />
+                  Open to download or print
+                </Button>
               </CardContent>
             </Card>
           ))}
@@ -120,16 +125,10 @@ export default function Templates() {
                       </div>
                     </div>
                   </div>
-                  <div className="flex gap-2">
-                    <Button size="sm" variant="outline" className="gap-2">
-                      <Download className="h-3 w-3" />
-                      Download
-                    </Button>
-                    <Button size="sm" variant="outline" className="gap-2">
-                      <Printer className="h-3 w-3" />
-                      Print
-                    </Button>
-                  </div>
+                  <Button size="sm" variant="outline" className="gap-2" onClick={() => navigate(template.route)}>
+                    <ExternalLink className="h-3 w-3" />
+                    Open to download or print
+                  </Button>
                 </div>
               ))}
             </div>

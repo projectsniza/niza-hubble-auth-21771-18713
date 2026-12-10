@@ -219,22 +219,26 @@ export default function OnboardingSettings() {
   // Toggle form setting
   const handleToggleFormSetting = async (formType: string, enabled: boolean) => {
     try {
-      const existing = formSettings.find(s => s.form_type === formType);
+      const existing = formSettings.find(s => s.form_type === formType && s.id);
+      // Saves must be checked: a rejected save used to show "enabled" while nothing was stored.
       if (existing) {
-        await supabase
+        const { error } = await supabase
           .from('onboarding_form_settings')
           .update({ enabled })
           .eq('id', existing.id);
+        if (error) throw error;
       } else {
-        await supabase
+        const { data: created, error } = await supabase
           .from('onboarding_form_settings')
-          .insert({ form_type: formType, enabled, form_order: formSettings.length + 1 });
+          .insert({ form_type: formType, enabled, form_order: formSettings.length + 1 })
+          .select('*')
+          .single();
+        if (error) throw error;
+        setFormSettings([...formSettings.filter(s => s.form_type !== formType), created as any]);
       }
-      const updatedSettings = existing 
-        ? formSettings.map(s => s.form_type === formType ? { ...s, enabled } : s)
-        : [...formSettings, { id: '', form_type: formType, enabled, form_order: formSettings.length + 1, is_locked: false, organization_id: null, branch_id: null, created_at: '', updated_at: '' }];
-      setFormSettings(updatedSettings);
-      toast.success(`${formType.replace('_', ' ')} form ${enabled ? 'enabled' : 'disabled'}`);
+      if (existing) setFormSettings(formSettings.map(s => s.form_type === formType ? { ...s, enabled } : s));
+      const label = formType === 'auto_save_forms_to_documents' ? 'Auto-save forms to Documents' : `${formType.replace(/_/g, ' ')} form`;
+      toast.success(`${label} ${enabled ? 'enabled' : 'disabled'}`);
     } catch (error: any) {
       toast.error(error.message);
     }
@@ -450,6 +454,49 @@ export default function OnboardingSettings() {
     } finally {
       setIsSaving(false);
     }
+  };
+
+  // Contract template file: stored in the documents bucket and linked on the template.
+  const [uploadingTemplateId, setUploadingTemplateId] = useState<string | null>(null);
+  const handleUploadTemplateFile = async (template: ContractTemplate, file: File) => {
+    if (file.size > 20 * 1024 * 1024) { toast.error('File is larger than 20 MB'); return; }
+    setUploadingTemplateId(template.id);
+    try {
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const path = `contract-templates/${template.id}/${Date.now()}_${safeName}`;
+      const { error: upErr } = await supabase.storage.from('documents').upload(path, file, { upsert: false, contentType: file.type || undefined });
+      if (upErr) throw upErr;
+      const { data: saved, error } = await supabase
+        .from('contract_templates')
+        .update({ template_file_path: path })
+        .eq('id', template.id)
+        .select('id');
+      if (error || !saved?.length) {
+        await supabase.storage.from('documents').remove([path]);
+        throw error || new Error('The template could not be updated');
+      }
+      // Remove the file this one replaces
+      if (template.template_file_path) await supabase.storage.from('documents').remove([template.template_file_path]);
+      setContractTemplates(prev => prev.map(t => t.id === template.id ? { ...t, template_file_path: path } : t));
+      toast.success(`File ${template.template_file_path ? 'replaced' : 'uploaded'} for ${template.name}`);
+    } catch (error: any) {
+      toast.error(error?.message || 'Upload failed');
+    } finally {
+      setUploadingTemplateId(null);
+    }
+  };
+
+  const handlePreviewTemplateFile = async (template: ContractTemplate) => {
+    if (!template.template_file_path) return;
+    // Open the tab now so the browser doesn't block it as a pop-up
+    const win = window.open('', '_blank');
+    const { data, error } = await supabase.storage.from('documents').createSignedUrl(template.template_file_path, 600);
+    if (error || !data?.signedUrl) {
+      win?.close();
+      toast.error(error?.message || 'Could not open the file');
+      return;
+    }
+    if (win) win.location.href = data.signedUrl; else window.location.href = data.signedUrl;
   };
 
   const handleDeleteTemplate = async (id: string) => {
@@ -949,11 +996,35 @@ export default function OnboardingSettings() {
               </div>
 
               <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm">
-                  <Upload className="h-4 w-4 mr-1" />
-                  Upload
+                <input
+                  id={`contract-template-file-${template.id}`}
+                  type="file"
+                  accept=".pdf,.doc,.docx"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = '';
+                    if (file) handleUploadTemplateFile(template, file);
+                  }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={uploadingTemplateId === template.id}
+                  onClick={() => document.getElementById(`contract-template-file-${template.id}`)?.click()}
+                >
+                  {uploadingTemplateId === template.id
+                    ? <Loader2 className="h-4 w-4 mr-1 animate-spin" />
+                    : <Upload className="h-4 w-4 mr-1" />}
+                  {template.template_file_path ? 'Replace' : 'Upload'}
                 </Button>
-                <Button variant="outline" size="sm">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={!template.template_file_path}
+                  title={template.template_file_path ? 'Open the uploaded file' : 'Upload a file first'}
+                  onClick={() => handlePreviewTemplateFile(template)}
+                >
                   <Eye className="h-4 w-4 mr-1" />
                   Preview
                 </Button>

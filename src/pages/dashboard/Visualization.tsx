@@ -77,7 +77,7 @@ export default function Visualization() {
               supabase.from('lottery_daily_records').select('id, stock_begin, activated_tickets, stock_end, tickets_sold, returned_tickets').gte('record_date', todayISO),
             ).limit(20),
             byBranch(supabase.from('daily_reports').select('id', { count: 'exact', head: true }).gte('created_at', todayISO)),
-            byBranch(supabase.from('maintenance_tickets').select('id, title, priority, status, created_at').in('status', ['open', 'in_progress'])).limit(8),
+            byBranch(supabase.from('maintenance_tickets').select('id, title, priority, status, created_at').in('status', ['pending', 'in_progress'])).limit(8),
             byBranch(supabase.from('leave_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending')),
           ]);
 

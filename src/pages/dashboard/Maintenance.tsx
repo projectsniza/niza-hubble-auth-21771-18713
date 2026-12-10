@@ -383,15 +383,17 @@ export default function Maintenance() {
 
   const canDeleteTicket = useCallback((ticket: MaintenanceTicket) => {
     if (!user) return false;
-    if (user.role === 'super_admin' || user.role === 'hr') return true;
-    if (user.role === 'manager' && ticket.reported_by === user.id) return true;
+    // Same as the database rule: Super Admin deletes any ticket; HR and store logins only their own.
+    if (user.role === 'super_admin') return true;
+    if ((user.role === 'hr' || user.role === 'manager') && ticket.reported_by === user.id) return true;
     return false;
   }, [user]);
 
   const handleDeleteTicket = async (ticket: MaintenanceTicket) => {
     try {
-      const { error } = await supabase.from('maintenance_tickets').delete().eq('id', ticket.id);
+      const { data: removed, error } = await supabase.from('maintenance_tickets').delete().eq('id', ticket.id).select('id');
       if (error) throw error;
+      if (!removed || removed.length === 0) throw new Error('This ticket was not deleted: you can only delete tickets you reported.');
 
       toast({
         title: 'Deleted',

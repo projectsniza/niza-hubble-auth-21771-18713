@@ -104,10 +104,10 @@ export function useNotificationCounts() {
       }
 
       if (notEmployee) {
-        promises.push((async () => { try { const r = await supabase.from('maintenance_tickets').select('*', { count: 'exact', head: true }).in('status', ['open', 'in_progress']); pendingMaintenance = r.count || 0; } catch {} })());
+        promises.push((async () => { try { const r = await supabase.from('maintenance_tickets').select('*', { count: 'exact', head: true }).in('status', ['pending', 'in_progress']); pendingMaintenance = r.count || 0; } catch {} })());
         promises.push((async () => { try { const r = await supabase.from('drive_offs').select('*', { count: 'exact', head: true }).gte('created_at', sevenDaysAgo); driveOffsCount = r.count || 0; } catch {} })());
         promises.push((async () => { try { const r = await supabase.from('daily_reports').select('*', { count: 'exact', head: true }).gte('created_at', today.toISOString()); dailyReportsCount = r.count || 0; } catch {} })());
-        promises.push((async () => { try { const r = await supabase.from('performance_reviews').select('*', { count: 'exact', head: true }).eq('status', 'pending'); pendingPerformance = r.count || 0; } catch {} })());
+        promises.push((async () => { try { const r = await supabase.from('performance_reviews').select('*', { count: 'exact', head: true }).in('status', ['draft', 'submitted']); pendingPerformance = r.count || 0; } catch {} })());
       }
 
       promises.push((async () => { try { const r = await supabase.from('events').select('*', { count: 'exact', head: true }).gte('created_at', sevenDaysAgo); newEvents = r.count || 0; } catch {} })());

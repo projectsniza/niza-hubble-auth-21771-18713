@@ -466,15 +466,17 @@ export default function DailyReports() {
 
   const canDeleteReport = useCallback((report: DailyReport) => {
     if (!user) return false;
-    if (user.role === 'super_admin' || user.role === 'hr') return true;
-    if (user.role === 'manager' && report.submitted_by === user.id) return true;
+    // Same as the database rule: Super Admin deletes any report; HR and store logins only their own.
+    if (user.role === 'super_admin') return true;
+    if ((user.role === 'hr' || user.role === 'manager') && report.submitted_by === user.id) return true;
     return false;
   }, [user]);
 
   const handleDeleteReport = async (report: DailyReport) => {
     try {
-      const { error } = await supabase.from('daily_reports').delete().eq('id', report.id);
+      const { data: removed, error } = await supabase.from('daily_reports').delete().eq('id', report.id).select('id');
       if (error) throw error;
+      if (!removed || removed.length === 0) throw new Error('This report was not deleted: you can only delete reports you submitted.');
 
       toast({
         title: 'Deleted',

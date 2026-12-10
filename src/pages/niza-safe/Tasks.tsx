@@ -55,6 +55,14 @@ interface SafetyTask {
   branch?: { name: string } | null;
 }
 
+// Names for the task types the database stores.
+const TASK_TYPE_LABEL: Record<string, string> = {
+  general: 'General', risk_assessment: 'Risk Assessment', coshh_followup: 'COSHH Follow-up',
+  hazard_corrective: 'Hazard Corrective', accident_investigation: 'Incident Investigation',
+  near_miss_prevention: 'Near-miss Prevention', method_statement_review: 'Method Statement Review',
+};
+const taskTypeLabel = (t?: string | null) => (t ? TASK_TYPE_LABEL[t] || t.replace(/_/g, ' ') : 'General');
+
 export default function Tasks() {
   const { user } = useAuth();
   const { toast } = useToast();
@@ -516,7 +524,7 @@ export default function Tasks() {
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="capitalize">{task.task_type?.replace('_', ' ')}</TableCell>
+                  <TableCell className="capitalize">{taskTypeLabel(task.task_type)}</TableCell>
                   <TableCell>{getPriorityBadge(task.priority)}</TableCell>
                   <TableCell>
                     {task.due_date ? (
@@ -618,10 +626,11 @@ export default function Tasks() {
                   <SelectContent>
                     <SelectItem value="general">General</SelectItem>
                     <SelectItem value="risk_assessment">Risk Assessment</SelectItem>
-                    <SelectItem value="coshh">COSHH Follow-up</SelectItem>
-                    <SelectItem value="hazard">Hazard Corrective</SelectItem>
-                    <SelectItem value="incident">Incident Investigation</SelectItem>
-                    <SelectItem value="method_statement">Method Statement Review</SelectItem>
+                    <SelectItem value="coshh_followup">COSHH Follow-up</SelectItem>
+                    <SelectItem value="hazard_corrective">Hazard Corrective</SelectItem>
+                    <SelectItem value="accident_investigation">Incident Investigation</SelectItem>
+                    <SelectItem value="near_miss_prevention">Near-miss Prevention</SelectItem>
+                    <SelectItem value="method_statement_review">Method Statement Review</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -748,7 +757,7 @@ export default function Tasks() {
               <div className="grid grid-cols-2 gap-4">
                 <div>
                   <Label className="text-muted-foreground text-xs">Type</Label>
-                  <p className="capitalize">{selectedTask.task_type?.replace('_', ' ') || 'General'}</p>
+                  <p className="capitalize">{taskTypeLabel(selectedTask.task_type)}</p>
                 </div>
                 <div>
                   <Label className="text-muted-foreground text-xs">Priority</Label>

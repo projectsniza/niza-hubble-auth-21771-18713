@@ -98,7 +98,7 @@ export default function Documents() {
   const [showUpload, setShowUpload] = useState(false);
   const [activeTab, setActiveTab] = useState(() => {
     const filter = searchParams.get('filter');
-    return filter === 'overdue' || filter === 'upcoming' || filter === 'audit-checklist' ? filter : 'all';
+    return filter === 'overdue' || filter === 'upcoming' || filter === 'audit-checklist' || filter === 'submissions' ? filter : 'all';
   });
   const [loading, setLoading] = useState(true);
   const [deleteDocId, setDeleteDocId] = useState<string | null>(null);
@@ -243,7 +243,7 @@ export default function Documents() {
   // Update activeTab when URL filter changes
   useEffect(() => {
     const filter = searchParams.get('filter');
-    if (filter === 'overdue' || filter === 'upcoming' || filter === 'audit-checklist') {
+    if (filter === 'overdue' || filter === 'upcoming' || filter === 'audit-checklist' || filter === 'submissions') {
       setActiveTab(filter);
     }
   }, [searchParams]);
@@ -965,7 +965,7 @@ export default function Documents() {
               getRecycleBinCount().then(setRecycleBinCount).catch(() => {});
             }}
           />
-        ) : activeTab === 'submissions' ? (
+        ) : activeTab === 'submissions' && user?.role === 'super_admin' ? (
           <DocumentSubmissionsTab />
         ) : (isOverdueOrUpcoming ? flaggedLoading : loading) ? (
           <div className="flex items-center justify-center h-40">

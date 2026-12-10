@@ -376,7 +376,7 @@ export default function SafetyTasks() {
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="capitalize">{task.task_type?.replace('_', ' ') || 'General'}</TableCell>
+                  <TableCell className="capitalize">{task.task_type ? ({ general: 'General', risk_assessment: 'Risk Assessment', coshh_followup: 'COSHH Follow-up', hazard_corrective: 'Hazard Corrective', accident_investigation: 'Incident Investigation', near_miss_prevention: 'Near-miss Prevention', method_statement_review: 'Method Statement Review' } as Record<string, string>)[task.task_type] || task.task_type.replace(/_/g, ' ') : 'General'}</TableCell>
                   <TableCell>{getPriorityBadge(task.priority || 'medium')}</TableCell>
                   <TableCell>
                     {task.due_date ? (

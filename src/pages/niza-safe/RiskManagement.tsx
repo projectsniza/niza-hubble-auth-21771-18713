@@ -417,7 +417,10 @@ export default function RiskManagement() {
   const getStatusBadgeColor = (status: string) => {
     switch (status) {
       case 'approved': return 'bg-green-500 text-white';
+      case 'completed': return 'bg-green-600 text-white';
       case 'pending': return 'bg-amber-500 text-white';
+      case 'submitted': return 'bg-sky-500 text-white';
+      case 'under_review': return 'bg-amber-500 text-white';
       case 'draft': return 'bg-muted text-muted-foreground';
       case 'resolved': return 'bg-green-500 text-white';
       case 'reported': return 'bg-blue-500 text-white';
@@ -788,7 +791,7 @@ export default function RiskManagement() {
                       <Label>Update Status</Label>
                       <Select value={selectedItem.status} onValueChange={(v) => { updateStatus(selectedItem.id, 'risk', v); setShowViewDialog(false); }}>
                         <SelectTrigger><SelectValue /></SelectTrigger>
-                        <SelectContent><SelectItem value="draft">Draft</SelectItem><SelectItem value="pending">Pending</SelectItem><SelectItem value="approved">Approved</SelectItem></SelectContent>
+                        <SelectContent><SelectItem value="draft">Draft</SelectItem><SelectItem value="submitted">Submitted</SelectItem><SelectItem value="under_review">Under review</SelectItem><SelectItem value="approved">Approved</SelectItem><SelectItem value="completed">Completed</SelectItem></SelectContent>
                       </Select>
                     </div>
                   )}

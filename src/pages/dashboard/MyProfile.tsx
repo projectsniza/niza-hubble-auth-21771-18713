@@ -30,6 +30,26 @@ export default function MyProfile() {
   const [shifts, setShifts] = useState<any[]>([]);
   const [documents, setDocuments] = useState<any[]>([]);
   const [payslips, setPayslips] = useState<any[]>([]);
+  const [downloadingPayslipId, setDownloadingPayslipId] = useState<string | null>(null);
+
+  // Same payslip PDF as the Payroll page, built from this person's own payroll items.
+  const handleDownloadPayslip = async (payslip: any) => {
+    setDownloadingPayslipId(payslip.id);
+    try {
+      const [{ data: categories, error: catError }, { data: items, error: itemError }] = await Promise.all([
+        supabase.from('payroll_categories').select('*').order('name'),
+        supabase.from('payroll_items').select('*').eq('employee_id', payslip.employee_id).eq('month', payslip.month),
+      ]);
+      if (catError) throw catError;
+      if (itemError) throw itemError;
+      const { generatePayslipPDF } = await import('@/lib/payslipPdf');
+      await generatePayslipPDF(payslip, employee, null, (categories || []) as any, items || []);
+    } catch (error: any) {
+      toast({ title: 'Download failed', description: error?.message || 'Could not download the payslip', variant: 'destructive' });
+    } finally {
+      setDownloadingPayslipId(null);
+    }
+  };
   const [trainings, setTrainings] = useState<any[]>([]);
   const [clockIns, setClockIns] = useState<any[]>([]);
   const [showLeaveDialog, setShowLeaveDialog] = useState(false);
@@ -449,7 +469,13 @@ export default function MyProfile() {
                       <TableCell>£{payslip.net_salary?.toLocaleString() || '0'}</TableCell>
                       <TableCell>{format(new Date(payslip.generated_at), 'PPP')}</TableCell>
                       <TableCell>
-                        <Button variant="ghost" size="icon">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="Download payslip"
+                          disabled={downloadingPayslipId === payslip.id}
+                          onClick={() => handleDownloadPayslip(payslip)}
+                        >
                           <Download className="h-4 w-4" />
                         </Button>
                       </TableCell>
