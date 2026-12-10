@@ -13,7 +13,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
-import { Building, User, FileText, CheckCircle, CheckCircle2, FileCheck, Check, XCircle, Download, PenTool, Upload, Type, Calendar, File, AlertCircle, Plus, Eye, X, Pencil, Save, RefreshCw } from 'lucide-react';
+import { Building, User, FileText, CheckCircle, CheckCircle2, FileCheck, Check, XCircle, Download, PenTool, Upload, Type, Calendar, File, AlertCircle, Plus, Eye, X, Pencil, Save, RefreshCw, Trash2 } from 'lucide-react';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { supabase } from '@/integrations/supabase/client';
 import { moveToRecycleBin } from '@/lib/recycleBin';
 import { useAuth } from '@/contexts/AuthContext';
@@ -57,6 +58,10 @@ export default function ContractApprovalDialog({
   const [rtwUploadProgress, setRtwUploadProgress] = useState(0);
   const [justUploadedRtw, setJustUploadedRtw] = useState(false);
   const [showReplaceRtw, setShowReplaceRtw] = useState(false);
+  const [docToDelete, setDocToDelete] = useState<any>(null);
+  const [deletingDoc, setDeletingDoc] = useState(false);
+  // approval.documents is edited in place (upload / delete); this makes the screen redraw afterwards
+  const [, setDocsVersion] = useState(0);
   
   // Document viewer state
   const [viewerUrl, setViewerUrl] = useState<string | null>(null);
@@ -215,6 +220,38 @@ export default function ContractApprovalDialog({
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   };
 
+  const isShareCodeDoc = (doc: any) => {
+    const title = String(doc?.title || '').toLowerCase();
+    return title.includes('right to work') || title.includes('share code') || title.includes('rtw');
+  };
+  // The verified share code document: newest share code / right to work file that has been verified.
+  // (Other verified files, such as a passport, are not share code documents.)
+  const currentVerifiedShareCode = () =>
+    (approval.documents || [])
+      .filter((doc: any) => isShareCodeDoc(doc) && (doc.verified_at || String(doc.title || '').toLowerCase().includes('verified')))
+      .sort((a: any, b: any) => String(b.created_at || '').localeCompare(String(a.created_at || '')))[0];
+
+  const dropDocuments = (ids: string[]) => {
+    approval.documents = (approval.documents || []).filter((doc: any) => !ids.includes(doc.id));
+    setDocsVersion((v) => v + 1);
+  };
+
+  const handleDeleteDocument = async () => {
+    if (!docToDelete) return;
+    setDeletingDoc(true);
+    try {
+      await moveToRecycleBin({ id: docToDelete.id }, user?.name || user?.email || undefined);
+      dropDocuments([docToDelete.id]);
+      setJustUploadedRtw(false);
+      toast.success('Document moved to the Recycle Bin (restorable for 90 days)');
+      setDocToDelete(null);
+    } catch (error: any) {
+      toast.error(error?.message || 'Could not delete this document');
+    } finally {
+      setDeletingDoc(false);
+    }
+  };
+
   const handleUploadRtwDocument = async () => {
     if (!rtwFile || !employee.id) return;
     
@@ -254,7 +291,8 @@ export default function ContractApprovalDialog({
       if (uploadError) throw uploadError;
 
       // Save document record
-      const { error: insertError } = await supabase.from('documents').insert({
+      const previousVerified = showReplaceRtw ? currentVerifiedShareCode() : null;
+      const { data: insertedDoc, error: insertError } = await supabase.from('documents').insert({
         title: 'Right to Work (Verified)',
         file_name: rtwFile.name,
         file_path: filePath,
@@ -267,10 +305,11 @@ export default function ContractApprovalDialog({
         verified_at: new Date().toISOString(),
         verified_by_name: user?.name || 'Super Admin',
         verified_by_role: user?.role || 'super_admin'
-      });
+      }).select('*').single();
       if (insertError) throw insertError;
 
-      // A replacement moves the earlier verified RTW document to the recycle bin (restorable).
+      // A replacement moves the earlier verified share code document(s) to the recycle bin (restorable)
+      // and takes them off this list.
       if (showReplaceRtw) {
         const { data: oldDocs } = await supabase
           .from('documents')
@@ -278,13 +317,21 @@ export default function ContractApprovalDialog({
           .eq('employee_id', employee.id)
           .eq('title', 'Right to Work (Verified)')
           .neq('file_path', filePath);
-        for (const old of oldDocs || []) {
+        const oldIds = new Set<string>((oldDocs || []).map((d: any) => d.id));
+        if (previousVerified?.id) oldIds.add(previousVerified.id);
+        const removed: string[] = [];
+        let blocked = false;
+        for (const id of oldIds) {
           try {
-            await moveToRecycleBin({ id: old.id }, user?.name || user?.email || undefined);
+            await moveToRecycleBin({ id }, user?.name || user?.email || undefined);
+            removed.push(id);
           } catch (archiveError) {
-            console.warn('Could not archive the previous RTW document:', archiveError);
+            blocked = true;
+            console.warn('Could not archive the previous share code document:', archiveError);
           }
         }
+        if (removed.length) dropDocuments(removed);
+        if (blocked) toast.warning('The new file is saved. The old one could not be removed: only a Super Admin can delete documents.');
       }
 
       clearInterval(interval);
@@ -298,19 +345,8 @@ export default function ContractApprovalDialog({
       if (!approval.documents) {
         approval.documents = [];
       }
-      approval.documents.push({
-        id: 'temp-' + Date.now(),
-        title: 'Right to Work (Verified)',
-        file_name: rtwFile.name,
-        file_path: filePath,
-        file_type: rtwFile.type,
-        file_size: rtwFile.size,
-        expiry_date: rtwExpiry || null,
-        created_at: new Date().toISOString(),
-        verified_at: new Date().toISOString(),
-        verified_by_name: user?.name || 'Super Admin',
-        verified_by_role: user?.role || 'super_admin'
-      });
+      approval.documents.push(insertedDoc);
+      setDocsVersion((v) => v + 1);
 
       setTimeout(() => {
         setRtwFile(null);
@@ -628,11 +664,7 @@ export default function ContractApprovalDialog({
 
             {/* RTW Upload Section for Super Admin - Unique Share Code Design */}
             {(() => {
-              const verifiedRtwDoc = (approval.documents || []).find((doc: any) => 
-                doc.verified_at || 
-                doc.title?.toLowerCase().includes('right to work (verified)') ||
-                (doc.title?.toLowerCase().includes('right to work') && doc.title?.toLowerCase().includes('verified'))
-              );
+              const verifiedRtwDoc = currentVerifiedShareCode();
               const isRtwUploaded = justUploadedRtw || !!verifiedRtwDoc;
 
               return (
@@ -839,7 +871,7 @@ export default function ContractApprovalDialog({
                       </div>
                       <div className="space-y-2">
                         {shareCodeDocs.map((doc: any) => (
-                          <div key={doc.id} className="flex items-center justify-between p-3 rounded-lg bg-white/60 dark:bg-background/40 border border-amber-200">
+                          <div key={doc.id} className="flex items-center justify-between gap-2 p-3 rounded-lg bg-white/60 dark:bg-background/40 border border-amber-200">
                             <div className="flex items-center gap-3">
                               <div className="h-8 w-8 rounded-lg bg-amber-500/20 flex items-center justify-center">
                                 <File className="h-4 w-4 text-amber-600" />
@@ -861,22 +893,36 @@ export default function ContractApprovalDialog({
                                 </div>
                               </div>
                             </div>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              onClick={async () => {
-                                const { data } = await supabase.storage
-                                  .from('documents')
-                                  .createSignedUrl(doc.file_path, 3600);
-                                if (data?.signedUrl) {
-                                  setViewerUrl(data.signedUrl);
-                                  setViewerTitle(doc.title || doc.file_name || 'Document');
-                                }
-                              }}
-                            >
-                              <Eye className="h-4 w-4 mr-2" />
-                              View
-                            </Button>
+                            <div className="flex shrink-0 items-center gap-2">
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                onClick={async () => {
+                                  const { data } = await supabase.storage
+                                    .from('documents')
+                                    .createSignedUrl(doc.file_path, 3600);
+                                  if (data?.signedUrl) {
+                                    setViewerUrl(data.signedUrl);
+                                    setViewerTitle(doc.title || doc.file_name || 'Document');
+                                  }
+                                }}
+                              >
+                                <Eye className="h-4 w-4 mr-2" />
+                                View
+                              </Button>
+                              {user?.role === 'super_admin' && (
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  className="text-destructive hover:text-destructive"
+                                  aria-label={`Delete ${doc.file_name}`}
+                                  title="Delete (moves to Recycle Bin)"
+                                  onClick={() => setDocToDelete(doc)}
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </Button>
+                              )}
+                            </div>
                           </div>
                         ))}
                       </div>
@@ -1259,6 +1305,27 @@ export default function ContractApprovalDialog({
         </Tabs>
       </DialogContent>
     </Dialog>
+
+      <AlertDialog open={!!docToDelete} onOpenChange={(o) => !o && !deletingDoc && setDocToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete this document?</AlertDialogTitle>
+            <AlertDialogDescription>
+              "{docToDelete?.file_name}" will move to the Documents Recycle Bin, where it can be restored for 90 days.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deletingDoc}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              disabled={deletingDoc}
+              onClick={(e) => { e.preventDefault(); handleDeleteDocument(); }}
+            >
+              {deletingDoc ? 'Deleting...' : 'Delete'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Document Viewer Dialog */}
       <Dialog open={!!viewerUrl} onOpenChange={() => setViewerUrl(null)}>

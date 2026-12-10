@@ -668,7 +668,7 @@ export function TimesheetView() {
         let query = supabase
           .from('employees')
           .select('id, first_name, last_name, organization_id, branch_id, status, branch:branches(name)')
-          .in('status', ['active', 'onboarding', 'on_leave'])
+          .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature'])
           .order('first_name')
           .order('id');
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);

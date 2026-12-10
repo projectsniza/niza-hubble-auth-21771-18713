@@ -91,7 +91,7 @@ export function StaffListLive() {
         let query = supabase
           .from('employees')
           .select('id, first_name, last_name, branch_id, branch:branches(name), organization_id, status')
-          .in('status', ['active', 'onboarding', 'on_leave'])
+          .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature'])
           .order('id');
         if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
         return query.range(from, to);

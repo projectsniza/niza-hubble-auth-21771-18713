@@ -51,7 +51,7 @@ export function MonthlyHoursPanel() {
         let empQ = supabase
           .from('employees')
           .select('id, first_name, last_name, branch_id, branch:branches(name), user_id')
-          .in('status', ['active', 'onboarding', 'on_leave']);
+          .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
         if (user?.role === 'manager' && user?.branchId) {
           empQ = empQ.eq('branch_id', user.branchId);
         }

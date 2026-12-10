@@ -90,7 +90,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
           let empQ = supabase
             .from('employees')
             .select('id, first_name, last_name, branch_id, organization_id, branch:branches(name)')
-            .in('status', ['active', 'onboarding', 'on_leave']);
+            .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
           if (filterMode === 'organization' && selectedOrg) empQ = empQ.eq('organization_id', selectedOrg);
           if (filterMode === 'branch' && selectedBranch) empQ = empQ.eq('branch_id', selectedBranch);
           return empQ.order('id').range(from, to);
