@@ -119,7 +119,18 @@ export default function EditEmployeeDialog({
         emergency_contact_name: formData.emergency_contact_name || null,
         emergency_contact_phone: formData.emergency_contact_phone || null,
       };
-      if (canMove) update.status = formData.status;
+      if (canMove) {
+        update.status = formData.status;
+        // Bringing someone back from Inactive / Terminated clears their leaving details, the same as
+        // "Reactivate" in the employee list; otherwise they show as Active with a "Resigned" badge.
+        const wasEnded = employee.status === 'inactive' || employee.status === 'terminated';
+        const nowEnded = formData.status === 'inactive' || formData.status === 'terminated';
+        if (wasEnded && !nowEnded) {
+          update.deactivation_reason = null;
+          update.deactivation_notes = null;
+          update.leaving_date = null;
+        }
+      }
 
       const { error } = await supabase.from('employees').update(update).eq('id', employee.id);
       if (error) throw error;

@@ -16,6 +16,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/u
 import ContractTemplate from '@/components/onboarding/ContractTemplate';
 import EditApprovedContractDialog from '@/components/onboarding/EditApprovedContractDialog';
 import { useAuth } from '@/contexts/AuthContext';
+import { employeeHasLeft } from '@/lib/employeeLeft';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -99,6 +100,8 @@ export default function ApprovedContractsTab() {
             first_name,
             last_name,
             status,
+            deactivation_reason,
+            leaving_date,
             address,
             job_title,
             join_date,
@@ -112,7 +115,8 @@ export default function ApprovedContractsTab() {
         .order('approved_at', { ascending: false });
 
       if (error) throw error;
-      setContracts(data || []);
+      // People who have left are not listed: completing their steps would make them active again.
+      setContracts(((data || []) as any[]).filter(c => !employeeHasLeft(c.employee)));
     } catch (error) {
       console.error('Error fetching contracts:', error);
       toast.error('Could not load approved contracts');

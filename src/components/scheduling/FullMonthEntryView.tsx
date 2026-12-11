@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { formatHours } from '@/lib/formatHours';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -6,7 +7,7 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area';
 import { Calendar, Edit3, Lock } from 'lucide-react';
-import { eachDayOfInterval, endOfWeek, format, startOfWeek } from 'date-fns';
+import { addWeeks, eachDayOfInterval, endOfWeek, format, startOfWeek } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateTemporaryEntryHours } from '@/lib/timesheetCalculations';
 
@@ -24,7 +25,8 @@ const getPayrollWeeks = (m: Date) => {
   let cursor = firstMonday;
   while (cursor <= end) {
     weeks.push(cursor);
-    cursor = new Date(cursor.getTime() + 7 * 86400000);
+    // addWeeks keeps Monday 00:00 across the October/March clock change (adding 7x24h landed on Sunday 23:00)
+    cursor = addWeeks(cursor, 1);
   }
   return weeks;
 };
@@ -55,6 +57,8 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
   const { start: payStart, end: payEnd } = useMemo(() => getPayrollPeriod(currentMonth), [currentMonth]);
   const [loading, setLoading] = useState(true);
   const [byWeek, setByWeek] = useState<Record<string, EmpRow[]>>({});
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
 
   // Stable string keys for effect deps (Date objects + memo array reidentify each render).
   const monthKey = format(currentMonth, 'yyyy-MM');
@@ -63,6 +67,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
     let cancelled = false;
     (async () => {
       setLoading(true);
+      setLoadError(null);
       try {
         const rangeStart = format(weeks[0] || payStart, 'yyyy-MM-dd');
         const rangeEnd = format(
@@ -98,11 +103,16 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
         if (cancelled) return;
         const empIds = (emps || []).map((e: any) => e.id);
         // Timesheets restricted to these employees + date range
-        const tsList: any[] = [];
+        // Batches are fetched in parallel (one after another took 30s+ for All Company);
+        // Promise.all keeps batch order, so the rows come out exactly as before.
+        const chunksOf = <T,>(arr: T[], size: number): T[][] => {
+          const out: T[][] = [];
+          for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+          return out;
+        };
         const empChunk = 100;
-        for (let i = 0; i < empIds.length; i += empChunk) {
-          const ids = empIds.slice(i, i + empChunk);
-          const part = await fetchAllPages((from, to) =>
+        const tsList: any[] = (await Promise.all(chunksOf(empIds, empChunk).map(ids =>
+          fetchAllPages((from, to) =>
             supabase
               .from('timesheets')
               .select('id, employee_id, week_start_date, total_adjustment_hours')
@@ -111,10 +121,9 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
               .lte('week_start_date', rangeEnd)
               .order('id')
               .range(from, to)
-          );
-          if (cancelled) return;
-          tsList.push(...part);
-        }
+          )
+        ))).flat();
+        if (cancelled) return;
 
         const tsIds = tsList.map(t => t.id);
 
@@ -127,24 +136,22 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
 
         const entriesByTs = new Map<string, any[]>();
         if (tsIds.length) {
-          const chunkSize = 100;
-          for (let i = 0; i < tsIds.length; i += chunkSize) {
-            const chunk = tsIds.slice(i, i + chunkSize);
-            const ents = await fetchAllPages((from, to) =>
+          const entBatches = await Promise.all(chunksOf(tsIds, 100).map(chunk =>
+            fetchAllPages((from, to) =>
               supabase
                 .from('timesheet_entries')
                 .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours, adjustment_hours')
                 .in('timesheet_id', chunk)
                 .order('id')
                 .range(from, to)
-            );
-            if (cancelled) return;
-            ents.forEach((e: any) => {
-              const arr = entriesByTs.get(e.timesheet_id) || [];
-              arr.push(e);
-              entriesByTs.set(e.timesheet_id, arr);
-            });
-          }
+            )
+          ));
+          if (cancelled) return;
+          entBatches.forEach(ents => ents.forEach((e: any) => {
+            const arr = entriesByTs.get(e.timesheet_id) || [];
+            arr.push(e);
+            entriesByTs.set(e.timesheet_id, arr);
+          }));
         }
 
 
@@ -158,18 +165,16 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
             .range(from, to)
         );
         const tempIds = Array.from(new Set((tempEntries || []).map((entry: any) => entry.temporary_employee_id)));
-        const tempEmployees: any[] = [];
-        for (let i = 0; i < tempIds.length; i += empChunk) {
-          const ids = tempIds.slice(i, i + empChunk);
-          tempEmployees.push(...await fetchAllPages((from, to) =>
+        const tempEmployees: any[] = (await Promise.all(chunksOf(tempIds, empChunk).map(ids =>
+          fetchAllPages((from, to) =>
             supabase
               .from('temporary_employees')
-            .select('id, first_name, last_name, branch_id, organization_id, start_date, end_date, source_name, source_branch_id, branch:branches!temporary_employees_branch_id_fkey(name)')
+              .select('id, first_name, last_name, branch_id, organization_id, start_date, end_date, source_name, source_branch_id, branch:branches!temporary_employees_branch_id_fkey(name)')
               .in('id', ids)
               .order('id')
               .range(from, to)
-          ));
-        }
+          )
+        ))).flat();
         const tempBranchIds = Array.from(new Set([
           ...tempEmployees.map((temp: any) => temp.branch_id),
           ...tempEntries.map((entry: any) => entry.branch_id),
@@ -279,17 +284,27 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
         if (!cancelled) setByWeek(out);
       } catch (e) {
         console.error('FullMonthEntryView load failed', e);
+        if (!cancelled) setLoadError((e as any)?.message || 'Could not load the timesheets.');
       } finally {
         if (!cancelled) setLoading(false);
       }
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monthKey, filterMode, selectedOrg, selectedBranch]);
+  }, [monthKey, filterMode, selectedOrg, selectedBranch, reloadKey]);
 
 
   if (loading) {
     return <div className="flex items-center justify-center h-40"><NizaLoaderInline /></div>;
+  }
+
+  if (loadError) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 h-40 text-sm text-muted-foreground">
+        <p>Could not load the timesheets: {loadError}</p>
+        <Button size="sm" variant="outline" onClick={() => setReloadKey(k => k + 1)}>Retry</Button>
+      </div>
+    );
   }
 
   return (
@@ -368,15 +383,15 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                                           const inP = days[di] >= payStart && days[di] <= payEnd;
                                           return (
                                             <TableCell key={di} className={`text-center ${inP ? '' : 'bg-muted/50 opacity-50'}`}>
-                                              {h ? h.toFixed(1) : <span className="text-muted-foreground">-</span>}
+                                              {h ? formatHours(h) : <span className="text-muted-foreground">-</span>}
                                             </TableCell>
                                           );
                                         })}
-                                        <TableCell className="text-center font-semibold">{r.worked.toFixed(1)}</TableCell>
-                                        <TableCell className="text-center text-amber-700">{r.holiday.toFixed(1)}</TableCell>
-                                        <TableCell className="text-center text-rose-700">{r.sick.toFixed(1)}</TableCell>
-                                        <TableCell className="text-center text-purple-700">{r.adj.toFixed(1)}</TableCell>
-                                        <TableCell className="text-center font-bold text-emerald-700">{total.toFixed(1)}</TableCell>
+                                        <TableCell className="text-center font-semibold">{formatHours(r.worked)}</TableCell>
+                                        <TableCell className="text-center text-amber-700">{formatHours(r.holiday)}</TableCell>
+                                        <TableCell className="text-center text-rose-700">{formatHours(r.sick)}</TableCell>
+                                        <TableCell className="text-center text-purple-700">{formatHours(r.adj)}</TableCell>
+                                        <TableCell className="text-center font-bold text-emerald-700">{formatHours(total)}</TableCell>
                                       </TableRow>
                                     );
                                   })}
@@ -388,15 +403,15 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                                       const daySum = list.reduce((s, r) => s + (r.daily[di] || 0), 0);
                                       return (
                                         <TableCell key={di} className={`text-center font-semibold ${inP ? '' : 'bg-muted/50 opacity-50'}`}>
-                                          {daySum ? daySum.toFixed(1) : <span className="text-muted-foreground">-</span>}
+                                          {daySum ? formatHours(daySum) : <span className="text-muted-foreground">-</span>}
                                         </TableCell>
                                       );
                                     })}
-                                    <TableCell className="text-center font-semibold bg-blue-100/50 dark:bg-blue-900/30">{branchWorked.toFixed(1)}</TableCell>
-                                    <TableCell className="text-center font-semibold bg-amber-100/50 dark:bg-amber-900/30 text-amber-700">{branchHoliday.toFixed(1)}</TableCell>
-                                    <TableCell className="text-center font-semibold bg-rose-100/50 dark:bg-rose-900/30 text-rose-700">{branchSick.toFixed(1)}</TableCell>
-                                    <TableCell className="text-center font-semibold bg-purple-100/50 dark:bg-purple-900/30 text-purple-700">{branchAdj.toFixed(1)}</TableCell>
-                                    <TableCell className="text-center font-bold bg-emerald-100/50 dark:bg-emerald-900/30 text-emerald-700">{branchTotal.toFixed(1)}</TableCell>
+                                    <TableCell className="text-center font-semibold bg-blue-100/50 dark:bg-blue-900/30">{formatHours(branchWorked)}</TableCell>
+                                    <TableCell className="text-center font-semibold bg-amber-100/50 dark:bg-amber-900/30 text-amber-700">{formatHours(branchHoliday)}</TableCell>
+                                    <TableCell className="text-center font-semibold bg-rose-100/50 dark:bg-rose-900/30 text-rose-700">{formatHours(branchSick)}</TableCell>
+                                    <TableCell className="text-center font-semibold bg-purple-100/50 dark:bg-purple-900/30 text-purple-700">{formatHours(branchAdj)}</TableCell>
+                                    <TableCell className="text-center font-bold bg-emerald-100/50 dark:bg-emerald-900/30 text-emerald-700">{formatHours(branchTotal)}</TableCell>
                                   </TableRow>
                                 </React.Fragment>
                               );
@@ -409,24 +424,24 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                                 const daySum = rows.reduce((s, r) => s + (r.daily[di] || 0), 0);
                                 return (
                                   <TableCell key={di} className={`text-center font-bold ${inP ? '' : 'bg-muted/50 opacity-50'}`}>
-                                    {daySum ? daySum.toFixed(1) : <span className="text-muted-foreground">-</span>}
+                                    {daySum ? formatHours(daySum) : <span className="text-muted-foreground">-</span>}
                                   </TableCell>
                                 );
                               })}
                               <TableCell className="text-center font-bold bg-blue-100 dark:bg-blue-900/50">
-                                {rows.reduce((s, r) => s + r.worked, 0).toFixed(1)}
+                                {formatHours(rows.reduce((s, r) => s + r.worked, 0))}
                               </TableCell>
                               <TableCell className="text-center font-bold bg-amber-100 dark:bg-amber-900/50 text-amber-700">
-                                {rows.reduce((s, r) => s + r.holiday, 0).toFixed(1)}
+                                {formatHours(rows.reduce((s, r) => s + r.holiday, 0))}
                               </TableCell>
                               <TableCell className="text-center font-bold bg-rose-100 dark:bg-rose-900/50 text-rose-700">
-                                {rows.reduce((s, r) => s + r.sick, 0).toFixed(1)}
+                                {formatHours(rows.reduce((s, r) => s + r.sick, 0))}
                               </TableCell>
                               <TableCell className="text-center font-bold bg-purple-100 dark:bg-purple-900/50 text-purple-700">
-                                {rows.reduce((s, r) => s + r.adj, 0).toFixed(1)}
+                                {formatHours(rows.reduce((s, r) => s + r.adj, 0))}
                               </TableCell>
                               <TableCell className="text-center font-bold bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200">
-                                {rows.reduce((s, r) => s + calculatePayableWeekTotal({ worked: r.worked, holiday: r.holiday, sick: r.sick, adjustment: r.adj }), 0).toFixed(1)}
+                                {formatHours(rows.reduce((s, r) => s + calculatePayableWeekTotal({ worked: r.worked, holiday: r.holiday, sick: r.sick, adjustment: r.adj }), 0))}
                               </TableCell>
                             </TableRow>
                           </>

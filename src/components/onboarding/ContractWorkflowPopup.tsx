@@ -48,6 +48,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { buildCompleteContractPdf } from '@/lib/onboardingPdfs';
 import ContractApprovalDialog from '@/components/onboarding/ContractApprovalDialog';
+import { employeeHasLeft } from '@/lib/employeeLeft';
 import PostApprovalOnboarding from '@/components/onboarding/PostApprovalOnboarding';
 
 interface PendingApprovalItem {
@@ -107,6 +108,34 @@ export default function ContractWorkflowPopup() {
 
   // Selected approval for Super Admin review dialog
   const [selectedApprovalForSign, setSelectedApprovalForSign] = useState<any>(null);
+  const [openingApprovalId, setOpeningApprovalId] = useState<string | null>(null);
+
+  // The list above only loads a few fields. Before signing, load the full record and the employee's
+  // documents (same as the Contract Approvals tab) so email, phone, address and documents show.
+  const openApprovalForSign = async (item: any) => {
+    setOpeningApprovalId(item.id);
+    try {
+      const { data: full, error } = await supabase
+        .from('contract_approvals')
+        .select('*, employee:employees!contract_approvals_employee_id_fkey(*, organization:organizations(*), branch:branches(*))')
+        .eq('id', item.id)
+        .maybeSingle();
+      if (error) throw error;
+      if (!full) throw new Error('This contract is no longer waiting for approval.');
+      const employeeId = (full as any).employee?.id || item.employee_id;
+      const { data: docs, error: docError } = await supabase
+        .from('documents')
+        .select('*')
+        .eq('employee_id', employeeId)
+        .order('created_at', { ascending: false });
+      if (docError) throw docError;
+      setSelectedApprovalForSign({ ...full, documents: docs || [] });
+    } catch (err: any) {
+      toast.error(err?.message || 'Could not open the contract');
+    } finally {
+      setOpeningApprovalId(null);
+    }
+  };
 
   // Redundant/duplicate approval item pending dismissal
   const [approvalToDismiss, setApprovalToDismiss] = useState<PendingApprovalItem | null>(null);
@@ -249,6 +278,8 @@ export default function ContractWorkflowPopup() {
             last_name,
             job_title,
             status,
+            deactivation_reason,
+            leaving_date,
             organization_id,
             branch_id,
             organization:organizations(name),
@@ -277,6 +308,8 @@ export default function ContractWorkflowPopup() {
             return false;
           }
         }
+        // Exclude people who have left; completing their steps would make them active again
+        if (employeeHasLeft(emp)) return false;
         // Exclude already active employees (completed all 3 stages)
         return emp.status !== 'active';
       });
@@ -671,7 +704,8 @@ export default function ContractWorkflowPopup() {
                                   <Button
                                     size="sm"
                                     className="h-8.5 text-xs font-semibold gap-1.5 bg-primary text-primary-foreground hover:bg-primary/90 whitespace-nowrap shadow-xs"
-                                    onClick={() => setSelectedApprovalForSign(item)}
+                                    disabled={openingApprovalId === item.id}
+                                    onClick={() => openApprovalForSign(item)}
                                   >
                                     <FileSignature className="h-3.5 w-3.5" />
                                     Review & Sign

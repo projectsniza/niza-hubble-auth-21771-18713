@@ -23,6 +23,7 @@ import {
   ensureEmployeeDocuments,
 } from '@/lib/ensureEmployeeDocuments';
 import nizaLogo from '@/assets/niza-group-logo.png';
+import { employeeHasLeft } from '@/lib/employeeLeft';
 
 interface PostApprovalOnboardingProps {
   employeeId: string;
@@ -465,10 +466,22 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
   const handleComplete = async () => {
     setLoading(true);
     try {
-      await supabase
+      // Someone who has left must not be made active again by finishing these steps.
+      const { data: current, error: readError } = await supabase
         .from('employees')
-        .update({ status: 'active' })
-        .eq('id', employeeId);
+        .select('id, status, deactivation_reason, leaving_date')
+        .eq('id', employeeId)
+        .maybeSingle();
+      if (readError) throw readError;
+      const hasLeft = employeeHasLeft(current);
+
+      if (!hasLeft) {
+        const { error: activateError } = await supabase
+          .from('employees')
+          .update({ status: 'active' })
+          .eq('id', employeeId);
+        if (activateError) throw activateError;
+      }
 
       await supabase
         .from('employee_onboarding')
@@ -477,7 +490,9 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
 
       await ensureEmployeeDocuments(employeeId, null, user?.id);
 
-      toast.success('Onboarding process completed. Employee profile is now active.');
+      toast.success(hasLeft
+        ? 'Documents saved. This person has left, so their status was not changed.'
+        : 'Onboarding process completed. Employee profile is now active.');
       onBack();
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to complete onboarding';

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { formatHours } from '@/lib/formatHours';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -211,6 +212,8 @@ const getWeeklyEntrySignature = (entry: Partial<TimesheetEntry> | null | undefin
 export function TimesheetView() {
   const { user } = useAuth();
   const [loading, setLoading] = useState(true);
+  // Month-wide data loads after the week is shown; the Monthly tab waits for it
+  const [monthLoading, setMonthLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [viewTab, setViewTab] = useState<'weekly' | 'monthly'>('weekly');
   const [entryView, setEntryView] = useState<'full' | 'single'>(() => (localStorage.getItem('scheduling.entryView') as any) || 'full');
@@ -480,9 +483,21 @@ export function TimesheetView() {
   const weekEnd = currentWeekStart ? endOfWeek(currentWeekStart, { weekStartsOn: 1 }) : new Date();
   const weekDays = currentWeekStart ? eachDayOfInterval({ start: currentWeekStart, end: weekEnd }) : [];
 
+  // A new month reloads everything. Moving between weeks of the same month only
+  // reloads that week: the month-wide data does not depend on the week, and
+  // refetching it made every week switch show an empty table for a long time.
+  const loadedMonthKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    fetchData();
-    fetchOrganizationsAndBranches();
+    const monthKey = format(currentMonth, 'yyyy-MM');
+    // Unfinished grid edits belong to the week being left
+    setInlineEditing({});
+    if (loadedMonthKeyRef.current !== monthKey) {
+      loadedMonthKeyRef.current = monthKey;
+      fetchData();
+      fetchOrganizationsAndBranches();
+    } else {
+      fetchData({ weekOnly: true });
+    }
   }, [currentMonth, selectedWeekIndex]);
 
   // Fetch weekly hour targets (one row per branch) - accessible to all roles via RLS
@@ -658,8 +673,16 @@ export function TimesheetView() {
     setBranches(branchesRes.data || []);
   };
 
-  const fetchData = async () => {
+  // Each load gets a number; a reply from an older load (e.g. the user clicked
+  // through several weeks quickly) is ignored instead of overwriting the newer week.
+  const weekLoadSeq = useRef(0);
+  const monthLoadSeq = useRef(0);
+
+  const fetchData = async (opts?: { weekOnly?: boolean }) => {
     setLoading(true);
+    const weekSeq = ++weekLoadSeq.current;
+    const monthSeq = opts?.weekOnly ? monthLoadSeq.current : ++monthLoadSeq.current;
+    if (!opts?.weekOnly) setMonthLoading(true);
     try {
       const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
       const payroll = getPayrollPeriod(currentMonth);
@@ -676,7 +699,10 @@ export function TimesheetView() {
         return query.range(from, to);
       });
 
-      setEmployees(employeesData || []);
+      // A newer week load has started: drop this week's results, but a full load still goes on to the month data
+      const weekIsCurrent = () => weekSeq === weekLoadSeq.current;
+      if (!weekIsCurrent() && opts?.weekOnly) return;
+      if (weekIsCurrent()) setEmployees(employeesData || []);
 
 
       const weekTimesheetsData = await fetchAllPages((from, to) => {
@@ -690,17 +716,36 @@ export function TimesheetView() {
         return query.range(from, to);
       });
 
-      const timesheetsWithEntries = await Promise.all(
-        (weekTimesheetsData || []).map(async (ts) => {
-          const { data: entriesData } = await supabase
-            .from('timesheet_entries')
-            .select('*')
-            .eq('timesheet_id', ts.id)
-            .order('entry_date');
-          return { ...ts, entries: entriesData || [] };
-        })
+      // One request per 100 timesheets (was one request per person)
+      const weekEntryBatches = await Promise.all(
+        chunkValues((weekTimesheetsData || []).map((ts: any) => ts.id)).map(ids =>
+          fetchAllPages((from, to) =>
+            supabase
+              .from('timesheet_entries')
+              .select('*')
+              .in('timesheet_id', ids)
+              .order('entry_date')
+              .order('id')
+              .range(from, to)
+          )
+        )
       );
-      setTimesheets(timesheetsWithEntries);
+      const weekEntriesByTs = new Map<string, any[]>();
+      weekEntryBatches.flat().forEach((e: any) => {
+        const arr = weekEntriesByTs.get(e.timesheet_id) || [];
+        arr.push(e);
+        weekEntriesByTs.set(e.timesheet_id, arr);
+      });
+      const timesheetsWithEntries = (weekTimesheetsData || []).map((ts: any) => ({
+        ...ts,
+        entries: weekEntriesByTs.get(ts.id) || [],
+      }));
+      if (weekIsCurrent()) {
+        setTimesheets(timesheetsWithEntries);
+        // The week is ready: show it now, the month-wide data below can follow.
+        setLoading(false);
+      }
+      if (opts?.weekOnly) return;
 
 
       // Use Monday of the week containing the payroll start so partial first
@@ -748,21 +793,20 @@ export function TimesheetView() {
       };
 
       if (monthTsIds.length) {
-        const chunkSize = 100;
-        for (let i = 0; i < monthTsIds.length; i += chunkSize) {
-          const idChunk = monthTsIds.slice(i, i + chunkSize);
-          const allEntries = await fetchAllPages((from, to) =>
+        // Batches in parallel; Promise.all keeps batch order, so entries are added in the same order as before
+        const monthEntryBatches = await Promise.all(chunkValues(monthTsIds).map(idChunk =>
+          fetchAllPages((from, to) =>
             supabase
               .from('timesheet_entries')
               .select('*')
               .in('timesheet_id', idChunk)
               .order('id')
               .range(from, to)
-          );
-          allEntries.forEach((e: any) => {
-            addEntryToMonthTimesheet(e.timesheet_id, e);
-          });
-        }
+          )
+        ));
+        monthEntryBatches.forEach(allEntries => allEntries.forEach((e: any) => {
+          addEntryToMonthTimesheet(e.timesheet_id, e);
+        }));
       }
 
       const datedEntries = await fetchAllPages((from, to) =>
@@ -787,7 +831,9 @@ export function TimesheetView() {
         entries: [...(t.entries || [])].sort((a: any, b: any) => String(a.entry_date).localeCompare(String(b.entry_date))),
       }));
 
+      if (monthSeq !== monthLoadSeq.current) return;
       setAllMonthTimesheets(monthTsWithEntries);
+      setMonthLoading(false);
 
       // Weekly ADJ+/- is already settled and paid within each month's weekly timesheet;
       // do not roll over into next month's (+/-) LAST MONTH column to prevent double-counting.
@@ -795,9 +841,10 @@ export function TimesheetView() {
 
     } catch (error) {
       console.error('Error fetching data:', error);
-      toast.error('Failed to fetch timesheet data');
+      if (weekSeq === weekLoadSeq.current) toast.error('Failed to fetch timesheet data');
     } finally {
-      setLoading(false);
+      if (weekSeq === weekLoadSeq.current) setLoading(false);
+      if (!opts?.weekOnly && monthSeq === monthLoadSeq.current) setMonthLoading(false);
     }
   };
 
@@ -871,6 +918,7 @@ export function TimesheetView() {
 
       setSelectedTimesheet(timesheet);
       setEntries(entriesData || []);
+      setInlineEditing({}); // an open grid edit would be drawn over the saved times
       setShowEditPanel(true);
     });
   };
@@ -916,6 +964,7 @@ export function TimesheetView() {
 
         setSelectedTimesheet(existingTimesheet);
         setEntries(entriesData || []);
+        setInlineEditing({});
         setShowEditPanel(true);
       } else {
         // Create timesheet for this week
@@ -1053,6 +1102,7 @@ export function TimesheetView() {
 
 
       toast.success('Timesheet saved');
+      setInlineEditing({});
       setShowEditPanel(false);
       fetchData();
     } catch (error: unknown) {
@@ -1087,7 +1137,9 @@ export function TimesheetView() {
   };
 
   // Inline time update
-  const handleInlineTimeChange = useCallback((timesheetId: string, dayOfWeek: string, field: 'start' | 'end', value: string) => {
+  // `seed` = the day's saved start and end. Opening one cell must keep the other time; starting from blank
+  // made leaving the cell save the other time as empty (erasing it and setting that day's hours to 0).
+  const handleInlineTimeChange = useCallback((timesheetId: string, dayOfWeek: string, field: 'start' | 'end', value: string, seed?: { start: string; end: string }) => {
     if (editingDisabled) {
       toast.error('This payroll period is locked. Contact a Super Admin to unlock.');
       return;
@@ -1100,7 +1152,7 @@ export function TimesheetView() {
           [timesheetId]: {
             ...prev[timesheetId],
             [dayOfWeek]: {
-              ...(prev[timesheetId]?.[dayOfWeek] || { start: '', end: '' }),
+              ...(prev[timesheetId]?.[dayOfWeek] || seed || { start: '', end: '' }),
               [field]: value
             }
           }
@@ -1115,7 +1167,7 @@ export function TimesheetView() {
           [timesheetId]: {
             ...prev[timesheetId],
             [dayOfWeek]: {
-              ...(prev[timesheetId]?.[dayOfWeek] || { start: '', end: '' }),
+              ...(prev[timesheetId]?.[dayOfWeek] || seed || { start: '', end: '' }),
               [field]: value
             }
           }
@@ -1128,7 +1180,7 @@ export function TimesheetView() {
       [timesheetId]: {
         ...prev[timesheetId],
         [dayOfWeek]: {
-          ...(prev[timesheetId]?.[dayOfWeek] || { start: '', end: '' }),
+          ...(prev[timesheetId]?.[dayOfWeek] || seed || { start: '', end: '' }),
           [field]: value
         }
       }
@@ -1142,8 +1194,20 @@ export function TimesheetView() {
     }
     const edit = inlineEditing[timesheet.id]?.[dayOfWeek];
     const entry = timesheet.entries?.find(e => e.day_of_week === dayOfWeek);
-    if (!entry?.id) return;
+    // Close the edit boxes when nothing can be saved, instead of leaving empty boxes open
+    const closeEdit = () => setInlineEditing(prev => {
+      if (!prev[timesheet.id]?.[dayOfWeek]) return prev;
+      const next = { ...prev, [timesheet.id]: { ...prev[timesheet.id] } };
+      delete next[timesheet.id][dayOfWeek];
+      return next;
+    });
+    if (!entry?.id) {
+      closeEdit();
+      toast.error(`No ${dayOfWeek} row on this timesheet yet. Use the edit (pencil) button for this person to add it.`);
+      return;
+    }
     if (!isDateStringInPayrollPeriod(entry.entry_date, currentMonth)) {
+      closeEdit();
       toast.error('This date is outside the selected 21st-20th payroll period.');
       return;
     }
@@ -1249,14 +1313,22 @@ export function TimesheetView() {
     return true;
   }), [employees, searchQuery, canViewFilters, filterMode, selectedOrg, selectedBranch]);
 
+  // An empty sheet left at a branch the person has since been transferred away from.
+  // Sheets with recorded time stay visible: they are history and are paid.
+  const isEmptySheetAtOldBranch = (t: Timesheet) => {
+    const empBranch = t.employee?.branch_id;
+    return !!(t.branch_id && empBranch && t.branch_id !== empBranch && !timesheetHasRecordedTime(t));
+  };
+
   const employeesWithoutTimesheet = useMemo(() => filteredEmployees.filter(
-    emp => !timesheets.some(t => t.employee_id === emp.id)
+    emp => !timesheets.some(t => t.employee_id === emp.id && !isEmptySheetAtOldBranch(t))
   ), [filteredEmployees, timesheets]);
 
   const filteredTimesheets = useMemo(() => timesheets.filter(t => {
     const emp = t.employee;
     if (!emp) return true;
     if (hasLeft(emp) && !timesheetHasRecordedTime(t)) return false;
+    if (isEmptySheetAtOldBranch(t)) return false;
     const matchesSearch = `${emp.first_name} ${emp.last_name}`.toLowerCase().includes(searchQuery.toLowerCase());
     if (!matchesSearch) return false;
     if (!canViewFilters) return true;
@@ -1300,6 +1372,9 @@ export function TimesheetView() {
       acc[branchName].totals.total += calculatePayableWeekTotal({ worked, holiday, sick, adjustment: adj });
       return acc;
     }, {} as Record<string, { timesheets: Timesheet[]; totals: { worked: number; holiday: number; sick: number; adj: number; total: number } }>);
+    // Same name order every week (rows came back in database-id order, which changed week to week)
+    const nameOf = (t: Timesheet) => `${t.employee?.first_name || ''} ${t.employee?.last_name || ''}`.trim().toUpperCase();
+    Object.values(grouped).forEach(g => g.timesheets.sort((a, b) => nameOf(a).localeCompare(nameOf(b)) || String(a.id).localeCompare(String(b.id))));
     return grouped;
   }, [filteredTimesheets, currentMonth]);
 
@@ -1786,7 +1861,7 @@ export function TimesheetView() {
           <CardContent className="p-4 text-center">
             <p className="text-xs text-blue-600 dark:text-blue-400 font-semibold uppercase tracking-wide">Hours</p>
             <p className="text-2xl font-bold text-blue-700 dark:text-blue-300">
-              {(viewTab === 'weekly' ? weeklyGrandTotals.worked : monthlyGrandTotals.totalHours).toFixed(1)}
+              {formatHours((viewTab === 'weekly' ? weeklyGrandTotals.worked : monthlyGrandTotals.totalHours))}
             </p>
           </CardContent>
         </Card>
@@ -1794,7 +1869,7 @@ export function TimesheetView() {
           <CardContent className="p-4 text-center">
             <p className="text-xs text-amber-600 dark:text-amber-400 font-semibold uppercase tracking-wide">Holiday</p>
             <p className="text-2xl font-bold text-amber-700 dark:text-amber-300">
-              {(viewTab === 'weekly' ? weeklyGrandTotals.holiday : monthlyGrandTotals.holidayHrs).toFixed(1)}
+              {formatHours((viewTab === 'weekly' ? weeklyGrandTotals.holiday : monthlyGrandTotals.holidayHrs))}
             </p>
           </CardContent>
         </Card>
@@ -1802,7 +1877,7 @@ export function TimesheetView() {
           <CardContent className="p-4 text-center">
             <p className="text-xs text-rose-600 dark:text-rose-400 font-semibold uppercase tracking-wide">Sick</p>
             <p className="text-2xl font-bold text-rose-700 dark:text-rose-300">
-              {(viewTab === 'weekly' ? weeklyGrandTotals.sick : monthlyGrandTotals.sickHrs).toFixed(1)}
+              {formatHours((viewTab === 'weekly' ? weeklyGrandTotals.sick : monthlyGrandTotals.sickHrs))}
             </p>
           </CardContent>
         </Card>
@@ -1810,10 +1885,10 @@ export function TimesheetView() {
           <CardContent className="p-4 text-center">
             <p className="text-xs text-emerald-600 dark:text-emerald-400 font-semibold uppercase tracking-wide">Total</p>
             <p className="text-2xl font-bold text-emerald-700 dark:text-emerald-300">
-              {(viewTab === 'weekly' 
+              {formatHours((viewTab === 'weekly' 
                 ? calculatePayableWeekTotal({ worked: weeklyGrandTotals.worked, holiday: weeklyGrandTotals.holiday, sick: weeklyGrandTotals.sick, adjustment: weeklyGrandTotals.adj })
                 : monthlyGrandTotals.totalHrs
-              ).toFixed(1)}
+              ))}
             </p>
           </CardContent>
         </Card>
@@ -1948,7 +2023,7 @@ export function TimesheetView() {
         )}
       </div>
 
-      {loading ? (
+      {loading || (viewTab === 'monthly' && monthLoading) ? (
         <div className="flex items-center justify-center h-40">
           <NizaLoaderInline />
         </div>
@@ -2015,7 +2090,7 @@ export function TimesheetView() {
                               if (!target || target.target <= 0) {
                                 return tempHrs > 0 ? (
                                   <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200">
-                                    +{tempHrs.toFixed(1)}h temp
+                                    +{formatHours(tempHrs)}h temp
                                   </Badge>
                                 ) : null;
                               }
@@ -2028,7 +2103,7 @@ export function TimesheetView() {
                                   ? 'bg-amber-100 text-amber-700 border-amber-300'
                                   : 'bg-emerald-100 text-emerald-700 border-emerald-300';
                               const label = status === 'high' ? 'HIGH' : status === 'low' ? 'LOW' : 'ON TARGET';
-                              const tooltip = `Scheduled: ${scheduled.toFixed(1)}h (perm ${data.totals.worked.toFixed(1)}h${tempHrs > 0 ? ` + temp ${tempHrs.toFixed(1)}h` : ''}) • Target ${target.target}h • Low <= ${target.low}h • High >= ${target.high}h`;
+                              const tooltip = `Scheduled: ${formatHours(scheduled)}h (perm ${formatHours(data.totals.worked)}h${tempHrs > 0 ? ` + temp ${formatHours(tempHrs)}h` : ''}) • Target ${target.target}h • Low <= ${target.low}h • High >= ${target.high}h`;
                               return (
                                 <>
                                   <Badge
@@ -2036,11 +2111,11 @@ export function TimesheetView() {
                                     className={`text-[10px] font-bold border ${colorCls}`}
                                     title={tooltip}
                                   >
-                                    {scheduled.toFixed(1)}h / {target.target}h • {label}
+                                    {formatHours(scheduled)}h / {target.target}h • {label}
                                   </Badge>
                                   {tempHrs > 0 && (
                                     <Badge variant="outline" className="text-[10px] bg-amber-50 text-amber-700 border-amber-200" title="Temporary staff hours included in scheduled total">
-                                      incl. {tempHrs.toFixed(1)}h temp
+                                      incl. {formatHours(tempHrs)}h temp
                                     </Badge>
                                   )}
                                 </>
@@ -2112,7 +2187,7 @@ export function TimesheetView() {
                                              return;
                                            }
                                            checkStoreVerification(() => {
-                                             handleInlineTimeChange(ts.id, day, 'start', entry?.shift_start_time || '');
+                                             handleInlineTimeChange(ts.id, day, 'start', entry?.shift_start_time || '', { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' });
                                            });
                                          }}
                                          title={!inPayroll ? 'Date is outside current payroll period (21st-20th cycle)' : ''}
@@ -2164,7 +2239,7 @@ export function TimesheetView() {
                                              return;
                                            }
                                            checkStoreVerification(() => {
-                                             handleInlineTimeChange(ts.id, day, 'end', entry?.shift_end_time || '');
+                                             handleInlineTimeChange(ts.id, day, 'end', entry?.shift_end_time || '', { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' });
                                            });
                                          }}
                                          title={!inPayroll ? 'Date is outside current payroll period (21st-20th cycle)' : ''}
@@ -2177,19 +2252,19 @@ export function TimesheetView() {
                               );
                             })}
                             <TableCell className="text-center font-bold bg-blue-50/50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300">
-                              {inPeriod.worked > 0 ? inPeriod.worked.toFixed(1) : 0}
+                              {inPeriod.worked > 0 ? formatHours(inPeriod.worked) : 0}
                             </TableCell>
                             <TableCell className="text-center font-bold bg-amber-50/50 dark:bg-amber-950/30 text-amber-600">
-                              {inPeriod.holiday > 0 ? inPeriod.holiday.toFixed(1) : ''}
+                              {inPeriod.holiday > 0 ? formatHours(inPeriod.holiday) : ''}
                             </TableCell>
                             <TableCell className="text-center font-bold bg-rose-50/50 dark:bg-rose-950/30 text-rose-600">
-                              {inPeriod.sick > 0 ? inPeriod.sick.toFixed(1) : ''}
+                              {inPeriod.sick > 0 ? formatHours(inPeriod.sick) : ''}
                             </TableCell>
                             <TableCell className="text-center font-bold bg-purple-50/50 dark:bg-purple-950/30 text-purple-600">
-                              {inPeriod.adj ? inPeriod.adj.toFixed(1) : ''}
+                              {inPeriod.adj ? formatHours(inPeriod.adj) : ''}
                             </TableCell>
                             <TableCell className="text-center font-bold bg-emerald-50/50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300">
-                              {total.toFixed(1)}
+                              {formatHours(total)}
                             </TableCell>
                             <TableCell className="text-center">
                               <div className="flex items-center justify-center gap-1">
@@ -2220,11 +2295,11 @@ export function TimesheetView() {
                       <TableRow className="bg-muted/50 font-semibold hover:bg-muted/50">
                         <TableCell className="sticky left-0 bg-muted/50 z-10 text-xs">SUBTOTAL</TableCell>
                         <TableCell colSpan={14} />
-                        <TableCell className="text-center bg-blue-100/50 dark:bg-blue-900/30">{data.totals.worked.toFixed(1)}</TableCell>
-                        <TableCell className="text-center bg-amber-100/50 dark:bg-amber-900/30">{data.totals.holiday.toFixed(1)}</TableCell>
-                        <TableCell className="text-center bg-rose-100/50 dark:bg-rose-900/30">{data.totals.sick.toFixed(1)}</TableCell>
-                        <TableCell className="text-center bg-purple-100/50 dark:bg-purple-900/30">{data.totals.adj.toFixed(1)}</TableCell>
-                        <TableCell className="text-center bg-emerald-100/50 dark:bg-emerald-900/30">{data.totals.total.toFixed(1)}</TableCell>
+                        <TableCell className="text-center bg-blue-100/50 dark:bg-blue-900/30">{formatHours(data.totals.worked)}</TableCell>
+                        <TableCell className="text-center bg-amber-100/50 dark:bg-amber-900/30">{formatHours(data.totals.holiday)}</TableCell>
+                        <TableCell className="text-center bg-rose-100/50 dark:bg-rose-900/30">{formatHours(data.totals.sick)}</TableCell>
+                        <TableCell className="text-center bg-purple-100/50 dark:bg-purple-900/30">{formatHours(data.totals.adj)}</TableCell>
+                        <TableCell className="text-center bg-emerald-100/50 dark:bg-emerald-900/30">{formatHours(data.totals.total)}</TableCell>
                         <TableCell />
                       </TableRow>
                     </React.Fragment>
@@ -2318,23 +2393,23 @@ export function TimesheetView() {
                                 onClick={() => openTimesheetEditorForWeek(emp.employee.id, i, branchName)}
                                 title={`Click to edit Week ${i + 1}`}
                               >
-                                {h > 0 ? h.toFixed(1) : <span className="text-muted-foreground">-</span>}
+                                {h > 0 ? formatHours(h) : <span className="text-muted-foreground">-</span>}
                               </TableCell>
                             ))}
                             <TableCell className="text-center font-bold bg-slate-50 dark:bg-slate-800/50">
-                              {emp.totalHours.toFixed(1)}
+                              {formatHours(emp.totalHours)}
                             </TableCell>
                             <TableCell className="text-center bg-purple-50/50 dark:bg-purple-950/30">
-                              {emp.lastMonthAdj !== 0 ? emp.lastMonthAdj.toFixed(1) : '-'}
+                              {emp.lastMonthAdj !== 0 ? formatHours(emp.lastMonthAdj) : '-'}
                             </TableCell>
                             <TableCell className="text-center font-bold bg-emerald-50/50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300">
-                              {emp.totalHrs.toFixed(1)}
+                              {formatHours(emp.totalHrs)}
                             </TableCell>
                             <TableCell className="text-center bg-amber-50/50 dark:bg-amber-950/30 text-amber-600">
-                              {emp.holidayHrs > 0 ? emp.holidayHrs.toFixed(1) : '-'}
+                              {emp.holidayHrs > 0 ? formatHours(emp.holidayHrs) : '-'}
                             </TableCell>
                             <TableCell className="text-center bg-rose-50/50 dark:bg-rose-950/30 text-rose-600">
-                              {emp.sickHrs > 0 ? emp.sickHrs.toFixed(1) : '-'}
+                              {emp.sickHrs > 0 ? formatHours(emp.sickHrs) : '-'}
                             </TableCell>
                           </TableRow>
                         ))}
@@ -2354,12 +2429,12 @@ export function TimesheetView() {
                               </TableCell>
                               {temp.weeklyHours.map((h, i) => (
                                 <TableCell key={i} className="text-center text-amber-900 dark:text-amber-200">
-                                  {h > 0 ? h.toFixed(1) : <span className="text-muted-foreground">-</span>}
+                                  {h > 0 ? formatHours(h) : <span className="text-muted-foreground">-</span>}
                                 </TableCell>
                               ))}
-                              <TableCell className="text-center font-bold bg-slate-50 dark:bg-slate-800/50">{tempTotal.toFixed(1)}</TableCell>
+                              <TableCell className="text-center font-bold bg-slate-50 dark:bg-slate-800/50">{formatHours(tempTotal)}</TableCell>
                               <TableCell className="text-center text-muted-foreground">-</TableCell>
-                              <TableCell className="text-center font-bold bg-emerald-50/50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300">{tempTotal.toFixed(1)}</TableCell>
+                              <TableCell className="text-center font-bold bg-emerald-50/50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300">{formatHours(tempTotal)}</TableCell>
                               <TableCell className="text-center text-muted-foreground">-</TableCell>
                               <TableCell className="text-center text-muted-foreground">-</TableCell>
                             </TableRow>
@@ -2371,18 +2446,18 @@ export function TimesheetView() {
                           {branchTotals.weeks.map((w, i) => {
                             const tempW = (monthlyTempByBranch[branchName] || []).reduce((s, t) => s + (t.weeklyHours[i] || 0), 0);
                             return (
-                              <TableCell key={i} className="text-center">{(w + tempW).toFixed(1)}</TableCell>
+                              <TableCell key={i} className="text-center">{formatHours((w + tempW))}</TableCell>
                             );
                           })}
                           <TableCell className="text-center bg-slate-100/50">
-                            {(branchTotals.total + (monthlyTempByBranch[branchName] || []).reduce((s, t) => s + t.totalHours, 0)).toFixed(1)}
+                            {formatHours((branchTotals.total + (monthlyTempByBranch[branchName] || []).reduce((s, t) => s + t.totalHours, 0)))}
                           </TableCell>
-                          <TableCell className="text-center bg-purple-100/50">{branchTotals.lastMonth !== 0 ? branchTotals.lastMonth.toFixed(1) : '-'}</TableCell>
+                          <TableCell className="text-center bg-purple-100/50">{branchTotals.lastMonth !== 0 ? formatHours(branchTotals.lastMonth) : '-'}</TableCell>
                           <TableCell className="text-center bg-emerald-100/50">
-                            {(branchTotals.totalHrs + (monthlyTempByBranch[branchName] || []).reduce((s, t) => s + t.totalHours, 0)).toFixed(1)}
+                            {formatHours((branchTotals.totalHrs + (monthlyTempByBranch[branchName] || []).reduce((s, t) => s + t.totalHours, 0)))}
                           </TableCell>
-                          <TableCell className="text-center bg-amber-100/50">{branchTotals.holiday.toFixed(1)}</TableCell>
-                          <TableCell className="text-center bg-rose-100/50">{branchTotals.sick.toFixed(1)}</TableCell>
+                          <TableCell className="text-center bg-amber-100/50">{formatHours(branchTotals.holiday)}</TableCell>
+                          <TableCell className="text-center bg-rose-100/50">{formatHours(branchTotals.sick)}</TableCell>
                         </TableRow>
                       </React.Fragment>
                     );
@@ -2392,13 +2467,13 @@ export function TimesheetView() {
                   <TableRow className="bg-primary/10 font-bold hover:bg-primary/10">
                     <TableCell className="sticky left-0 bg-primary/10 z-10">GRAND TOTAL</TableCell>
                     {monthlyGrandTotals.weeklyTotals.map((w, i) => (
-                      <TableCell key={i} className="text-center">{w.toFixed(1)}</TableCell>
+                      <TableCell key={i} className="text-center">{formatHours(w)}</TableCell>
                     ))}
-                    <TableCell className="text-center">{monthlyGrandTotals.totalHours.toFixed(1)}</TableCell>
+                    <TableCell className="text-center">{formatHours(monthlyGrandTotals.totalHours)}</TableCell>
                     <TableCell className="text-center">-</TableCell>
-                    <TableCell className="text-center text-emerald-700 dark:text-emerald-300">{monthlyGrandTotals.totalHrs.toFixed(1)}</TableCell>
-                    <TableCell className="text-center text-amber-600">{monthlyGrandTotals.holidayHrs.toFixed(1)}</TableCell>
-                    <TableCell className="text-center text-rose-600">{monthlyGrandTotals.sickHrs.toFixed(1)}</TableCell>
+                    <TableCell className="text-center text-emerald-700 dark:text-emerald-300">{formatHours(monthlyGrandTotals.totalHrs)}</TableCell>
+                    <TableCell className="text-center text-amber-600">{formatHours(monthlyGrandTotals.holidayHrs)}</TableCell>
+                    <TableCell className="text-center text-rose-600">{formatHours(monthlyGrandTotals.sickHrs)}</TableCell>
                   </TableRow>
                 </TableBody>
               </Table>
@@ -2425,12 +2500,14 @@ export function TimesheetView() {
           
           <div className="py-6 space-y-6">
             {/* Apply to All Days / Clear All Buttons */}
+            {/* Both boxes are always shown (greyed out until usable). They used to appear only once a time
+                was entered, which pushed every day down mid-entry, so the click meant for End Time missed. */}
             <div className="flex gap-2">
               {(() => {
                 const firstEditableEntry = entries.find(e => isDateStringInPayrollPeriod(e.entry_date, currentMonth));
-                return !!(firstEditableEntry?.shift_start_time && firstEditableEntry?.shift_end_time);
-              })() && (
-                <div className="flex-1 p-3 bg-primary/5 rounded-lg border border-primary/20">
+                const canApplyAll = !!(firstEditableEntry?.shift_start_time && firstEditableEntry?.shift_end_time);
+                return (
+                <div className={`flex-1 p-3 bg-primary/5 rounded-lg border border-primary/20 ${canApplyAll ? '' : 'opacity-50'}`}>
                   <div className="flex items-center justify-between">
                     <div>
                       <p className="text-sm font-medium">Apply to All Days</p>
@@ -2441,6 +2518,7 @@ export function TimesheetView() {
                     <Button 
                       variant="outline" 
                       size="sm"
+                      disabled={!canApplyAll}
                       onClick={() => {
                         const firstEntry = entries.find(e => isDateStringInPayrollPeriod(e.entry_date, currentMonth));
                         if (!firstEntry) {
@@ -2477,13 +2555,17 @@ export function TimesheetView() {
                     </Button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
               
-              {entries.some(e => isDateStringInPayrollPeriod(e.entry_date, currentMonth) && (e.shift_start_time || e.shift_end_time || e.actual_hours > 0)) && (
-                <div className="p-3 bg-destructive/5 rounded-lg border border-destructive/20">
+              {(() => {
+                const canClearAll = entries.some(e => isDateStringInPayrollPeriod(e.entry_date, currentMonth) && (e.shift_start_time || e.shift_end_time || e.actual_hours > 0));
+                return (
+                <div className={`p-3 bg-destructive/5 rounded-lg border border-destructive/20 ${canClearAll ? '' : 'opacity-50'}`}>
                   <Button 
                     variant="ghost" 
                     size="sm"
+                    disabled={!canClearAll}
                     className="text-destructive hover:text-destructive hover:bg-destructive/10"
                     onClick={() => {
                       const updated = entries.map(entry => isDateStringInPayrollPeriod(entry.entry_date, currentMonth) ? ({
@@ -2501,7 +2583,8 @@ export function TimesheetView() {
                     Clear All
                   </Button>
                 </div>
-              )}
+                );
+              })()}
             </div>
 
             {entries.map((entry, idx) => {
@@ -2515,12 +2598,14 @@ export function TimesheetView() {
                     {!canEditDate && (
                       <Badge variant="outline" className="text-[10px] text-muted-foreground">Outside payroll</Badge>
                     )}
-                    {(entry.shift_start_time || entry.shift_end_time) && (
+                    {/* Space is always kept so the day does not shift when the first time is typed */}
+                    {(
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="h-6 px-2 text-xs text-muted-foreground hover:text-destructive"
-                        disabled={!canEditDate}
+                        className={`h-6 px-2 text-xs text-muted-foreground hover:text-destructive ${(entry.shift_start_time || entry.shift_end_time) ? '' : 'invisible'}`}
+                        tabIndex={(entry.shift_start_time || entry.shift_end_time) ? undefined : -1}
+                        disabled={!canEditDate || !(entry.shift_start_time || entry.shift_end_time)}
                         onClick={() => {
                           if (!canEditDate) {
                             toast.error('This date is outside the selected 21st-20th payroll period.');

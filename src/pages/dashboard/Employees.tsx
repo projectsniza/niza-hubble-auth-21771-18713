@@ -205,13 +205,12 @@ function PendingOnboardings() {
         }
         throw error;
       }
-      // Filter out employees whose contract is submitted or approved
+      // Approved contracts move to Approved Contracts. A contract still waiting for Super Admin approval
+      // stays here (labelled), otherwise the store would not see the person anywhere until it is approved.
       const filtered = (data || []).filter(emp => {
         const onb = emp.onboarding?.[0];
-        const ca = emp.contract_approval?.[0];
         if (onb?.contract_approved) return false;
-        if (onb?.contract_submitted_for_approval) return false;
-        if (ca?.status === 'pending' || ca?.status === 'approved') return false;
+        if ((emp.contract_approval || []).some((c: any) => c?.status === 'approved')) return false;
         return true;
       });
       setOnboardingEmployees(filtered);
@@ -249,7 +248,13 @@ function PendingOnboardings() {
     }
   };
 
+  const isAwaitingApproval = (emp: any) =>
+    emp.status === 'awaiting_approval' ||
+    !!emp.onboarding?.[0]?.contract_submitted_for_approval ||
+    (emp.contract_approval || []).some((c: any) => c?.status === 'pending');
+
   const getStepLabel = (emp: any) => {
+    if (isAwaitingApproval(emp)) return 'Contract sent: awaiting Super Admin approval';
     const onb = emp.onboarding?.[0];
     if (!onb) return 'Step 1: Basic Details';
     if (emp.status === 'awaiting_approval') return 'Awaiting Contract Approval';
@@ -308,6 +313,10 @@ function PendingOnboardings() {
                   <Badge variant="secondary" className="bg-amber-500/10 text-amber-600">{getStepLabel(emp)}</Badge>
                 </TableCell>
                 <TableCell>
+                  {isAwaitingApproval(emp) ? (
+                    // Nothing for the store to do until the contract is approved or rejected
+                    <span className="text-xs text-muted-foreground">Waiting for approval</span>
+                  ) : (
                   <div className="flex gap-1">
                     <Button size="sm" variant="default" onClick={() => navigate(`/dashboard/onboarding/${emp.id}`)}>
                       <PlayCircle className="h-3.5 w-3.5 mr-1" />Continue
@@ -316,6 +325,7 @@ function PendingOnboardings() {
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
+                  )}
                 </TableCell>
               </TableRow>
             ))}

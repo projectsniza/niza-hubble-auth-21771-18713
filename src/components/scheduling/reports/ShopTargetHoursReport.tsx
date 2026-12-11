@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Button } from '@/components/ui/button';
 import { ChevronLeft, ChevronRight, Download, FileSpreadsheet } from 'lucide-react';
-import { addMonths, eachDayOfInterval, endOfWeek, format, startOfWeek, subMonths } from 'date-fns';
+import { addMonths, addWeeks, eachDayOfInterval, endOfWeek, format, startOfWeek, subMonths } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { toast } from 'sonner';
 import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
@@ -26,7 +26,8 @@ const getPayrollWeeks = (m: Date) => {
     const clampedEnd = wEnd > end ? end : wEnd;
     const days = eachDayOfInterval({ start: clampedStart, end: clampedEnd });
     weeks.push({ start: cursor, end: wEnd, dayCount: days.length });
-    cursor = new Date(cursor.getTime() + 7 * 86400000);
+    // addWeeks keeps Monday 00:00 across the October/March clock change (adding 7x24h landed on Sunday 23:00)
+    cursor = addWeeks(cursor, 1);
   }
   return weeks;
 };
