@@ -18,11 +18,11 @@ export default function UKCompliance() {
         <TabsList className="grid w-full grid-cols-2">
           <TabsTrigger value="gdpr" className="flex items-center gap-2">
             <Shield className="h-4 w-4" />
-            <span className="hidden sm:inline">GDPR</span>
+            <span>GDPR</span>
           </TabsTrigger>
           <TabsTrigger value="bradford" className="flex items-center gap-2">
             <Calculator className="h-4 w-4" />
-            <span className="hidden sm:inline">Bradford Factor</span>
+            <span>Bradford Factor</span>
           </TabsTrigger>
         </TabsList>
 

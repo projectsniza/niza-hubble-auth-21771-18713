@@ -76,7 +76,7 @@ export default function MyProfile() {
         .from('employees')
         .select('*')
         .eq('user_id', user?.id)
-        .single();
+        .maybeSingle(); // Super Admin / office logins have no employee record
 
       if (empData) {
         setEmployee(empData);
@@ -235,9 +235,11 @@ export default function MyProfile() {
               <Badge variant="secondary" className="text-xs md:text-sm">
                 {employee?.department || user.role}
               </Badge>
-              <Badge className={employee?.status === 'active' ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}>
-                {employee?.status || 'Pending'}
-              </Badge>
+              {employee && (
+                <Badge className={employee.status === 'active' ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}>
+                  {employee.status}
+                </Badge>
+              )}
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 md:gap-6">

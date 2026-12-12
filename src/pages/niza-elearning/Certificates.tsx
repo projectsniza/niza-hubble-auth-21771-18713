@@ -42,7 +42,7 @@ export default function Certificates() {
           .order('issued_at', { ascending: false })
           .then(r => r);
       } else {
-        const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user.id).single();
+        const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user.id).maybeSingle();
         if (!emp) { setLoading(false); return; }
         certsPromise = supabase
           .from('elearning_certificates')

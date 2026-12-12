@@ -26,7 +26,7 @@ export default function MyCourses() {
     if (!user) return;
     setLoading(true);
     try {
-      const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user.id).single();
+      const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user.id).maybeSingle();
       if (!emp) { setLoading(false); return; }
 
       const [progRes, statsRes] = await Promise.all([

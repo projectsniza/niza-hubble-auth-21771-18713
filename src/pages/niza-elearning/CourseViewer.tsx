@@ -52,7 +52,7 @@ export default function CourseViewer() {
   const fetchCourseData = async () => {
     setLoading(true);
     try {
-      const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user!.id).single();
+      const { data: emp } = await supabase.from('employees').select('id').eq('user_id', user!.id).maybeSingle();
       if (emp) setEmployeeId(emp.id);
 
       const { data: courseData } = await supabase.from('courses').select('*').eq('id', courseId).single();

@@ -109,7 +109,8 @@ export default function NotificationBell() {
         navigate('/dashboard/daily-reports');
         break;
       default:
-        navigate('/dashboard/notifications');
+        // The full notifications page is Super Admin only; others would be bounced to the dashboard
+        if (user?.role === 'super_admin') navigate('/dashboard/notifications');
     }
   };
 
@@ -209,15 +210,17 @@ export default function NotificationBell() {
           )}
         </ScrollArea>
         
-        <div className="p-2 border-t">
-          <Button 
-            variant="ghost" 
-            className="w-full text-sm"
-            onClick={handleSeeAll}
-          >
-            See all notifications
-          </Button>
-        </div>
+        {user?.role === 'super_admin' && (
+          <div className="p-2 border-t">
+            <Button 
+              variant="ghost" 
+              className="w-full text-sm"
+              onClick={handleSeeAll}
+            >
+              See all notifications
+            </Button>
+          </div>
+        )}
       </PopoverContent>
     </Popover>
   );

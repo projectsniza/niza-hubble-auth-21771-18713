@@ -10,7 +10,7 @@ import HeroArt from '@/components/ui/hero-art';
 import { Badge } from '@/components/ui/badge';
 import { useAuth } from '@/contexts/AuthContext';
 import { useCustomRoleAccess } from '@/hooks/useCustomRoleAccess';
-import { canOpenPath } from '@/lib/permissions';
+import { canOpenPathForRole } from '@/lib/permissions';
 import { useNotificationCounts } from '@/hooks/useNotificationCounts';
 
 // Page -> permission mapping lives in '@/lib/permissions' (shared with the sidebar and route guard)
@@ -63,15 +63,21 @@ export default function DashboardGrid() {
   const { counts } = useNotificationCounts();
   
   // Add Settings card for super_admin and HR
-  const allItems = (user?.role === 'super_admin' || user?.role === 'hr')
+  const isOffice = user?.role === 'super_admin' || user?.role === 'hr';
+  // The full Documents library is HR-only; everyone else gets the Submit Documents page
+  // (the tile used to open a "no permission" screen for store accounts).
+  const allItems = isOffice
     ? [...gridItems, { title: 'Settings', icon: Settings, path: '/dashboard/settings', gradient: 'from-primary to-accent' }]
-    : gridItems;
+    : gridItems.map(item => item.path === '/dashboard/documents'
+        ? { ...item, title: 'Submit Documents', path: '/dashboard/documents/submit' }
+        : item);
 
   // Filter based on custom role permissions
   // Super admins always see everything; HR with custom role gets filtered
   const displayItems = (user?.role === 'super_admin' || (user?.role === 'hr' && !customRole))
     ? allItems
-    : allItems.filter(item => canOpenPath(item.path, !!customRole, hasPermission));
+    // Same rule as the page guard, so no tile leads to a page the person cannot open
+    : allItems.filter(item => canOpenPathForRole(item.path, user?.role || '', !!customRole, hasPermission));
 
   const getCountForPath = (path: string): number => {
     const key = pathToCountKey[path];

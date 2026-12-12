@@ -41,7 +41,7 @@ export default function AssignedCourses() {
 
     if (!isAdmin) {
       // Employee view: find their employee record, then find assigned courses
-      const { data: emp } = await supabase.from('employees').select('id, branch_id, department').eq('user_id', user!.id).single();
+      const { data: emp } = await supabase.from('employees').select('id, branch_id, department').eq('user_id', user!.id).maybeSingle();
       if (emp) {
         setEmployeeId(emp.id);
 
