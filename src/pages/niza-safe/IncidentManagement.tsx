@@ -159,7 +159,7 @@ export default function IncidentManagement() {
         }
       }
 
-      const data = await fetchAllPages<any>((from, to) => query.range(from, to));
+      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
       setIncidents(data || []);
     } catch (error) {
       console.error('Error fetching incidents:', error);

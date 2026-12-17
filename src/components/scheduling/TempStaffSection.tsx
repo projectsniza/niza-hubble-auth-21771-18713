@@ -17,6 +17,7 @@ import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 import { snapToHalfHour, isHalfHourAligned, HALF_HOUR_TIME_STEP } from '@/lib/timeSnap';
 import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 interface TempEmployee {
   id: string;
@@ -59,9 +60,10 @@ interface Props {
   weekDays: Date[];
   isLocked: boolean;
   isDateInPayroll: (d: Date) => boolean;
+  searchQuery?: string;
 }
 
-export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll }: Props) {
+export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll, searchQuery = '' }: Props) {
   const { user } = useAuth();
   const [temps, setTemps] = useState<TempEmployee[]>([]);
   const [entries, setEntries] = useState<TempEntry[]>([]);
@@ -127,7 +129,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
     const data = await fetchAllPages<BranchOption>((from, to) => {
       let query = supabase.from('branches').select('id, name').order('name');
       if (organizationId) query = query.eq('organization_id', organizationId);
-      return query.range(from, to);
+      return query.order('id').range(from, to);
     });
     setBranches(data);
   }, [organizationId]);
@@ -412,7 +414,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                 </tr>
               </thead>
               <tbody>
-                {temps.map((temp, idx) => {
+                {temps.filter(t => matchesNameSearch(`${t.first_name || ''} ${t.last_name || ''}`, searchQuery)).map((temp, idx) => {
                   const empEntries = entries.filter(e => e.temporary_employee_id === temp.id);
                   const empHours = empEntries
                     .filter(e => isEntryInPayroll(e, temp))
@@ -470,7 +472,8 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                                   disabled={disabled}
                                   onChange={(e) => {
                                     const v = e.target.value;
-                                    /* time alignment warning removed - any minute allowed by default */
+                                    // part-typed box reports '' : keep the saved time until it is whole
+                                    if (v === '' && e.target.validity?.badInput) return;
                                     const snapped = snapToHalfHour(v);
                                     setEditingCell(p => ({ ...p, [cellKey]: { start: snapped, end: p[cellKey]?.end ?? endVal } }));
                                   }}
@@ -505,7 +508,8 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                                     disabled={disabled}
                                     onChange={(e) => {
                                       const v = e.target.value;
-                                      /* time alignment warning removed - any minute allowed by default */
+                                      // part-typed box reports '' : keep the saved time until it is whole
+                                      if (v === '' && e.target.validity?.badInput) return;
                                       const snapped = snapToHalfHour(v);
                                       setEditingCell(p => ({ ...p, [cellKey]: { start: p[cellKey]?.start ?? startVal, end: snapped } }));
                                     }}

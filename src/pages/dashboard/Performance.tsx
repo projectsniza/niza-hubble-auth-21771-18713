@@ -17,6 +17,7 @@ import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
 import ReviewFormDialog from '@/components/performance/ReviewFormDialog';
+import { BranchSelect } from '@/components/filters/BranchSelect';
 
 interface CriteriaRating {
   criteriaId: string;
@@ -99,8 +100,9 @@ export default function Performance() {
   const isAdmin = user?.role === 'super_admin' || user?.role === 'hr' || user?.role === 'manager';
   const isEmployee = user?.role === 'employee';
 
-  const fetchBranchesMemoized = useCallback(async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('*').eq('organization_id', orgId).order('name');
+  // All branches up front, so "By Branch" can list them without picking an organisation first
+  const fetchBranchesMemoized = useCallback(async () => {
+    const { data } = await supabase.from('branches').select('*').order('name');
     setBranches(data || []);
   }, []);
 
@@ -109,13 +111,8 @@ export default function Performance() {
   }, []);
 
   useEffect(() => {
-    if (selectedOrg) {
-      fetchBranchesMemoized(selectedOrg);
-    } else {
-      setBranches([]);
-      setSelectedBranch('');
-    }
-  }, [selectedOrg, fetchBranchesMemoized]);
+    fetchBranchesMemoized();
+  }, [fetchBranchesMemoized]);
 
   // Initialize criteria ratings when criteria loads or dialog opens
   useEffect(() => {
@@ -270,7 +267,7 @@ export default function Performance() {
       const { error } = await supabase.from('performance_criteria').insert({
         name: newCriteria.name,
         description: newCriteria.description || null,
-        weight: newCriteria.weight,
+        weight: Number.isFinite(newCriteria.weight) && newCriteria.weight > 0 ? newCriteria.weight : 1,
         created_by: user?.id
       });
 
@@ -621,7 +618,7 @@ export default function Performance() {
                         type="number"
                         step="0.1"
                         min="0.1"
-                        value={newCriteria.weight}
+                        value={Number.isFinite(newCriteria.weight) ? newCriteria.weight : ''}
                         onChange={(e) => setNewCriteria({ ...newCriteria, weight: parseFloat(e.target.value) })}
                       />
                     </div>
@@ -766,7 +763,7 @@ export default function Performance() {
               </Button>
             </div>
 
-            {(viewMode === 'organization' || viewMode === 'branch') && (
+            {viewMode === 'organization' && (
               <Select value={selectedOrg} onValueChange={(v) => { setSelectedOrg(v); setSelectedBranch(''); }}>
                 <SelectTrigger className="w-48">
                   <SelectValue placeholder="Select Organization" />
@@ -779,17 +776,13 @@ export default function Performance() {
               </Select>
             )}
 
-            {viewMode === 'branch' && selectedOrg && (
-              <Select value={selectedBranch} onValueChange={setSelectedBranch}>
-                <SelectTrigger className="w-48">
-                  <SelectValue placeholder="Select Branch" />
-                </SelectTrigger>
-                <SelectContent>
-                  {branches.map(branch => (
-                    <SelectItem key={branch.id} value={branch.id}>{branch.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+            {viewMode === 'branch' && (
+              <BranchSelect
+                organizations={organizations}
+                branches={branches}
+                value={selectedBranch}
+                onChange={(branchId, orgId) => { setSelectedBranch(branchId); setSelectedOrg(orgId); }}
+              />
             )}
           </div>
         </Card>

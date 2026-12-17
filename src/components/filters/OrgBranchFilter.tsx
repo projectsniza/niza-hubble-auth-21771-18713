@@ -2,6 +2,7 @@ import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Label } from '@/components/ui/label';
 import { Building2, MapPin } from 'lucide-react';
+import { BranchSelect } from './BranchSelect';
 
 interface Organization {
   id: string;
@@ -37,9 +38,6 @@ export function OrgBranchFilter({
   onBranchChange,
   className = ''
 }: OrgBranchFilterProps) {
-  const filteredBranches = selectedOrg 
-    ? branches.filter(b => b.organization_id === selectedOrg)
-    : branches;
   // The lists passed in are already limited to the user's scope (database rules), so
   // label the "all" option for what the user can actually see.
   const singleOrg = organizations.length === 1;
@@ -80,7 +78,7 @@ export function OrgBranchFilter({
         </Button>
       </div>
 
-      {(viewMode === 'organization' || viewMode === 'branch') && (
+      {viewMode === 'organization' && organizations.length > 1 && (
         <Select 
           value={selectedOrg || 'all'} 
           onValueChange={(v) => {
@@ -101,40 +99,15 @@ export function OrgBranchFilter({
       )}
 
       {viewMode === 'branch' && (
-        <>
-          {!selectedOrg && (
-            <Select 
-              value={selectedBranch || 'all'} 
-              onValueChange={(v) => onBranchChange(v === 'all' ? '' : v)}
-            >
-              <SelectTrigger className="w-48">
-                <SelectValue placeholder="Select Branch" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Branches</SelectItem>
-                {branches.map(branch => (
-                  <SelectItem key={branch.id} value={branch.id}>{branch.name}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-          {selectedOrg && (
-            <Select 
-              value={selectedBranch || 'all'} 
-              onValueChange={(v) => onBranchChange(v === 'all' ? '' : v)}
-            >
-              <SelectTrigger className="w-48">
-                <SelectValue placeholder="Select Branch" />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="all">All Branches</SelectItem>
-                {filteredBranches.map(branch => (
-                  <SelectItem key={branch.id} value={branch.id}>{branch.name}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          )}
-        </>
+        <BranchSelect
+          organizations={organizations}
+          branches={branches}
+          value={selectedBranch}
+          onChange={(branchId, orgId) => {
+            onBranchChange(branchId);
+            onOrgChange(orgId);
+          }}
+        />
       )}
     </div>
   );

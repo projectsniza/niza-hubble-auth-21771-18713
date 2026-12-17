@@ -118,7 +118,7 @@ export default function SafetyTasks() {
         }
       }
 
-      const data = await fetchAllPages<any>((from, to) => query.range(from, to));
+      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
 
       // Fetch assigner profiles
       if (data && data.length > 0) {

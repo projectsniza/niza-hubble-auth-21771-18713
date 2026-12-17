@@ -10,6 +10,7 @@ import { Calendar, Edit3, Lock } from 'lucide-react';
 import { addWeeks, eachDayOfInterval, endOfWeek, format, startOfWeek } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateTemporaryEntryHours } from '@/lib/timesheetCalculations';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 const DAYS_SHORT = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
 
@@ -37,6 +38,7 @@ interface Props {
   selectedOrg?: string;
   selectedBranch?: string;
   onJumpToWeek?: (weekIndex: number) => void;
+  searchQuery?: string;
 }
 
 interface EmpRow {
@@ -52,7 +54,7 @@ interface EmpRow {
   timesheet_id?: string;
 }
 
-export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, selectedBranch, onJumpToWeek }: Props) {
+export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, selectedBranch, onJumpToWeek, searchQuery = '' }: Props) {
   const weeks = useMemo(() => getPayrollWeeks(currentMonth), [currentMonth]);
   const { start: payStart, end: payEnd } = useMemo(() => getPayrollPeriod(currentMonth), [currentMonth]);
   const [loading, setLoading] = useState(true);
@@ -313,7 +315,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
         const wsStr = format(weekStart, 'yyyy-MM-dd');
         const weekEnd = endOfWeek(weekStart, { weekStartsOn: 1 });
         const days = eachDayOfInterval({ start: weekStart, end: weekEnd });
-        const rows = byWeek[wsStr] || [];
+        const rows = (byWeek[wsStr] || []).filter(r => matchesNameSearch(r.name.replace(/^\[TEMP\]\s*/, ''), searchQuery));
         return (
           <Card key={wsStr} className="overflow-hidden shadow-sm">
             <CardHeader className="py-3 px-4 bg-gradient-to-r from-primary/5 to-transparent border-b">

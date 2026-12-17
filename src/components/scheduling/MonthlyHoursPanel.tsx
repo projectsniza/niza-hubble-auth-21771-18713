@@ -10,6 +10,7 @@ import { addMonths, format, startOfWeek, subMonths } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
 import { calculateEntryWorkedHours } from '@/lib/timesheetCalculations';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 // Payroll month: 21st of month M → 20th of month M+1.
 const getPayrollPeriod = (m: Date) => ({
@@ -172,7 +173,7 @@ export function MonthlyHoursPanel() {
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     if (!q) return rows;
-    return rows.filter(r => r.name.toLowerCase().includes(q) || r.branch.toLowerCase().includes(q));
+    return rows.filter(r => matchesNameSearch(r.name, q) || r.branch.toLowerCase().includes(q));
   }, [rows, search]);
 
   const { start, end } = getPayrollPeriod(month);

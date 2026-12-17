@@ -83,7 +83,7 @@ export default function YearlyComparison({ organizationId = 'all', branchId = 'a
             .gte('summary_date', `${oldest}-01-01`)
             .lte('summary_date', `${thisYear}-12-31`)
             .order('summary_date', { ascending: true })
-            .range(from, to);
+            .order('id').range(from, to);
           if (branchId !== 'all') q = q.eq('branch_id', branchId);
           else if (organizationId !== 'all') q = q.eq('organization_id', organizationId);
           return q;

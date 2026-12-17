@@ -13,6 +13,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { format } from 'date-fns';
 import { toast } from 'sonner';
 import jsPDF from 'jspdf';
+import { todayUK } from '@/lib/ukDate';
 
 interface Rota {
   id: string;
@@ -63,7 +64,7 @@ export function OldRotas() {
   const fetchRotas = async () => {
     setLoading(true);
     try {
-      const today = new Date().toISOString().split('T')[0];
+      const today = todayUK(); // UK date: the UTC date is yesterday's for the first hour after midnight in summer
       const { data, error } = await supabase
         .from('rotas')
         .select('*, branch:branches(name)')

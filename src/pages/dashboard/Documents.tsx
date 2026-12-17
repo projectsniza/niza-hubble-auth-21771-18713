@@ -219,7 +219,7 @@ export default function Documents() {
           .select('id, title, file_name, file_path, expiry_date, follow_up_date, created_at, folder_id, employee:employees(first_name, last_name, status, deactivation_reason)')
           .or(`expiry_date.lte.${limit},follow_up_date.lte.${limit}`)
           .order('expiry_date', { ascending: true, nullsFirst: false })
-          .range(from, to)
+          .order('id').range(from, to)
       );
       if (seq !== flaggedSeq.current) return;
       setAllDocuments(rows || []);

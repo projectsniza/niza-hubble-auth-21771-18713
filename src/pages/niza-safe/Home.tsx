@@ -39,10 +39,10 @@ export default function NizaSafeHome() {
       const [riskRes, incidentRows, taskRows] = await Promise.all([
         supabase.from('risk_assessments').select('*').order('created_at', { ascending: false }).limit(5),
         fetchAllPages<any>((from, to) =>
-          supabase.from('incidents').select('*').order('created_at', { ascending: false }).range(from, to)
+          supabase.from('incidents').select('*').order('created_at', { ascending: false }).order('id').range(from, to)
         ),
         fetchAllPages<any>((from, to) =>
-          supabase.from('safety_tasks').select('*').order('due_date', { ascending: true }).range(from, to)
+          supabase.from('safety_tasks').select('*').order('due_date', { ascending: true }).order('id').range(from, to)
         ),
       ]);
 

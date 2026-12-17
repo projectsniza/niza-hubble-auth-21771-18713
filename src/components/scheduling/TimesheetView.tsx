@@ -54,6 +54,7 @@ import { FullMonthEntryView } from './FullMonthEntryView';
 import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateShiftHours, calculateTemporaryEntryHours, sumDatedTimesheetEntries } from '@/lib/timesheetCalculations';
 import { exportTimesheetWorkbook, includeTemporaryEmployeesInMonthlyExport, type ExcelShiftEntry, type ExcelEmployeeWeek, type ExcelMonthlySection, type ExcelWeekSection } from '@/lib/timesheetExcelExport';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 interface Employee {
   id: string;
@@ -161,6 +162,10 @@ const getTimesheetBranchName = (timesheet?: Timesheet | null) =>
 
 // Sum a timesheet's hours restricted to dates within the payroll period
 // (21st - 20th). Falls back to stored totals only when entries aren't loaded.
+// A time box that is part-typed (e.g. hour entered, minutes not yet, or one part deleted) reports an
+// empty value. Treating that as "cleared" erased the saved time, so it is ignored until it is whole.
+const isHalfTypedTime = (el: HTMLInputElement) => el.value === '' && !!el.validity?.badInput;
+
 const getTsInPeriodTotals = (ts: any, payrollMonth: Date) => {
   const { start, end } = getPayrollPeriod(payrollMonth);
   const entries = ts?.entries as Array<any> | undefined;
@@ -1030,7 +1035,10 @@ export function TimesheetView() {
       toast.error('This date is outside the selected 21st-20th payroll period.');
       return;
     }
-    const updated = [...entries];
+    // Built from the latest list (not the one this render saw), so two quick changes to the same
+    // day (start then end) can never undo each other.
+    setEntries(current => {
+    const updated = [...current];
     const entry = { ...updated[index] };
     
     switch (field) {
@@ -1060,7 +1068,8 @@ export function TimesheetView() {
       const breakMins = updated[index].break_duration_minutes || 0;
       updated[index].actual_hours = calculateShiftHours(start, end, breakMins);
     }
-    setEntries(updated);
+    return updated;
+    });
   };
 
   const saveTimesheet = async () => {
@@ -1136,6 +1145,18 @@ export function TimesheetView() {
     }
   };
 
+  // The grid row for a column is the entry dated that day. Matching by the weekday label alone
+  // picked the wrong row on sheets whose labels and dates disagree (made during the clock-change
+  // week bug), so editing one day saved over the day before. The label is only used for rows
+  // that have no date.
+  const entryForColumn = useCallback((ts: Timesheet, dayOfWeek: string) => {
+    const idx = DAYS_OF_WEEK.indexOf(dayOfWeek);
+    const date = idx >= 0 && weekDays[idx] ? format(weekDays[idx], 'yyyy-MM-dd') : null;
+    return (date ? ts.entries?.find(e => e.entry_date === date) : undefined)
+      || ts.entries?.find(e => !e.entry_date && e.day_of_week === dayOfWeek);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentWeekStart?.getTime()]);
+
   // Inline time update
   // `seed` = the day's saved start and end. Opening one cell must keep the other time; starting from blank
   // made leaving the cell save the other time as empty (erasing it and setting that day's hours to 0).
@@ -1193,7 +1214,7 @@ export function TimesheetView() {
       return;
     }
     const edit = inlineEditing[timesheet.id]?.[dayOfWeek];
-    const entry = timesheet.entries?.find(e => e.day_of_week === dayOfWeek);
+    const entry = entryForColumn(timesheet, dayOfWeek);
     // Close the edit boxes when nothing can be saved, instead of leaving empty boxes open
     const closeEdit = () => setInlineEditing(prev => {
       if (!prev[timesheet.id]?.[dayOfWeek]) return prev;
@@ -1266,7 +1287,7 @@ export function TimesheetView() {
       total_sick_hours: Number(refreshed?.total_sick_hours ?? ts.total_sick_hours) || 0,
       total_adjustment_hours: Number(refreshed?.total_adjustment_hours ?? ts.total_adjustment_hours) || 0,
       entries: ts.entries?.map(e =>
-        e.day_of_week === dayOfWeek
+        e.id === entry.id
           ? { ...e, shift_start_time: startTime, shift_end_time: endTime, actual_hours: actualHours }
           : e
       ),
@@ -1281,31 +1302,24 @@ export function TimesheetView() {
       return [...prev, patchTs(timesheet)];
     });
 
-    if (!opts?.keepEditing) {
-      setInlineEditing(prev => {
-        const newState = { ...prev };
-        if (newState[timesheet.id]) {
-          delete newState[timesheet.id][dayOfWeek];
-        }
-        return newState;
-      });
-    }
+    if (!opts?.keepEditing) closeEdit();
 
     if (opts?.clear) toast.success('Shift cleared');
-  }, [inlineEditing, editingDisabled, currentMonth]);
+  }, [inlineEditing, editingDisabled, currentMonth, entryForColumn]);
 
   const resetInlineTime = useCallback(async (timesheet: Timesheet, dayOfWeek: string) => {
-    // Clear local edit state first
+    // Clear local edit state first (copy the person's map: deleting from the old one changed earlier state)
     setInlineEditing(prev => {
-      const newState = { ...prev };
-      if (newState[timesheet.id]) delete newState[timesheet.id][dayOfWeek];
+      if (!prev[timesheet.id]?.[dayOfWeek]) return prev;
+      const newState = { ...prev, [timesheet.id]: { ...prev[timesheet.id] } };
+      delete newState[timesheet.id][dayOfWeek];
       return newState;
     });
     await saveInlineTime(timesheet, dayOfWeek, { clear: true });
   }, [saveInlineTime]);
 
   const filteredEmployees = useMemo(() => employees.filter(emp => {
-    const matchesSearch = `${emp.first_name} ${emp.last_name}`.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesSearch = matchesNameSearch(`${emp.first_name} ${emp.last_name}`, searchQuery);
     if (!matchesSearch) return false;
     if (!canViewFilters) return true;
     if (filterMode === 'organization' && selectedOrg) return emp.organization_id === selectedOrg;
@@ -1326,10 +1340,10 @@ export function TimesheetView() {
 
   const filteredTimesheets = useMemo(() => timesheets.filter(t => {
     const emp = t.employee;
-    if (!emp) return true;
+    if (!emp) return !searchQuery.trim();
     if (hasLeft(emp) && !timesheetHasRecordedTime(t)) return false;
     if (isEmptySheetAtOldBranch(t)) return false;
-    const matchesSearch = `${emp.first_name} ${emp.last_name}`.toLowerCase().includes(searchQuery.toLowerCase());
+    const matchesSearch = matchesNameSearch(`${emp.first_name} ${emp.last_name}`, searchQuery);
     if (!matchesSearch) return false;
     if (!canViewFilters) return true;
     if (filterMode === 'organization' && selectedOrg) return t.organization_id === selectedOrg || emp.organization_id === selectedOrg;
@@ -1426,7 +1440,7 @@ export function TimesheetView() {
     const scopedMonthTs = allMonthTimesheets.filter(ts => {
       const emp = ts.employee;
       if (!emp) return false;
-      const matchesSearch = `${emp.first_name} ${emp.last_name}`.toLowerCase().includes(searchQuery.toLowerCase());
+      const matchesSearch = matchesNameSearch(`${emp.first_name} ${emp.last_name}`, searchQuery);
       if (!matchesSearch) return false;
       if (!canViewFilters) return true;
       if (filterMode === 'organization' && selectedOrg) return ts.organization_id === selectedOrg || emp.organization_id === selectedOrg;
@@ -2033,6 +2047,7 @@ export function TimesheetView() {
           filterMode={filterMode}
           selectedOrg={selectedOrg}
           selectedBranch={selectedBranch}
+          searchQuery={searchQuery}
           onJumpToWeek={(wi) => { setEntryView('single'); setSelectedWeekIndex(wi); }}
         />
       ) : viewTab === 'weekly' ? (
@@ -2134,7 +2149,7 @@ export function TimesheetView() {
                               {ts.employee?.first_name?.toUpperCase()}
                             </TableCell>
                             {DAYS_OF_WEEK.map((day, dayIdx) => {
-                              const entry = ts.entries?.find(e => e.day_of_week === day);
+                              const entry = entryForColumn(ts, day);
                               const editingDay = inlineEditing[ts.id]?.[day];
                               const hasEdit = !!editingDay;
                               const inPayroll = isDateInPayrollPeriod(weekDays[dayIdx], currentMonth);
@@ -2167,7 +2182,7 @@ export function TimesheetView() {
                                         data-shift-cell={`${ts.id}-${day}`}
                                         onChange={(e) => {
                                           const v = e.target.value;
-                                          /* time alignment warning removed - any minute allowed by default */
+                                          if (isHalfTypedTime(e.target)) return;
                                           handleInlineTimeChange(ts.id, day, 'start', snapToHalfHour(v));
                                         }}
                                         className="h-6 text-[10px] p-1 w-full"
@@ -2208,7 +2223,7 @@ export function TimesheetView() {
                                           data-shift-cell={`${ts.id}-${day}`}
                                           onChange={(e) => {
                                             const v = e.target.value;
-                                            /* time alignment warning removed - any minute allowed by default */
+                                            if (isHalfTypedTime(e.target)) return;
                                             handleInlineTimeChange(ts.id, day, 'end', snapToHalfHour(v));
                                           }}
                                           className="h-6 text-[10px] p-1 w-full"
@@ -2321,6 +2336,7 @@ export function TimesheetView() {
           weekDays={weekDays}
           isLocked={editingDisabled}
           isDateInPayroll={(d) => isDateInPayrollPeriod(d, currentMonth)}
+          searchQuery={searchQuery}
         />
         </>
       ) : (
@@ -2638,7 +2654,7 @@ export function TimesheetView() {
                       disabled={!canEditDate}
                       onChange={(e) => {
                         const v = e.target.value;
-                        /* time alignment warning removed - any minute allowed by default */
+                        if (isHalfTypedTime(e.target)) return;
                         updateEntry(idx, 'shift_start_time', snapToHalfHour(v) || null);
                       }}
                       className="mt-1"
@@ -2653,7 +2669,7 @@ export function TimesheetView() {
                       disabled={!canEditDate}
                       onChange={(e) => {
                         const v = e.target.value;
-                        /* time alignment warning removed - any minute allowed by default */
+                        if (isHalfTypedTime(e.target)) return;
                         updateEntry(idx, 'shift_end_time', snapToHalfHour(v) || null);
                       }}
                       className="mt-1"

@@ -220,7 +220,7 @@ export default function Lottery() {
           .gte('record_date', startDate)
           .lte('record_date', endDate)
           .order('record_date')
-          .range(page * PAGE, page * PAGE + PAGE - 1);
+          .order('id').range(page * PAGE, page * PAGE + PAGE - 1);
         if (error) throw error;
         const batch = (data || []) as DailyRecord[];
         all.push(...batch);

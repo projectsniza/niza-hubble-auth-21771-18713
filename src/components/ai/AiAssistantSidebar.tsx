@@ -318,6 +318,8 @@ export default function AiAssistantSidebar() {
       {/* Sidebar */}
       <aside
         aria-hidden={!open}
+        // inert also takes focus out of the closed panel (aria-hidden alone left a focused button hidden)
+        {...(!open ? { inert: '' } : {})}
         className={cn(
           'fixed z-[70] flex flex-col overflow-hidden bg-white/95 backdrop-blur-2xl transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]',
           'inset-0 sm:inset-auto sm:bottom-7 sm:right-7 sm:h-[min(660px,calc(100dvh-56px))] sm:w-[410px] sm:rounded-[28px] sm:border sm:border-white',

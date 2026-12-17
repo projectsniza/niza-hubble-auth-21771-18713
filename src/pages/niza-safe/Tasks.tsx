@@ -156,7 +156,7 @@ export default function Tasks() {
         }
       }
 
-      const data = await fetchAllPages<any>((from, to) => query.range(from, to));
+      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
       setTasks((data || []) as SafetyTask[]);
     } catch (error) {
       console.error('Error fetching tasks:', error);

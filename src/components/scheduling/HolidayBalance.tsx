@@ -29,6 +29,7 @@ import HolidayKpis from './holiday/HolidayKpis';
 import BalancesView from './holiday/BalancesView';
 import TrackerView from './holiday/TrackerView';
 import { MONTH_NAMES, holidayPositionOf, payrollPeriodLabel, statusOf, toExportRows } from './holiday/holidayData';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 interface Employee {
   id: string;
@@ -385,7 +386,7 @@ export function HolidayBalance() {
   // What is listed on screen: the same, plus the search box and the status chips.
   const filteredBalances = useMemo(() => scopedBalances.filter(b => {
     const emp = b.employee;
-    if (!`${emp.first_name} ${emp.last_name}`.toLowerCase().includes(searchQuery.toLowerCase())) return false;
+    if (!matchesNameSearch(`${emp.first_name} ${emp.last_name}`, searchQuery)) return false;
     if (statusFilter !== 'all' && statusOf(b) !== statusFilter) return false;
     return true;
   }), [scopedBalances, searchQuery, statusFilter]);

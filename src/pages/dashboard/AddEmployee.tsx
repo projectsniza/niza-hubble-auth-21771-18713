@@ -399,6 +399,21 @@ export default function AddEmployee() {
     return { isDuplicate: false };
   };
 
+  // employee_onboarding has no unique rule on employee_id, so an upsert "on conflict employee_id"
+  // was rejected (400) on every step change and the step was never remembered.
+  const saveOnboardingStep = async (employeeId: string, step: number) => {
+    const { data: updated, error } = await supabase
+      .from('employee_onboarding')
+      .update({ current_step: step })
+      .eq('employee_id', employeeId)
+      .select('id');
+    if (error) { console.error('Could not save onboarding step', error); return; }
+    if (!updated || updated.length === 0) {
+      const { error: insErr } = await supabase.from('employee_onboarding').insert({ employee_id: employeeId, current_step: step });
+      if (insErr) console.error('Could not save onboarding step', insErr);
+    }
+  };
+
   const handleNext = async () => {
     const currentStepId = STEPS[currentStep]?.id;
     
@@ -466,12 +481,7 @@ export default function AddEmployee() {
       const nextStep = currentStep + 1;
       setCurrentStep(nextStep);
       if (employeeRecord) {
-        await supabase
-          .from('employee_onboarding')
-          .upsert({
-            employee_id: employeeRecord.id,
-            current_step: nextStep + 1
-          }, { onConflict: 'employee_id' });
+        await saveOnboardingStep(employeeRecord.id, nextStep + 1);
       }
       window.scrollTo(0, 0);
     }
@@ -482,12 +492,7 @@ export default function AddEmployee() {
       const prevStep = currentStep - 1;
       setCurrentStep(prevStep);
       if (employeeRecord) {
-        await supabase
-          .from('employee_onboarding')
-          .upsert({
-            employee_id: employeeRecord.id,
-            current_step: prevStep + 1
-          }, { onConflict: 'employee_id' });
+        await saveOnboardingStep(employeeRecord.id, prevStep + 1);
       }
       window.scrollTo(0, 0);
     }

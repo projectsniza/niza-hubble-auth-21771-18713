@@ -13,6 +13,8 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { format, startOfWeek, endOfWeek } from 'date-fns';
 import { toast } from 'sonner';
+import { todayUK } from '@/lib/ukDate';
+import { matchesNameSearch } from '@/lib/nameSearch';
 
 interface Shift {
   id: string;
@@ -103,7 +105,7 @@ export function ShiftsView() {
   };
 
   const fetchRotas = async () => {
-    const today = new Date().toISOString().split('T')[0];
+    const today = todayUK(); // UK date: the UTC date is yesterday's for the first hour after midnight in summer
     const { data } = await supabase
       .from('rotas')
       .select('id, name, branch_id')
@@ -155,7 +157,7 @@ export function ShiftsView() {
   const filteredShifts = shifts.filter(s => {
     const employeeName = `${s.employee?.first_name || ''} ${s.employee?.last_name || ''}`.toLowerCase();
     const rotaName = s.rota?.name?.toLowerCase() || '';
-    return employeeName.includes(searchQuery.toLowerCase()) || rotaName.includes(searchQuery.toLowerCase());
+    return matchesNameSearch(employeeName, searchQuery) || rotaName.includes(searchQuery.trim().toLowerCase());
   });
 
   if (loading) {

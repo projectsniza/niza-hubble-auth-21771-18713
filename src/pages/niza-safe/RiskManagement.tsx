@@ -163,10 +163,10 @@ export default function RiskManagement() {
       methodQuery = applyFilter(methodQuery);
 
       const [riskRows, coshhRows, hazardRows, methodRows] = await Promise.all([
-        fetchAllPages<any>((from, to) => riskQuery.range(from, to)),
-        fetchAllPages<any>((from, to) => coshhQuery.range(from, to)),
-        fetchAllPages<any>((from, to) => hazardQuery.range(from, to)),
-        fetchAllPages<any>((from, to) => methodQuery.range(from, to)),
+        fetchAllPages<any>((from, to) => riskQuery.order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => coshhQuery.order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => hazardQuery.order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => methodQuery.order('id').range(from, to)),
       ]);
 
       setRiskAssessments(riskRows);

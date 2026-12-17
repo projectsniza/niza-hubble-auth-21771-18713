@@ -127,7 +127,7 @@ export default function Maintenance() {
         // HR with no org/branch sees all tickets (same as super admin)
       }
 
-      const data = await fetchAllPages<any>((from, to) => query.range(from, to));
+      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
       
       // Fetch reporter profiles
       if (data && data.length > 0) {

@@ -7,9 +7,26 @@ const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_PUBLISHABLE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
 
 const RETRYABLE_STATUS_CODES = new Set([408, 425, 429, 500, 502, 503, 504]);
+// Codes where the server did not run the request, so even a write can be sent again safely
+const NOT_PROCESSED_STATUS_CODES = new Set([408, 425, 429, 503]);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const retryingFetch: typeof fetch = async (input, init) => {
+const requestMethod = (input: RequestInfo | URL, init?: RequestInit) =>
+  (init?.method || (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')).toUpperCase();
+const requestUrl = (input: RequestInfo | URL) =>
+  typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+const headerValue = (init: RequestInit | undefined, name: string) => {
+  const h = init?.headers;
+  if (!h) return '';
+  if (typeof Headers !== 'undefined' && h instanceof Headers) return h.get(name) || '';
+  if (Array.isArray(h)) return h.find(([k]) => k.toLowerCase() === name)?.[1] || '';
+  const rec = h as Record<string, string>;
+  const key = Object.keys(rec).find((k) => k.toLowerCase() === name);
+  return key ? rec[key] : '';
+};
+
+// Sign-in and token requests keep their original retry rule
+const legacyRetryingFetch: typeof fetch = async (input, init) => {
   const maxRetries = 2;
 
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -26,6 +43,38 @@ const retryingFetch: typeof fetch = async (input, init) => {
   }
 
   return fetch(input, init);
+};
+
+// Reads: a dropped connection (net::ERR_HTTP2_PING_FAILED, "Failed to fetch") is common on store
+// Wi-Fi and after a laptop wakes. Retrying after 0.3s/0.6s reused the dead connection, so whole
+// months of timesheets or lottery rows went missing. Reads now wait longer between tries.
+// Writes: an insert that hit a network error or a 500/502/504 may already be saved, and sending it
+// again made duplicates, so only writes that cannot duplicate (updates, deletes, upserts) are retried
+// on those; any write is retried when the server says it did not run it.
+const READ_BACKOFF_MS = [700, 1800, 4000];
+const WRITE_BACKOFF_MS = [500, 1500];
+
+const retryingFetch: typeof fetch = async (input, init) => {
+  const url = requestUrl(input);
+  if (url.includes('/auth/v1/')) return legacyRetryingFetch(input, init);
+
+  const method = requestMethod(input, init);
+  const isRead = method === 'GET' || method === 'HEAD';
+  const isUpsert = method === 'POST' && /resolution=merge-duplicates/i.test(headerValue(init, 'prefer'));
+  const canRepeat = isRead || method === 'PATCH' || method === 'PUT' || method === 'DELETE' || isUpsert;
+  const backoff = isRead ? READ_BACKOFF_MS : WRITE_BACKOFF_MS;
+  const canRetryStatus = (status: number) => (canRepeat ? RETRYABLE_STATUS_CODES : NOT_PROCESSED_STATUS_CODES).has(status);
+
+  for (let attempt = 0; ; attempt += 1) {
+    const last = attempt >= backoff.length;
+    try {
+      const response = await fetch(input, init);
+      if (last || !canRetryStatus(response.status)) return response;
+    } catch (error) {
+      if (last || !canRepeat || init?.signal?.aborted) throw error;
+    }
+    await sleep(backoff[attempt]);
+  }
 };
 
 // Import the supabase client like this:
