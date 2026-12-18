@@ -18,6 +18,7 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { supabase } from '@/integrations/supabase/client';
 import { moveToRecycleBin } from '@/lib/recycleBin';
 import { useAuth } from '@/contexts/AuthContext';
+import { useOrganizations, useBranches } from '@/hooks/useOrganizations';
 import { toast } from 'sonner';
 import { cn } from '@/lib/utils';
 import { format } from 'date-fns';
@@ -40,6 +41,8 @@ export default function ContractApprovalDialog({
   onReject,
 }: ContractApprovalDialogProps) {
   const { user } = useAuth();
+  const { organizations } = useOrganizations();
+  const { branches } = useBranches();
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [activeTab, setActiveTab] = useState('details');
   const [signatureType, setSignatureType] = useState<'typed' | 'drawn' | 'uploaded'>('typed');
@@ -97,42 +100,114 @@ export default function ContractApprovalDialog({
   const updateEmpField = (key: string, value: any) =>
     setEmpEdits((p) => ({ ...p, [key]: value }));
 
+  // Same people the database lets transfer an employee
+  const canMove = user?.role === 'super_admin' || user?.role === 'hr';
+
+  const cancelEdits = () => {
+    setEdits({});
+    setEmpEdits({});
+    setIsEditing(false);
+  };
+
+  // The contract names the employer, so its registered details follow the organisation
+  const changeOrganization = (orgId: string) => {
+    if (orgId === employeeData.organization_id) return;
+    setEmpEdits((p) => ({ ...p, organization_id: orgId, branch_id: '' }));
+    if (orgId === employee.organization_id) {
+      setEdits(({ registered_number: _n, registered_office: _o, ...rest }) => rest);
+      return;
+    }
+    const org = organizations.find((o) => o.id === orgId) as any;
+    setEdits((p) => ({ ...p, registered_number: org?.registration_number || '', registered_office: org?.address || '' }));
+  };
+
   const handleSaveEdits = async () => {
     if (Object.keys(edits).length === 0 && Object.keys(empEdits).length === 0) {
       setIsEditing(false);
       return;
     }
+    const { organization_id: _org, branch_id: newBranchId, ...fieldEdits } = empEdits;
+    const emp = { ...employee, ...empEdits };
+    const email = (emp.email || '').trim();
+    const emailChanged = 'email' in empEdits && email !== (employee.email || '');
+    if (('first_name' in empEdits && !emp.first_name?.trim()) || ('last_name' in empEdits && !emp.last_name?.trim())) {
+      toast.error('First name and last name are required');
+      return;
+    }
+    if (emailChanged && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      toast.error('Enter a valid email address');
+      return;
+    }
+    if ('branch_id' in empEdits && !newBranchId) {
+      toast.error('Select a branch for the new organization');
+      return;
+    }
     setIsSavingEdits(true);
     try {
+      if (emailChanged) {
+        const { data: taken, error: takenError } = await supabase
+          .from('employees')
+          .select('first_name, last_name')
+          .ilike('email', email.replace(/[\\%_]/g, (m) => `\\${m}`))
+          .neq('id', employee.id)
+          .limit(1);
+        if (takenError) throw takenError;
+        if (taken?.length) throw new Error(`${taken[0].first_name} ${taken[0].last_name} already uses this email`);
+      }
+
+      if (Object.keys(fieldEdits).length > 0) {
+        const update: Record<string, any> = { ...fieldEdits };
+        if ('email' in update) update.email = email;
+        // A cleared date must be saved as empty, not as blank text (the database refuses that)
+        if ('date_of_birth' in update) update.date_of_birth = update.date_of_birth || null;
+        const { data: saved, error: empError } = await supabase
+          .from('employees')
+          .update(update)
+          .eq('id', employee.id)
+          .select('id');
+        if (empError) throw empError;
+        if (!saved?.length) throw new Error('You do not have permission to change this employee');
+        Object.assign(approval.employee, update);
+      }
+
+      // Same transfer as the Edit Employee screen: the document folder moves too and history is kept
+      if (newBranchId && newBranchId !== employee.branch_id) {
+        const { error: transferError } = await supabase.rpc('transfer_employee', {
+          p_employee_id: employee.id,
+          p_new_branch_id: newBranchId,
+          p_reset_data: false,
+        });
+        if (transferError) throw transferError;
+        const branch = branches.find((b) => b.id === newBranchId);
+        const organization = organizations.find((o) => o.id === branch?.organization_id);
+        Object.assign(approval.employee, {
+          branch_id: newBranchId,
+          organization_id: branch?.organization_id,
+          branch: branch || employee.branch,
+          organization: organization || employee.organization,
+        });
+      }
+
       // Mirror employee-record edits into the contract content so the
       // CONTRACT OF EMPLOYMENT preview / PDF reflects the corrections.
-      const emp = { ...employee, ...empEdits };
       const mirrored: Record<string, any> = {};
       if ('first_name' in empEdits || 'last_name' in empEdits) {
         mirrored.employee_name = `${emp.first_name || ''} ${emp.last_name || ''}`.trim();
       }
       if ('address' in empEdits) mirrored.employee_address = emp.address || '';
       if ('job_title' in empEdits && !('job_title' in edits)) mirrored.job_title = emp.job_title || '';
-      if ('join_date' in empEdits && !('commencement_date' in edits)) mirrored.commencement_date = emp.join_date || '';
 
       const merged = { ...baseContent, ...edits, ...mirrored };
       if (Object.keys(edits).length > 0 || Object.keys(mirrored).length > 0) {
-        const { error } = await supabase
+        const { data: savedContract, error } = await supabase
           .from('contract_approvals')
           .update({ contract_content: merged })
-          .eq('id', approval.id);
+          .eq('id', approval.id)
+          .select('id');
         if (error) throw error;
+        if (!savedContract?.length) throw new Error('You do not have permission to change this contract');
         approval.contract_content = merged;
-        setEdits({});
         setBaseOverride(merged);
-      }
-      if (Object.keys(empEdits).length > 0) {
-        const { error: empError } = await supabase
-          .from('employees')
-          .update(empEdits)
-          .eq('id', employee.id);
-        if (empError) throw empError;
-        Object.assign(approval.employee, empEdits);
       }
 
       setEdits({});
@@ -463,7 +538,7 @@ export default function ContractApprovalDialog({
                 </Button>
               ) : (
                 <div className="flex gap-2">
-                  <Button variant="ghost" size="sm" onClick={() => { setEdits({}); setIsEditing(false); }}>Cancel</Button>
+                  <Button variant="ghost" size="sm" onClick={cancelEdits} disabled={isSavingEdits}>Cancel</Button>
                   <Button size="sm" onClick={handleSaveEdits} disabled={isSavingEdits} className="gap-2">
                     <Save className="h-4 w-4" /> {isSavingEdits ? 'Saving...' : 'Save changes'}
                   </Button>
@@ -473,7 +548,7 @@ export default function ContractApprovalDialog({
 
             {isEditing && (
               <p className="text-xs text-muted-foreground bg-amber-50 dark:bg-amber-950/20 border border-amber-200 rounded p-2">
-                You can correct the details submitted by the store. Employee fields update the employee record; contract fields update the contract used for signing & download. Organization and branch are not editable here.
+                You can correct the details submitted by the store. Employee fields update the employee record; contract fields update the contract used for signing & download. If you change the branch, check Place of Work too. Changing the email does not change the email they sign in with.
               </p>
             )}
 
@@ -499,7 +574,11 @@ export default function ContractApprovalDialog({
               </div>
               <div className="space-y-2">
                 <Label className="text-muted-foreground">Email</Label>
-                <p className="font-medium">{employeeData.email}</p>
+                {isEditing ? (
+                  <Input type="email" value={employeeData.email ?? ''} onChange={(e) => updateEmpField('email', e.target.value)} />
+                ) : (
+                  <p className="font-medium">{employeeData.email || 'Not specified'}</p>
+                )}
               </div>
               <div className="space-y-2">
                 <Label className="text-muted-foreground">Phone</Label>
@@ -548,15 +627,58 @@ export default function ContractApprovalDialog({
 
               <div className="space-y-2">
                 <Label className="text-muted-foreground">Organization</Label>
-                <div className="flex items-center gap-2">
-                  <Building className="h-4 w-4 text-primary" />
-                  <span className="font-medium">{employee.organization?.name}</span>
-                </div>
+                {isEditing && canMove ? (
+                  <select
+                    aria-label="Organization"
+                    className="h-10 w-full border border-input rounded-md px-3 text-sm bg-background"
+                    value={employeeData.organization_id ?? ''}
+                    onChange={(e) => changeOrganization(e.target.value)}
+                  >
+                    {!organizations.some((o) => o.id === employeeData.organization_id) && (
+                      <option value={employeeData.organization_id ?? ''}>{employee.organization?.name || 'Select organization'}</option>
+                    )}
+                    {organizations.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+                  </select>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <Building className="h-4 w-4 text-primary" />
+                    <span className="font-medium">{employee.organization?.name}</span>
+                  </div>
+                )}
               </div>
               <div className="space-y-2">
                 <Label className="text-muted-foreground">Branch</Label>
-                <p className="font-medium">{employee.branch?.name}</p>
+                {isEditing && canMove ? (
+                  <select
+                    aria-label="Branch"
+                    className="h-10 w-full border border-input rounded-md px-3 text-sm bg-background"
+                    value={employeeData.branch_id ?? ''}
+                    onChange={(e) => updateEmpField('branch_id', e.target.value)}
+                  >
+                    <option value="" disabled>Select branch</option>
+                    {employee.branch_id && employeeData.organization_id === employee.organization_id && !branches.some((b) => b.id === employee.branch_id) && (
+                      <option value={employee.branch_id}>{employee.branch?.name}</option>
+                    )}
+                    {branches.filter((b) => b.organization_id === employeeData.organization_id).map((b) => (
+                      <option key={b.id} value={b.id}>{b.name}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <p className="font-medium">{employee.branch?.name}</p>
+                )}
               </div>
+              {isEditing && (
+                <>
+                  <div className="space-y-2">
+                    <Label className="text-muted-foreground">Employer Registered Number</Label>
+                    <Input value={contractContent?.registered_number ?? ''} onChange={(e) => updateField('registered_number', e.target.value)} />
+                  </div>
+                  <div className="space-y-2">
+                    <Label className="text-muted-foreground">Employer Registered Office</Label>
+                    <Input value={contractContent?.registered_office ?? ''} onChange={(e) => updateField('registered_office', e.target.value)} />
+                  </div>
+                </>
+              )}
 
               <div className="space-y-2">
                 <Label className="text-muted-foreground">Commencement Date</Label>
