@@ -1,4 +1,6 @@
 import { useMemo } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   ResponsiveContainer, LineChart, Line, BarChart, Bar, AreaChart, Area,
@@ -59,7 +61,7 @@ function KPI({ label, value, icon: Icon, tone, sub }: KPIProps) {
   );
 }
 
-export default function DailySummaryCharts({ rows }: { rows: DailySummaryRow[] }) {
+export default function DailySummaryCharts({ rows, onDeleted }: { rows: DailySummaryRow[]; onDeleted?: () => void }) {
   const data = useMemo(() => {
     return [...rows]
       .sort((a, b) => a.summary_date.localeCompare(b.summary_date))
@@ -240,6 +242,7 @@ export default function DailySummaryCharts({ rows }: { rows: DailySummaryRow[] }
                 <th className="py-2 pr-4 text-right">ATM</th>
                 <th className="py-2 pr-4 text-right">Paid Outs</th>
                 <th className="py-2 pr-4 text-right">Deposit</th>
+                {onDeleted && <th className="py-2 text-right">Actions</th>}
               </tr>
             </thead>
             <tbody>
@@ -257,6 +260,21 @@ export default function DailySummaryCharts({ rows }: { rows: DailySummaryRow[] }
                   <td className="py-2 pr-4 text-right">{fmtGBP(r.atm_loaded)}</td>
                   <td className="py-2 pr-4 text-right">{fmtGBP(r.store_paid_outs)}</td>
                   <td className="py-2 pr-4 text-right">{fmtGBP(r.cash_deposit)}</td>
+                  {onDeleted && (
+                    <td className="py-1 text-right">
+                      <ConfirmDeleteButton
+                        className="h-8 w-8"
+                        label="Delete summary"
+                        title={`Delete the summary for ${format(parseISO(r.summary_date), 'PPP')}?`}
+                        description="All figures and notes entered for this day will be permanently removed."
+                        successMessage="Daily summary deleted"
+                        onConfirm={async () => {
+                          await deleteRecord('daily_summaries', r.id);
+                          onDeleted();
+                        }}
+                      />
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>

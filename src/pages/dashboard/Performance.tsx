@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -640,6 +642,26 @@ export default function Performance() {
                               </div>
                               <div className="flex items-center gap-2">
                                 <Badge variant="secondary">Weight: {c.weight}</Badge>
+                                <EditRecordButton
+                                  size="sm"
+                                  label="Edit criteria"
+                                  title="Edit Criteria"
+                                  fields={[
+                                    { key: 'name', label: 'Criteria Name', required: true },
+                                    { key: 'description', label: 'Description', type: 'textarea' },
+                                    { key: 'weight', label: 'Weight', type: 'number', required: true, min: 0.1 },
+                                  ]}
+                                  initial={{ name: c.name, description: c.description || '', weight: String(c.weight) }}
+                                  successMessage="Criteria updated"
+                                  onSave={async v => {
+                                    await updateRecord('performance_criteria', c.id, {
+                                      name: String(v.name).trim(),
+                                      description: String(v.description).trim() || null,
+                                      weight: Number(v.weight),
+                                    });
+                                    fetchData();
+                                  }}
+                                />
                                 <Button 
                                   variant="ghost" 
                                   size="sm"

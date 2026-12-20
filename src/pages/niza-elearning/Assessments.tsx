@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton, { type EditField, type EditValues } from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -74,6 +77,35 @@ export default function Assessments() {
     }
   };
 
+  const questionFields: EditField[] = [
+    { key: 'type', label: 'Question Type', type: 'select', options: QUESTION_TYPES },
+    { key: 'text', label: 'Question', type: 'textarea', required: true },
+    { key: 'options', label: 'Options', type: 'textarea', required: true, hint: 'One option per line.', visible: v => v.type !== 'true_false' },
+    { key: 'answer', label: 'Correct Answer', required: true, hint: 'Type it exactly as in the options. For Multi Select, separate the answers with commas.' },
+    { key: 'explanation', label: 'Explanation', type: 'textarea' },
+    { key: 'points', label: 'Points', type: 'number', required: true, min: 0, step: '1' },
+  ];
+
+  const handleEditQuestion = async (id: string, v: EditValues) => {
+    const options = v.type === 'true_false' ? ['True', 'False'] : String(v.options).split('\n').map(o => o.trim()).filter(Boolean);
+    const answers = v.type === 'multi_select'
+      ? String(v.answer).split(',').map(a => a.trim()).filter(Boolean)
+      : [String(v.answer).trim()];
+    // An answer that is not one of the options can never be marked as correct.
+    const unknown = v.type === 'scenario' ? undefined : answers.find(a => !options.includes(a));
+    if (unknown !== undefined) throw new Error(`"${unknown}" is not one of the options`);
+    const changes = {
+      question_type: String(v.type),
+      question_text: String(v.text).trim(),
+      options,
+      correct_answer: v.type === 'multi_select' ? answers : answers[0],
+      explanation: String(v.explanation).trim() || null,
+      points: Math.round(Number(v.points)),
+    };
+    await updateRecord('assessment_questions', id, changes);
+    setQuestions(prev => prev.map(q => (q.id === id ? { ...q, ...changes } : q)));
+  };
+
   const handleAddQuestion = async () => {
     if (!selectedAssessment || !questionForm.question_text) return;
     setIsSubmitting(true);
@@ -142,9 +174,51 @@ export default function Assessments() {
                       <Badge variant="outline">Attempts: {a.max_attempts}</Badge>
                     </div>
                   </div>
-                  <Button variant="outline" size="sm" onClick={() => { setSelectedAssessment(a); fetchQuestions(a.id); }}>
-                    Manage Questions
-                  </Button>
+                  <div className="flex items-center gap-1">
+                    <Button variant="outline" size="sm" onClick={() => { setSelectedAssessment(a); fetchQuestions(a.id); }}>
+                      Manage Questions
+                    </Button>
+                    <EditRecordButton
+                      label="Edit assessment"
+                      title="Edit Assessment"
+                      fields={[
+                        { key: 'title', label: 'Title', required: true },
+                        { key: 'passing', label: 'Passing Score (%)', type: 'number', required: true, min: 0, step: '1' },
+                        { key: 'attempts', label: 'Max Attempts', type: 'number', required: true, min: 1, step: '1' },
+                        { key: 'limit', label: 'Time Limit (minutes)', type: 'number', min: 1, step: '1', hint: 'Leave empty for no limit.' },
+                      ]}
+                      initial={{
+                        title: a.title,
+                        passing: String(a.passing_score ?? 70),
+                        attempts: String(a.max_attempts ?? 3),
+                        limit: a.time_limit_minutes ? String(a.time_limit_minutes) : '',
+                      }}
+                      successMessage="Assessment updated"
+                      onSave={async v => {
+                        if (Number(v.passing) > 100) throw new Error('The passing score cannot be more than 100%');
+                        const changes = {
+                          title: String(v.title).trim(),
+                          passing_score: Math.round(Number(v.passing)),
+                          max_attempts: Math.round(Number(v.attempts)),
+                          time_limit_minutes: v.limit ? Math.round(Number(v.limit)) : null,
+                        };
+                        await updateRecord('course_assessments', a.id, changes);
+                        setAssessments(prev => prev.map(x => (x.id === a.id ? { ...x, ...changes } : x)));
+                        setSelectedAssessment((prev: any) => (prev?.id === a.id ? { ...prev, ...changes } : prev));
+                      }}
+                    />
+                    <ConfirmDeleteButton
+                      label="Delete assessment"
+                      title="Delete this assessment?"
+                      description={`"${a.title}" will be permanently removed with all its questions and every result employees have on it.`}
+                      successMessage="Assessment deleted"
+                      onConfirm={async () => {
+                        await deleteRecord('course_assessments', a.id);
+                        setAssessments(prev => prev.filter(x => x.id !== a.id));
+                        setSelectedAssessment((prev: any) => (prev?.id === a.id ? null : prev));
+                      }}
+                    />
+                  </div>
                 </div>
               </CardContent>
             </Card>
@@ -178,6 +252,31 @@ export default function Assessments() {
                         <Badge variant="outline" className="text-xs">{q.points} pts</Badge>
                       </div>
                     </div>
+                    <EditRecordButton
+                      label="Edit question"
+                      title="Edit Question"
+                      fields={questionFields}
+                      initial={{
+                        type: q.question_type,
+                        text: q.question_text,
+                        options: q.question_type === 'true_false' ? '' : (q.options || []).join('\n'),
+                        answer: Array.isArray(q.correct_answer) ? q.correct_answer.join(', ') : String(q.correct_answer ?? ''),
+                        explanation: q.explanation || '',
+                        points: String(q.points ?? 1),
+                      }}
+                      successMessage="Question updated"
+                      onSave={v => handleEditQuestion(q.id, v)}
+                    />
+                    <ConfirmDeleteButton
+                      label="Delete question"
+                      title="Delete this question?"
+                      description={`"${q.question_text}" will be permanently removed.`}
+                      successMessage="Question deleted"
+                      onConfirm={async () => {
+                        await deleteRecord('assessment_questions', q.id);
+                        setQuestions(prev => prev.filter(x => x.id !== q.id));
+                      }}
+                    />
                   </div>
                 ))}
               </div>

@@ -1,10 +1,13 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
-import { Plus, Settings, Loader2, Trash2 } from 'lucide-react';
+import { Plus, Settings, Loader2 } from 'lucide-react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { supabase } from '@/integrations/supabase/client';
@@ -75,13 +78,6 @@ export default function LearningSettings() {
     }
   };
 
-  const deleteCategory = async (id: string) => {
-    const { error } = await supabase.from('course_categories').delete().eq('id', id);
-    if (error) { toast.error(error.message); return; }
-    toast.success('Category deleted');
-    fetchSettings();
-  };
-
   if (loading) return <div className="flex items-center justify-center h-64"><NizaLoaderInline /></div>;
 
   return (
@@ -124,10 +120,41 @@ export default function LearningSettings() {
             <div className="space-y-2">
               {categories.map(cat => (
                 <div key={cat.id} className="flex items-center justify-between p-3 border rounded-lg">
-                  <span className="font-medium text-foreground">{cat.name}</span>
-                  <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => deleteCategory(cat.id)}>
-                    <Trash2 className="h-3 w-3 text-destructive" />
-                  </Button>
+                  <div className="min-w-0">
+                    <span className="font-medium text-foreground">{cat.name}</span>
+                    {cat.description && <p className="text-xs text-muted-foreground">{cat.description}</p>}
+                  </div>
+                  <div className="flex gap-1 shrink-0">
+                    <EditRecordButton
+                      className="h-7 w-7"
+                      label="Edit category"
+                      title="Edit Category"
+                      fields={[
+                        { key: 'name', label: 'Category Name', required: true },
+                        { key: 'description', label: 'Description', type: 'textarea' },
+                      ]}
+                      initial={{ name: cat.name, description: cat.description || '' }}
+                      successMessage="Category updated"
+                      onSave={async v => {
+                        await updateRecord('course_categories', cat.id, {
+                          name: String(v.name).trim(),
+                          description: String(v.description).trim() || null,
+                        });
+                        fetchSettings();
+                      }}
+                    />
+                    <ConfirmDeleteButton
+                      className="h-7 w-7"
+                      label="Delete category"
+                      title="Delete this category?"
+                      description={`"${cat.name}" will be removed. Courses in it are kept, without a category.`}
+                      successMessage="Category deleted"
+                      onConfirm={async () => {
+                        await deleteRecord('course_categories', cat.id);
+                        fetchSettings();
+                      }}
+                    />
+                  </div>
                 </div>
               ))}
             </div>

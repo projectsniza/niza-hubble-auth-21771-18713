@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton, { type EditField } from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { format, startOfMonth } from 'date-fns';
 import { cn } from '@/lib/utils';
 import { Button } from '@/components/ui/button';
@@ -34,6 +37,30 @@ import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { useMonthlyAccounts, MonthlyAccount, CustomerAccount } from '@/hooks/useCustomerAccounts';
 
+const PAYMENT_METHODS = [
+  { value: 'cash', label: 'Cash' },
+  { value: 'cheque', label: 'Cheque' },
+  { value: 'card', label: 'Card' },
+  { value: 'bank_transfer', label: 'Bank Transfer' },
+  { value: 'other', label: 'Other' },
+];
+const methodLabel = (m: string | null) => PAYMENT_METHODS.find(o => o.value === m)?.label || m || 'No method';
+
+const PAYMENT_FIELDS: EditField[] = [
+  { key: 'amount', label: 'Amount (£)', type: 'number', required: true, min: 0.01 },
+  { key: 'method', label: 'Payment Method', type: 'select', options: PAYMENT_METHODS },
+  { key: 'date', label: 'Payment Date', type: 'date', required: true },
+  { key: 'notes', label: 'Notes', type: 'textarea' },
+];
+
+const ITEM_FIELDS: EditField[] = [
+  { key: 'description', label: 'Description', required: true },
+  { key: 'amount', label: 'Amount (£)', type: 'number', required: true },
+  { key: 'purchased_date', label: 'Purchase Date', type: 'date' },
+  { key: 'tax', label: 'Tax (£)', type: 'number', min: 0 },
+  { key: 'discount', label: 'Discount (£)', type: 'number', min: 0 },
+];
+
 const MONTHS = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December'
@@ -49,7 +76,7 @@ interface Props {
 
 export default function CustomerAccountDetail({ customer, onBack, canEdit, isSuperAdmin, isManager }: Props) {
   const { user } = useAuth();
-  const { monthlyAccounts, isLoading, createMonthly, updateMonthly, addItem, deleteItem, markPaid } = useMonthlyAccounts(customer.id);
+  const { monthlyAccounts, isLoading, payments, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid } = useMonthlyAccounts(customer.id);
   const [editAmountId, setEditAmountId] = useState<string | null>(null);
   const [editAmountValue, setEditAmountValue] = useState('');
   const [markPaidId, setMarkPaidId] = useState<string | null>(null);
@@ -465,9 +492,88 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
                             {Number(item.tax) > 0 && <span className="text-xs text-muted-foreground">+£{Number(item.tax).toFixed(2)} tax</span>}
                             {Number(item.discount) > 0 && <span className="text-xs text-emerald-600">-£{Number(item.discount).toFixed(2)}</span>}
                             {canEdit && (
-                              <Button variant="ghost" size="icon" className="h-6 w-6" onClick={() => deleteItem.mutateAsync(item.id)}>
-                                <Trash2 className="h-3 w-3 text-muted-foreground" />
-                              </Button>
+                              <>
+                                <EditRecordButton
+                                  className="h-7 w-7"
+                                  label="Edit item"
+                                  title="Edit Item"
+                                  description="This does not change the month's total due."
+                                  fields={ITEM_FIELDS}
+                                  initial={{
+                                    description: item.description,
+                                    amount: String(item.amount),
+                                    purchased_date: item.purchased_date || '',
+                                    tax: item.tax == null ? '' : String(item.tax),
+                                    discount: item.discount == null ? '' : String(item.discount),
+                                  }}
+                                  successMessage="Item updated"
+                                  onSave={v => updateItem(item, {
+                                    description: String(v.description).trim(),
+                                    amount: Number(v.amount),
+                                    purchased_date: String(v.purchased_date) || null,
+                                    tax: v.tax === '' ? null : Number(v.tax),
+                                    discount: v.discount === '' ? null : Number(v.discount),
+                                  })}
+                                />
+                                <ConfirmDeleteButton
+                                  className="h-7 w-7"
+                                  label="Delete item"
+                                  title="Delete this item?"
+                                  description={`"${item.description}" (£${Number(item.amount).toFixed(2)}) will be permanently removed. The month's total due does not change.`}
+                                  successMessage="Item deleted"
+                                  onConfirm={() => deleteItem.mutateAsync(item.id)}
+                                />
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Recorded payments */}
+                  {payments.some(p => p.monthly_account_id === account.id) && (
+                    <div className="mb-3 bg-muted/50 rounded-lg p-3 space-y-2">
+                      <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Payments</p>
+                      {payments.filter(p => p.monthly_account_id === account.id).map(payment => (
+                        <div key={payment.id} className="flex items-center justify-between gap-2 text-sm">
+                          <div className="min-w-0">
+                            <span>{format(new Date(payment.payment_date), 'dd MMM yyyy')} · {methodLabel(payment.payment_method)}</span>
+                            {payment.notes && <p className="text-xs text-muted-foreground truncate">{payment.notes}</p>}
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <span className="font-medium mr-1">£{payment.amount_paid.toFixed(2)}</span>
+                            {canEdit && (
+                              <>
+                                <EditRecordButton
+                                  className="h-7 w-7"
+                                  label="Edit payment"
+                                  title="Edit Payment"
+                                  description="The month's balance is updated to match."
+                                  fields={PAYMENT_FIELDS}
+                                  initial={{
+                                    amount: String(payment.amount_paid),
+                                    method: payment.payment_method || 'cash',
+                                    date: payment.payment_date,
+                                    notes: payment.notes || '',
+                                  }}
+                                  successMessage="Payment updated"
+                                  onSave={v => changePayment(payment, {
+                                    amount_paid: Number(v.amount),
+                                    payment_method: String(v.method),
+                                    payment_date: String(v.date),
+                                    notes: String(v.notes).trim() || null,
+                                  })}
+                                />
+                                <ConfirmDeleteButton
+                                  className="h-7 w-7"
+                                  label="Delete payment"
+                                  title="Delete this payment?"
+                                  description={`£${payment.amount_paid.toFixed(2)} paid on ${format(new Date(payment.payment_date), 'dd MMM yyyy')} will be permanently removed and taken off the month's paid amount.`}
+                                  successMessage="Payment deleted"
+                                  onConfirm={() => changePayment(payment, null)}
+                                />
+                              </>
                             )}
                           </div>
                         </div>
@@ -495,6 +601,51 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
                             <Button size="sm" onClick={() => { setReviewRequest(pendingReq); setReviewAmount(String(pendingReq.requested_amount)); setReviewReason(''); }}>
                               Review
                             </Button>
+                          )}
+                          {pendingReq.requested_by === user?.id && (
+                            <div className="flex gap-2">
+                              <EditRecordButton
+                                variant="outline"
+                                size="sm"
+                                label="Edit request"
+                                title="Edit Payment Request"
+                                description="You can change the request until it has been reviewed."
+                                fields={PAYMENT_FIELDS}
+                                initial={{
+                                  amount: String(pendingReq.requested_amount),
+                                  method: pendingReq.payment_method || 'cash',
+                                  date: pendingReq.payment_date || '',
+                                  notes: pendingReq.notes || '',
+                                }}
+                                successMessage="Request updated"
+                                onSave={async v => {
+                                  await updateRecord('payment_approval_requests', pendingReq.id, {
+                                    requested_amount: Number(v.amount),
+                                    payment_method: String(v.method),
+                                    payment_date: String(v.date),
+                                    notes: String(v.notes).trim() || null,
+                                  }, { status: 'pending' });
+                                  fetchRequests();
+                                }}
+                              >
+                                Edit
+                              </EditRecordButton>
+                              <ConfirmDeleteButton
+                                variant="outline"
+                                size="sm"
+                                label="Withdraw request"
+                                title="Withdraw this payment request?"
+                                description="It will be removed and will not be reviewed. You can send a new one."
+                                confirmText="Withdraw"
+                                successMessage="Request withdrawn"
+                                onConfirm={async () => {
+                                  await deleteRecord('payment_approval_requests', pendingReq.id, { status: 'pending' });
+                                  fetchRequests();
+                                }}
+                              >
+                                Withdraw
+                              </ConfirmDeleteButton>
+                            </div>
                           )}
                         </div>
                       </div>
@@ -572,6 +723,20 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
                           <Check className="h-3.5 w-3.5 mr-1" />Request Mark Fully Paid
                         </Button>
                       </>
+                    )}
+
+                    {isSuperAdmin && (
+                      <ConfirmDeleteButton
+                        size="sm"
+                        className="ml-auto"
+                        label="Delete month"
+                        title={`Delete ${format(new Date(account.month_date), 'MMMM yyyy')}?`}
+                        description={`This permanently removes the month with its ${account.items?.length || 0} item(s), ${payments.filter(p => p.monthly_account_id === account.id).length} payment(s) and any payment requests. It cannot be undone.`}
+                        successMessage="Month deleted"
+                        onConfirm={() => deleteMonthly(account)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5 mr-1" />Delete Month
+                      </ConfirmDeleteButton>
                     )}
                   </div>
                 </CardContent>

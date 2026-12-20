@@ -1,4 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord } from '@/lib/recordChanges';
+import { logActivity } from '@/hooks/useActivityLogs';
 import { formatHours } from '@/lib/formatHours';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
@@ -40,8 +43,7 @@ import {
   ChevronLeft, ChevronRight, Save, Check, 
   Download, Loader2, Users, Plus, Search, Calendar, Clock,
   FileSpreadsheet, Edit3, CheckCircle2, XCircle, X, Shield,
-  KeyRound, Lock, ShieldCheck
-} from 'lucide-react';
+  KeyRound, Lock, ShieldCheck, Trash2 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { format, startOfWeek, endOfWeek, eachDayOfInterval, eachWeekOfInterval, addMonths, subMonths } from 'date-fns';
 import { toast } from 'sonner';
@@ -1120,6 +1122,33 @@ export function TimesheetView() {
     } finally {
       setSaving(false);
     }
+  };
+
+  // Removes one person's whole week. The database removes its daily entries with it.
+  const deleteTimesheet = async (ts: Timesheet) => {
+    if (editingDisabled) throw new Error('This payroll period is locked.');
+    await deleteRecord('timesheets', ts.id);
+    if (user) {
+      const times = (ts.entries || [])
+        .filter(e => e.shift_start_time || e.shift_end_time || e.holiday_hours || e.sick_hours)
+        .map(e => `${e.entry_date || e.day_of_week}: ${e.shift_start_time || '-'} to ${e.shift_end_time || '-'}${e.holiday_hours ? `, holiday ${e.holiday_hours}h` : ''}${e.sick_hours ? `, sick ${e.sick_hours}h` : ''}`)
+        .join('; ');
+      await logActivity({
+        userId: user.id,
+        userName: user.name,
+        userRole: user.role,
+        activityType: 'timesheet_deleted',
+        activityCategory: 'employees',
+        title: 'Timesheet deleted',
+        description: `${user.name} deleted the timesheet of ${ts.employee ? `${ts.employee.first_name} ${ts.employee.last_name}` : 'an employee'} for the week of ${ts.week_start_date}. ${times || 'No times were recorded.'}`,
+        organizationId: ts.organization_id || undefined,
+        branchId: ts.branch_id || undefined,
+      });
+    }
+    try {
+      await supabase.rpc('calculate_holiday_balance', { p_employee_id: ts.employee_id });
+    } catch { /* the balance is recalculated on the next approval */ }
+    fetchData();
   };
 
   const approveTimesheet = async (timesheetId: string) => {
@@ -2300,6 +2329,22 @@ export function TimesheetView() {
                                   >
                                     <CheckCircle2 className="h-3 w-3" />
                                   </Button>
+                                )}
+                                {/* A sheet with recorded time is payroll history: only a Super Admin may remove it. */}
+                                {ts.status !== 'approved' && !editingDisabled && (user?.role === 'super_admin' || !timesheetHasRecordedTime(ts)) && (
+                                  <ConfirmDeleteButton
+                                    className="h-6 w-6"
+                                    label="Delete timesheet"
+                                    title={`Delete ${ts.employee ? `${ts.employee.first_name} ${ts.employee.last_name}'s` : 'this'} timesheet?`}
+                                    description={timesheetHasRecordedTime(ts)
+                                      ? `This week has ${formatHours((ts.entries || []).reduce((sum, e) => sum + entryTotal(e), 0))} hours recorded. The whole week and all its times will be permanently removed.`
+                                      : 'This week has no time recorded. You can create it again later.'}
+                                    successMessage="Timesheet deleted"
+                                    guard={open => { checkStoreVerification(open); }}
+                                    onConfirm={() => deleteTimesheet(ts)}
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                  </ConfirmDeleteButton>
                                 )}
                               </div>
                             </TableCell>

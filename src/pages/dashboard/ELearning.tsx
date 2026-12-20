@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -8,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Plus, Upload, FileText, Calendar, User, CheckCircle, Clock, Send, Download, X, Building, MapPin, Search, Eye, Filter, Trash2 } from 'lucide-react';
+import { Pencil, Plus, Upload, FileText, Calendar, User, CheckCircle, Clock, Send, Download, X, Building, MapPin, Search, Eye, Filter, Trash2 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useToast } from '@/hooks/use-toast';
 import { supabase } from '@/integrations/supabase/client';
@@ -1134,6 +1136,56 @@ export default function ELearning() {
               <Button variant="outline" onClick={() => setShowDetailsDialog(false)}>
                 Close
               </Button>
+
+              {(isAdminOrHR || (isManager && selectedTraining.assigned_to === user?.id)) && (
+                <EditRecordButton
+                  variant="outline"
+                  size="default"
+                  label="Edit training"
+                  title="Edit Training"
+                  fields={[
+                    { key: 'title', label: 'Title', required: true },
+                    { key: 'description', label: 'Description', type: 'textarea' },
+                    { key: 'date', label: 'Training Date', type: 'date' },
+                    { key: 'deadline', label: 'Deadline', type: 'date' },
+                    { key: 'tags', label: 'Tags', hint: 'Separate tags with commas.' },
+                    ...(isAdminOrHR && selectedTraining.status !== 'completed' ? [{
+                      key: 'assignee', label: 'Store Account', type: 'select' as const,
+                      options: managers.map(m => ({ value: m.id, label: m.branch_name ? `${m.name} (${m.branch_name})` : m.name })),
+                    }] : []),
+                  ]}
+                  initial={{
+                    title: selectedTraining.title,
+                    description: selectedTraining.description || '',
+                    date: selectedTraining.training_date?.slice(0, 10) || '',
+                    deadline: selectedTraining.deadline?.slice(0, 10) || '',
+                    tags: (selectedTraining.tags || []).join(', '),
+                    assignee: selectedTraining.assigned_to || '',
+                  }}
+                  successMessage="Training updated"
+                  onSave={async v => {
+                    const changes: Partial<Training> = {
+                      title: String(v.title).trim(),
+                      description: String(v.description).trim() || null,
+                      training_date: String(v.date) || null,
+                      deadline: String(v.deadline) || null,
+                      tags: String(v.tags).split(',').map(t => t.trim()).filter(Boolean),
+                    };
+                    if (v.assignee && v.assignee !== selectedTraining.assigned_to) {
+                      const manager = managers.find(m => m.id === v.assignee);
+                      changes.assigned_to = String(v.assignee);
+                      changes.organization_id = manager?.organization_id || null;
+                      changes.branch_id = manager?.branch_id || null;
+                    }
+                    await updateRecord('trainings', selectedTraining.id, changes);
+                    setSelectedTraining({ ...selectedTraining, ...changes });
+                    fetchTrainings();
+                  }}
+                >
+                  <Pencil className="h-4 w-4 mr-2" />
+                  Edit
+                </EditRecordButton>
+              )}
 
               {canDeleteTraining(selectedTraining) && (
                 <Button

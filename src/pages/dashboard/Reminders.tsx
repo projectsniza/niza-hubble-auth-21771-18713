@@ -262,7 +262,7 @@ export default function Reminders() {
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive"
+                  className="h-7 w-7 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity text-muted-foreground hover:text-destructive"
                   onClick={() => deleteReminder(reminder.id)}
                 >
                   <Trash2 className="h-4 w-4" />
@@ -311,7 +311,7 @@ export default function Reminders() {
                     <Button
                       variant="ghost"
                       size="icon"
-                      className="h-7 w-7 opacity-0 group-hover:opacity-100 transition-opacity text-muted-foreground hover:text-destructive"
+                      className="h-7 w-7 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity text-muted-foreground hover:text-destructive"
                       onClick={() => deleteReminder(reminder.id)}
                     >
                       <Trash2 className="h-4 w-4" />

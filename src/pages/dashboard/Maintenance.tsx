@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { fetchAllPages } from '@/lib/supabasePagination';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
@@ -9,7 +11,7 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Search, Plus, AlertCircle, Clock, CheckCircle, Upload, Image as ImageIcon, X, Building2, MapPin, User, Eye, Download, Trash2 } from 'lucide-react';
+import { Pencil, Search, Plus, AlertCircle, Clock, CheckCircle, Upload, Image as ImageIcon, X, Building2, MapPin, User, Eye, Download, Trash2 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -298,8 +300,8 @@ export default function Maintenance() {
     setViewingTicket(null);
   };
 
-  // Correct the title or priority of a ticket.
-  const handleEditTicket = async (ticketId: string, changes: { title?: string; priority?: string }) => {
+  // Change the priority of a ticket.
+  const handleEditTicket = async (ticketId: string, changes: { priority: string }) => {
     const { error } = await supabase.from('maintenance_tickets').update(changes).eq('id', ticketId);
     if (error) {
       toast({ title: 'Error', description: error.message, variant: 'destructive' });
@@ -846,16 +848,27 @@ export default function Maintenance() {
                       ))}
                     </SelectContent>
                   </Select>
-                  <Button
+                  <EditRecordButton
                     size="sm"
-                    variant="ghost"
-                    onClick={() => {
-                      const next = window.prompt('Ticket title', viewingTicket.title || '');
-                      if (next && next.trim() && next.trim() !== viewingTicket.title) handleEditTicket(viewingTicket.id, { title: next.trim() });
+                    variant="outline"
+                    label="Edit ticket"
+                    title="Edit Ticket"
+                    fields={[
+                      { key: 'title', label: 'Title', required: true },
+                      { key: 'description', label: 'Description', type: 'textarea' },
+                    ]}
+                    initial={{ title: viewingTicket.title, description: viewingTicket.description || '' }}
+                    successMessage="Ticket updated"
+                    onSave={async v => {
+                      const changes = { title: String(v.title).trim(), description: String(v.description).trim() || null };
+                      await updateRecord('maintenance_tickets', viewingTicket.id, changes);
+                      setViewingTicket(prev => (prev ? { ...prev, ...changes } : prev));
+                      fetchTickets();
                     }}
                   >
-                    Edit title
-                  </Button>
+                    <Pencil className="h-3.5 w-3.5 mr-1" />
+                    Edit details
+                  </EditRecordButton>
                 </div>
               )}
 

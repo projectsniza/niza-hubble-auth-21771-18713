@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react';
+import EditRecordButton, { type EditValues } from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -294,6 +296,26 @@ export default function Tasks() {
     }
   };
 
+  const handleEditTask = async (task: SafetyTask, v: EditValues) => {
+    const changes: Record<string, unknown> = {
+      title: String(v.title).trim(),
+      description: String(v.description).trim() || null,
+      task_type: v.type,
+      priority: v.priority,
+      assigned_to: v.assignee === 'none' ? null : v.assignee,
+    };
+    const oldDue = task.due_date ? format(new Date(task.due_date), 'yyyy-MM-dd') : '';
+    if (v.due !== oldDue) changes.due_date = v.due ? new Date(`${v.due}T12:00:00`).toISOString() : null;
+    if (v.branch !== task.branch_id) {
+      const { data: branch, error } = await supabase.from('branches').select('organization_id').eq('id', String(v.branch)).single();
+      if (error) throw error;
+      changes.branch_id = v.branch;
+      changes.organization_id = branch.organization_id;
+    }
+    await updateRecord('safety_tasks', task.id, changes);
+    fetchTasks();
+  };
+
   const handleStatusUpdate = async (taskId: string, newStatus: string) => {
     try {
       const updates: any = { status: newStatus };
@@ -576,8 +598,35 @@ export default function Tasks() {
                         </Select>
                       )}
                       {isAdmin && (
-                        <Button 
-                          variant="ghost" 
+                        <EditRecordButton
+                          size="sm"
+                          label="Edit task"
+                          title="Edit Task"
+                          fields={[
+                            { key: 'title', label: 'Title', required: true },
+                            { key: 'description', label: 'Description', type: 'textarea' },
+                            { key: 'type', label: 'Task Type', type: 'select', options: Object.entries(TASK_TYPE_LABEL).map(([value, label]) => ({ value, label })) },
+                            { key: 'priority', label: 'Priority', type: 'select', options: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] },
+                            { key: 'due', label: 'Due Date', type: 'date' },
+                            { key: 'assignee', label: 'Assign To', type: 'select', options: [{ value: 'none', label: 'Nobody' }, ...employees.map(emp => ({ value: emp.id, label: emp.name || emp.email }))] },
+                            { key: 'branch', label: 'Branch/Site', type: 'select', required: true, options: branches.length > 0 ? branches.map(b => ({ value: b.id, label: b.name })) : [{ value: task.branch_id, label: task.branch?.name || 'Current branch' }] },
+                          ]}
+                          initial={{
+                            title: task.title,
+                            description: task.description || '',
+                            type: task.task_type || 'general',
+                            priority: task.priority || 'medium',
+                            due: task.due_date ? format(new Date(task.due_date), 'yyyy-MM-dd') : '',
+                            assignee: task.assigned_to || 'none',
+                            branch: task.branch_id,
+                          }}
+                          successMessage="Task updated"
+                          onSave={v => handleEditTask(task, v)}
+                        />
+                      )}
+                      {isAdmin && (
+                        <Button
+                          variant="ghost"
                           size="sm"
                           className="text-destructive hover:text-destructive hover:bg-destructive/10"
                           onClick={() => { setTaskToDelete(task); setShowDeleteDialog(true); }}

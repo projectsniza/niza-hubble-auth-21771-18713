@@ -292,10 +292,10 @@ export default function RemindersSidebar({ open, onClose }: RemindersSidebarProp
                           <p className="text-sm truncate">{r.title}</p>
                           <p className="text-xs text-muted-foreground">Acknowledged {r.acknowledged_at ? format(parseISO(r.acknowledged_at), 'MMM d HH:mm') : ''}</p>
                         </div>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100" onClick={() => reopen(r)} title="Reopen">
+                        <Button variant="ghost" size="icon" className="h-7 w-7 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100" onClick={() => reopen(r)} title="Reopen">
                           <Circle className="h-4 w-4" />
                         </Button>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100" onClick={() => deleteReminder(r.id)}>
+                        <Button variant="ghost" size="icon" className="h-7 w-7 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100" onClick={() => deleteReminder(r.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
                       </div>
@@ -314,7 +314,7 @@ export default function RemindersSidebar({ open, onClose }: RemindersSidebarProp
                           <p className="text-sm line-through text-muted-foreground truncate">{r.title}</p>
                           <p className="text-xs text-muted-foreground">{formatDue(r)}</p>
                         </div>
-                        <Button variant="ghost" size="icon" className="h-7 w-7 opacity-0 group-hover:opacity-100" onClick={() => deleteReminder(r.id)}>
+                        <Button variant="ghost" size="icon" className="h-7 w-7 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100" onClick={() => deleteReminder(r.id)}>
                           <Trash2 className="h-4 w-4 text-muted-foreground hover:text-destructive" />
                         </Button>
                       </div>
@@ -451,7 +451,7 @@ function ReminderRow({
         {r.description && <p className="text-xs text-muted-foreground truncate">{r.description}</p>}
         <p className={cn('text-xs', dueClass)}>{dueLabel}</p>
       </div>
-      <div className="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+      <div className="flex items-center gap-0.5 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity">
         <Button variant="ghost" size="icon" className="h-7 w-7" onClick={onEdit} title="Edit">
           <Pencil className="h-3.5 w-3.5" />
         </Button>

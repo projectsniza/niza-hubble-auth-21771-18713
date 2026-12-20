@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -6,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Card, CardContent } from '@/components/ui/card';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
-import { Plus, Trash2, Award } from 'lucide-react';
+import { Plus, Award } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
@@ -90,9 +93,13 @@ export function EmployeeCertifications({ employeeId, canManage = false, autoOpen
     }
   };
 
+  const handleEdit = async (id: string, changes: Partial<Certification>) => {
+    await updateRecord('employee_certifications', id, changes);
+    fetchCertifications();
+  };
+
   const handleDelete = async (id: string) => {
-    const { error } = await supabase.from('employee_certifications').delete().eq('id', id);
-    if (error) { toast.error(error.message); return; }
+    await deleteRecord('employee_certifications', id);
     toast.success('Certification removed');
     fetchCertifications();
   };
@@ -105,6 +112,7 @@ export function EmployeeCertifications({ employeeId, canManage = false, autoOpen
         canManage={canManage}
         onAdd={() => setShowDialog(true)}
         onDelete={handleDelete}
+        onEdit={handleEdit}
       />
 
       <Dialog open={showDialog} onOpenChange={(o) => { setShowDialog(o); if (!o && onClose) onClose(); }}>
@@ -173,12 +181,13 @@ interface BadgeProps {
   certifications: Certification[];
   canManage?: boolean;
   onAdd?: () => void;
-  onDelete?: (id: string) => void;
+  onDelete?: (id: string) => Promise<void> | void;
+  onEdit?: (id: string, changes: Partial<Certification>) => Promise<void>;
   compact?: boolean;
 }
 
 /** Hover-first coin badge showing tiered breakdown and certification list. */
-export function CertificationsBadge({ totalCoins, certifications, canManage, onAdd, onDelete, compact }: BadgeProps) {
+export function CertificationsBadge({ totalCoins, certifications, canManage, onAdd, onDelete, onEdit, compact }: BadgeProps) {
   const [showDetails, setShowDetails] = useState(false);
 
   if (totalCoins === 0 && !canManage) return null;
@@ -298,10 +307,35 @@ export function CertificationsBadge({ totalCoins, certifications, canManage, onA
                           <span className={cn('text-xs font-semibold', t.fg)}>{t.label}</span>
                           <span className="text-xs">· {c.gold_coins}</span>
                         </Badge>
+                        {canManage && onEdit && (
+                          <EditRecordButton
+                            className="h-7 w-7"
+                            label="Edit certification"
+                            title="Edit Certification"
+                            fields={[
+                              { key: 'name', label: 'Certification Name', required: true },
+                              { key: 'tier', label: 'Tier', type: 'select', options: TIER_ORDER.map(k => ({ value: k, label: TIERS[k].label })) },
+                              { key: 'points', label: 'Points', type: 'number', required: true, min: 1, step: '1' },
+                              { key: 'notes', label: 'Notes', type: 'textarea' },
+                            ]}
+                            initial={{ name: c.certification_name, tier: c.coin_tier || 'gold', points: String(c.gold_coins), notes: c.notes || '' }}
+                            successMessage="Certification updated"
+                            onSave={v => onEdit(c.id, {
+                              certification_name: String(v.name).trim(),
+                              coin_tier: String(v.tier),
+                              gold_coins: Math.round(Number(v.points)),
+                              notes: String(v.notes).trim() || null,
+                            })}
+                          />
+                        )}
                         {canManage && onDelete && (
-                          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => onDelete(c.id)}>
-                            <Trash2 className="h-3.5 w-3.5 text-destructive" />
-                          </Button>
+                          <ConfirmDeleteButton
+                            className="h-7 w-7"
+                            label="Delete certification"
+                            title="Delete this certification?"
+                            description={`"${c.certification_name}" and its ${c.gold_coins} points will be removed.`}
+                            onConfirm={() => onDelete(c.id)}
+                          />
                         )}
                       </div>
                     </CardContent>

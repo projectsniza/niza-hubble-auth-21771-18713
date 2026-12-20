@@ -1,4 +1,8 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
+import { EditRecordDialog } from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
+import GroupSettingsDialog from './GroupSettingsDialog';
+import { ORG_CHAT_NAME } from './hooks/useConversations';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,6 +17,8 @@ import {
 } from '@/components/ui/dropdown-menu';
 import {
   MessageSquare,
+  Pencil,
+  Settings,
   Send,
   Paperclip,
   X,
@@ -73,6 +79,8 @@ interface ChatAreaProps {
     mentions?: string[]
   ) => Promise<any>;
   onTogglePin: (messageId: string, pinned: boolean) => void;
+  onMessageEdited?: () => void;
+  onGroupChanged?: () => void;
   settings: Record<string, string>;
   onRaiseAction?: (message: Message) => void;
 }
@@ -88,6 +96,8 @@ export default function ChatArea({
   actionItems = [],
   onSendMessage,
   onTogglePin,
+  onMessageEdited,
+  onGroupChanged,
   settings,
   onRaiseAction,
 }: ChatAreaProps) {
@@ -106,6 +116,8 @@ export default function ChatArea({
   const [attachments, setAttachments] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
   const [replyTo, setReplyTo] = useState<Message | null>(null);
+  const [editingMessage, setEditingMessage] = useState<Message | null>(null);
+  const [groupSettingsOpen, setGroupSettingsOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Message[]>([]);
@@ -123,6 +135,7 @@ export default function ChatArea({
 
   const isSuperAdmin = user?.role === 'super_admin';
   const isGroup = Boolean(conversation?.is_group);
+  const canManageGroup = isGroup && conversation?.name !== ORG_CHAT_NAME && (isSuperAdmin || conversation?.created_by === user?.id);
 
   const otherParticipant = useMemo(() => {
     return (
@@ -618,6 +631,11 @@ export default function ChatArea({
               >
                 <Search className="h-4 w-4" />
               </Button>
+              {canManageGroup && (
+                <Button variant="ghost" size="icon" onClick={() => setGroupSettingsOpen(true)} title="Group settings" aria-label="Group settings">
+                  <Settings className="h-4 w-4" />
+                </Button>
+              )}
               {isSuperAdmin && messages.length > 0 && (
                 <Button variant="ghost" size="icon" onClick={() => setSelectionMode(true)}>
                   <Trash2 className="h-4 w-4" />
@@ -929,7 +947,7 @@ export default function ChatArea({
                           <div
                             className={`absolute top-0 ${
                               isOwn ? 'left-0 -translate-x-full pr-1' : 'right-0 translate-x-full pl-1'
-                            } opacity-0 group-hover:opacity-100 transition-opacity`}
+                            } [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity`}
                           >
                             <DropdownMenu>
                               <DropdownMenuTrigger asChild>
@@ -942,6 +960,13 @@ export default function ChatArea({
                                   <Reply className="h-4 w-4 mr-2" />
                                   Reply
                                 </DropdownMenuItem>
+                                {isOwn && msg.content && (
+                                  // Wait for the menu to close first, otherwise the page can stay blocked.
+                                  <DropdownMenuItem onSelect={() => setTimeout(() => setEditingMessage(msg), 0)}>
+                                    <Pencil className="h-4 w-4 mr-2" />
+                                    Edit
+                                  </DropdownMenuItem>
+                                )}
                                 {onRaiseAction && (
                                   <DropdownMenuItem onClick={() => onRaiseAction(msg)}>
                                     <ClipboardList className="h-4 w-4 mr-2" />
@@ -964,6 +989,7 @@ export default function ChatArea({
                       <div className={`flex items-center gap-1 mt-1 ${isOwn ? 'justify-end' : ''}`}>
                         <span className="text-[10px] text-muted-foreground">
                           {formatMessageTime(msg.created_at)}
+                          {msg.is_edited && ' (edited)'}
                         </span>
                         {isOwn && settings['read_receipts_enabled'] === 'true' && (
                           <CheckCheck className="h-3 w-3 text-muted-foreground" />
@@ -1222,6 +1248,34 @@ export default function ChatArea({
           </Button>
         </div>
       </div>
+
+      <EditRecordDialog
+        open={!!editingMessage}
+        onOpenChange={open => { if (!open) setEditingMessage(null); }}
+        title="Edit Message"
+        description="Everyone in the chat will see that it was edited."
+        fields={[{ key: 'content', label: 'Message', type: 'textarea', required: true }]}
+        initial={{ content: editingMessage?.content || '' }}
+        successMessage="Message updated"
+        onSave={async v => {
+          if (!editingMessage || !user) return;
+          await updateRecord('messages', editingMessage.id, {
+            content: String(v.content).trim(),
+            is_edited: true,
+            edited_at: new Date().toISOString(),
+          }, { sender_id: user.id });
+          onMessageEdited?.();
+        }}
+      />
+      {canManageGroup && (
+        <GroupSettingsDialog
+          open={groupSettingsOpen}
+          onOpenChange={setGroupSettingsOpen}
+          conversation={conversation}
+          members={participants}
+          onChanged={() => onGroupChanged?.()}
+        />
+      )}
     </div>
   );
 }

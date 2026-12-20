@@ -1,4 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -32,7 +35,7 @@ interface BranchGroup {
 export function StaffListLive() {
   const { user } = useAuth();
   const [groups, setGroups] = useState<BranchGroup[]>([]);
-  const [separated, setSeparated] = useState<Record<string, { left_on: string; reason: string | null }>>({});
+  const [separated, setSeparated] = useState<Record<string, { id: string; left_on: string; reason: string | null }>>({});
   const [loading, setLoading] = useState(true);
   const [allEmployees, setAllEmployees] = useState<any[]>([]);
   const [search, setSearch] = useState('');
@@ -103,8 +106,8 @@ export function StaffListLive() {
         .select('id, employee_id, left_on, reason')
         .order('id')
         .range(from, to));
-      const sepMap: Record<string, { left_on: string; reason: string | null }> = {};
-      seps.forEach((s: any) => { sepMap[s.employee_id] = { left_on: s.left_on, reason: s.reason }; });
+      const sepMap: Record<string, { id: string; left_on: string; reason: string | null }> = {};
+      seps.forEach((s: any) => { sepMap[s.employee_id] = { id: s.id, left_on: s.left_on, reason: s.reason }; });
       setSeparated(sepMap);
     } finally {
       setLoading(false);
@@ -226,6 +229,42 @@ export function StaffListLive() {
                         <Button size="sm" variant="outline" onClick={() => setMarkDialog({ open: true, emp: e })}>
                           <UserMinus className="h-3.5 w-3.5 mr-1" /> Mark as Left
                         </Button>
+                      )}
+                      {sep && isPrivileged && (
+                        <div className="flex items-center justify-end gap-1">
+                          <EditRecordButton
+                            label="Edit leaving details"
+                            title={`${e.first_name} ${e.last_name}: leaving details`}
+                            fields={[
+                              { key: 'left_on', label: 'Left On', type: 'date', required: true },
+                              { key: 'reason', label: 'Reason', type: 'textarea' },
+                            ]}
+                            initial={{ left_on: sep.left_on, reason: sep.reason || '' }}
+                            successMessage="Leaving details updated"
+                            onSave={async v => {
+                              await updateRecord('employee_separations', sep.id, {
+                                left_on: v.left_on,
+                                reason: String(v.reason).trim() || null,
+                              });
+                              load();
+                            }}
+                          />
+                          <ConfirmDeleteButton
+                            variant="outline"
+                            size="sm"
+                            label="Undo mark as left"
+                            title={`Undo "left" for ${e.first_name} ${e.last_name}?`}
+                            description="The leaving record is removed and the person shows as active in this list again."
+                            confirmText="Undo"
+                            successMessage="Marked as active again"
+                            onConfirm={async () => {
+                              await deleteRecord('employee_separations', sep.id);
+                              load();
+                            }}
+                          >
+                            Undo
+                          </ConfirmDeleteButton>
+                        </div>
                       )}
                     </TableCell>
                   </TableRow>

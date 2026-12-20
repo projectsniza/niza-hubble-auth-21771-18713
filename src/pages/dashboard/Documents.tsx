@@ -1,4 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -84,6 +86,7 @@ interface DocumentItem {
 export default function Documents() {
   const { user } = useAuth();
   const isSuperAdmin = user?.role === 'super_admin';
+  const canEditDocuments = isSuperAdmin || user?.role === 'hr' || user?.role === 'manager';
   const [searchParams] = useSearchParams();
   const [folders, setFolders] = useState<FolderItem[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
@@ -1024,7 +1027,7 @@ export default function Documents() {
                             </div>
                           </div>
                           {/* Action buttons */}
-                          <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <div className="flex gap-1 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity">
                             <Button
                               variant="ghost"
                               size="icon"
@@ -1164,6 +1167,30 @@ export default function Documents() {
                             >
                               <Download className="h-4 w-4" />
                             </Button>
+                            {canEditDocuments && (
+                              <EditRecordButton
+                                label="Edit document details"
+                                title="Edit Document"
+                                fields={[
+                                  { key: 'title', label: 'Title', required: true },
+                                  { key: 'expiry', label: 'Expiry Date', type: 'date' },
+                                  { key: 'followUp', label: 'Follow-up Date', type: 'date' },
+                                ]}
+                                initial={{ title: doc.title, expiry: doc.expiry_date || '', followUp: doc.follow_up_date || '' }}
+                                successMessage="Document updated"
+                                onSave={async v => {
+                                  const changes = {
+                                    title: String(v.title).trim(),
+                                    expiry_date: String(v.expiry) || null,
+                                    follow_up_date: String(v.followUp) || null,
+                                  };
+                                  await updateRecord('documents', doc.id, changes);
+                                  const apply = (d: DocumentItem) => (d.id === doc.id ? { ...d, ...changes } : d);
+                                  setDocuments(prev => prev.map(apply));
+                                  setAllDocuments(prev => prev.map(apply));
+                                }}
+                              />
+                            )}
                             {isSuperAdmin && (
                               <Button 
                                 variant="ghost" 

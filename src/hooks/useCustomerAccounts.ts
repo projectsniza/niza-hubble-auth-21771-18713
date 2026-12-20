@@ -1,4 +1,7 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { logActivity } from '@/hooks/useActivityLogs';
+import { balanceAfterPaymentChange } from '@/lib/customerBalance';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { todayUK } from '@/lib/ukDate';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
@@ -44,6 +47,15 @@ export interface AccountItem {
   tax: number | null;
   discount: number | null;
   created_at: string;
+}
+
+export interface CustomerPayment {
+  id: string;
+  monthly_account_id: string;
+  amount_paid: number;
+  payment_date: string;
+  payment_method: string | null;
+  notes: string | null;
 }
 
 export interface CreateCustomerData {
@@ -204,6 +216,102 @@ export function useMonthlyAccounts(customerId: string | null) {
     enabled: !!customerId && !!user,
   });
 
+  const { data: payments = [] } = useQuery({
+    queryKey: ['customer-payments', customerId],
+    queryFn: async () => {
+      const { data, error } = await supabase
+        .from('customer_payments')
+        .select('id, monthly_account_id, amount_paid, payment_date, payment_method, notes, month:customer_monthly_accounts!inner(customer_id)')
+        .eq('month.customer_id', customerId!)
+        .order('payment_date', { ascending: false })
+        .order('id');
+      if (error) throw error;
+      return (data || []).map(p => ({ ...p, amount_paid: Number(p.amount_paid) })) as CustomerPayment[];
+    },
+    enabled: !!customerId && !!user,
+  });
+
+  const refresh = () => {
+    queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
+    queryClient.invalidateQueries({ queryKey: ['customer-payments'] });
+  };
+
+  // Who changed which money record, from what to what. Shown in the admin activity log.
+  const recordChange = async (title: string, description: string, monthlyAccountId: string) => {
+    if (!user) return;
+    await logActivity({
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      activityType: 'customer_account_change',
+      activityCategory: 'customer_accounts',
+      title,
+      description: `${user.name}: ${description}`,
+      metadata: { customer_id: customerId, monthly_account_id: monthlyAccountId },
+    });
+  };
+
+  /** Corrects (changes) or removes (null) a payment, and puts the month's balance right. */
+  const changePayment = async (payment: CustomerPayment, changes: Partial<Omit<CustomerPayment, 'id' | 'monthly_account_id'>> | null) => {
+    // Work from the stored figures, not from what this screen loaded earlier.
+    const [monthRes, paymentsRes] = await Promise.all([
+      supabase.from('customer_monthly_accounts').select('total_due, amount_paid, is_paid').eq('id', payment.monthly_account_id).single(),
+      supabase.from('customer_payments').select('id, amount_paid').eq('monthly_account_id', payment.monthly_account_id),
+    ]);
+    if (monthRes.error) throw monthRes.error;
+    if (paymentsRes.error) throw paymentsRes.error;
+    const stored = paymentsRes.data.find(p => p.id === payment.id);
+    if (!stored) throw new Error('This payment no longer exists. Refresh the page.');
+
+    const oldAmount = Number(stored.amount_paid);
+    const newAmount = changes ? changes.amount_paid ?? oldAmount : 0;
+    const before = paymentsRes.data.reduce((sum, p) => sum + Number(p.amount_paid), 0);
+    const month = monthRes.data;
+    const balance = balanceAfterPaymentChange(
+      { totalDue: Number(month.total_due), amountPaid: Number(month.amount_paid || 0), isPaid: month.is_paid },
+      before,
+      before - oldAmount + newAmount,
+    );
+
+    if (changes) await updateRecord('customer_payments', payment.id, changes);
+    else await deleteRecord('customer_payments', payment.id);
+
+    if (newAmount !== oldAmount) {
+      try {
+        await updateRecord('customer_monthly_accounts', payment.monthly_account_id, {
+          amount_paid: balance.amountPaid,
+          is_paid: balance.isPaid,
+          ...(balance.isPaid === month.is_paid ? {} : {
+            paid_date: balance.isPaid ? (changes?.payment_date || payment.payment_date) : null,
+            marked_paid_by: balance.isPaid ? user?.id : null,
+          }),
+        });
+      } catch (error) {
+        refresh();
+        throw new Error(`The payment was changed, but the month's balance was not: ${changeErrorMessage(error, 'unknown error')}`);
+      }
+    }
+
+    const was = `£${oldAmount.toFixed(2)} on ${payment.payment_date}`;
+    await recordChange(
+      changes ? 'Customer payment edited' : 'Customer payment deleted',
+      changes ? `${was} changed to £${newAmount.toFixed(2)} on ${changes.payment_date || payment.payment_date}` : `${was} deleted`,
+      payment.monthly_account_id,
+    );
+    refresh();
+  };
+
+  const deleteMonthly = async (month: MonthlyAccount) => {
+    await deleteRecord('customer_monthly_accounts', month.id);
+    await recordChange('Customer month deleted', `${month.month_date.slice(0, 7)} deleted (total due £${month.total_due.toFixed(2)}, paid £${month.amount_paid.toFixed(2)})`, month.id);
+    refresh();
+  };
+
+  const updateItem = async (item: AccountItem, changes: Partial<AccountItem>) => {
+    await updateRecord('customer_account_items', item.id, changes);
+    refresh();
+  };
+
   const createMonthly = useMutation({
     mutationFn: async (data: CreateMonthlyData) => {
       const { error } = await supabase.from('customer_monthly_accounts').insert({
@@ -258,8 +366,7 @@ export function useMonthlyAccounts(customerId: string | null) {
 
   const deleteItem = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from('customer_account_items').delete().eq('id', id);
-      if (error) throw error;
+      await deleteRecord('customer_account_items', id);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
@@ -284,5 +391,5 @@ export function useMonthlyAccounts(customerId: string | null) {
     },
   });
 
-  return { monthlyAccounts, isLoading, createMonthly, updateMonthly, addItem, deleteItem, markPaid };
+  return { monthlyAccounts, isLoading, payments, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid };
 }

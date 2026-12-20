@@ -1,4 +1,6 @@
 import { useEffect, useState } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord } from '@/lib/recordChanges';
 import { format } from 'date-fns';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
@@ -136,9 +138,11 @@ export default function DailySummaryForm({ branchId, organizationId, onSaved }: 
       ...(record.id ? {} : { created_by: user.id }),
     };
 
-    const { error } = await supabase
+    const { data: saved, error } = await supabase
       .from('daily_summaries')
-      .upsert(payload, { onConflict: 'branch_id,summary_date' });
+      .upsert(payload, { onConflict: 'branch_id,summary_date' })
+      .select('id')
+      .single();
 
     setSaving(false);
     if (error) {
@@ -147,6 +151,7 @@ export default function DailySummaryForm({ branchId, organizationId, onSaved }: 
       return;
     }
     toast.success(`Daily summary saved for ${format(date, 'PPP')}`);
+    setRecord(prev => (prev.summary_date === payload.summary_date ? { ...prev, id: saved.id } : prev));
     onSaved?.();
   };
 
@@ -216,7 +221,25 @@ export default function DailySummaryForm({ branchId, organizationId, onSaved }: 
               />
             </div>
 
-            <div className="flex justify-end">
+            <div className="flex justify-end gap-2">
+              {record.id && (user?.role === 'super_admin' || user?.role === 'hr') && (
+                <ConfirmDeleteButton
+                  variant="outline"
+                  size="default"
+                  label="Delete summary"
+                  title={`Delete the summary for ${format(date, 'PPP')}?`}
+                  description="All figures and notes entered for this day will be permanently removed."
+                  successMessage="Daily summary deleted"
+                  disabled={saving}
+                  onConfirm={async () => {
+                    await deleteRecord('daily_summaries', record.id!);
+                    setRecord(blankRecord(organizationId, branchId, dateStr));
+                    onSaved?.();
+                  }}
+                >
+                  Delete Summary
+                </ConfirmDeleteButton>
+              )}
               <Button onClick={handleSave} disabled={saving}>
                 {saving ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Save className="h-4 w-4 mr-2" />}
                 {record.id ? 'Update Summary' : 'Save Summary'}

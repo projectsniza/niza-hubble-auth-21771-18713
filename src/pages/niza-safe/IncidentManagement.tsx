@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord } from '@/lib/recordChanges';
+import { logActivity } from '@/hooks/useActivityLogs';
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -137,6 +140,24 @@ export default function IncidentManagement() {
   const fetchBranches = async (orgId: string) => {
     const { data } = await supabase.from('branches').select('id, name, organization_id').eq('organization_id', orgId).order('name');
     setBranches(data || []);
+  };
+
+  const handleDeleteIncident = async (item: { id: string; title: string; incident_type: string; incident_date: string; organization_id: string; branch_id: string }) => {
+    await deleteRecord('incidents', item.id);
+    if (user) {
+      await logActivity({
+        userId: user.id,
+        userName: user.name,
+        userRole: user.role,
+        activityType: 'incident_deleted',
+        activityCategory: 'safety',
+        title: 'Incident record deleted',
+        description: `${user.name} deleted "${item.title}" (${item.incident_type}, ${item.incident_date})`,
+        organizationId: item.organization_id,
+        branchId: item.branch_id,
+      });
+    }
+    fetchIncidents();
   };
 
   const fetchIncidents = async () => {
@@ -660,6 +681,15 @@ export default function IncidentManagement() {
                         <div className="flex gap-2">
                           <Button variant="ghost" size="icon" onClick={() => openViewDialog(item)}><Eye className="h-4 w-4" /></Button>
                           <Button variant="ghost" size="icon" onClick={() => openEditDialog(item)}><Edit className="h-4 w-4" /></Button>
+                          {canFilter && (
+                            <ConfirmDeleteButton
+                              label="Delete record"
+                              title="Delete this record?"
+                              description={`"${item.title}" will be permanently removed. Accident records normally have to be kept for at least 3 years: only delete an entry made by mistake.`}
+                              successMessage="Record deleted"
+                              onConfirm={() => handleDeleteIncident(item)}
+                            />
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -711,6 +741,15 @@ export default function IncidentManagement() {
                         <div className="flex gap-2">
                           <Button variant="ghost" size="icon" onClick={() => openViewDialog(item)}><Eye className="h-4 w-4" /></Button>
                           <Button variant="ghost" size="icon" onClick={() => openEditDialog(item)}><Edit className="h-4 w-4" /></Button>
+                          {canFilter && (
+                            <ConfirmDeleteButton
+                              label="Delete record"
+                              title="Delete this record?"
+                              description={`"${item.title}" will be permanently removed. Accident records normally have to be kept for at least 3 years: only delete an entry made by mistake.`}
+                              successMessage="Record deleted"
+                              onConfirm={() => handleDeleteIncident(item)}
+                            />
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>

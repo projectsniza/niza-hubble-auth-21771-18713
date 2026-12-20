@@ -112,7 +112,7 @@ export default function LessonContentEditor({ content, onChange }: Props) {
           <Icon className="h-4 w-4 text-muted-foreground" />
           <span className="text-xs font-medium text-muted-foreground uppercase">{blockType?.label}</span>
           <div className="flex-1" />
-          <Button variant="ghost" size="icon" className="h-6 w-6 opacity-0 group-hover:opacity-100" onClick={() => removeBlock(block.id)}>
+          <Button variant="ghost" size="icon" className="h-6 w-6 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100" onClick={() => removeBlock(block.id)}>
             <Trash2 className="h-3 w-3 text-destructive" />
           </Button>
         </div>

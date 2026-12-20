@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
+import EditRecordButton, { type EditField, type EditValues } from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -30,6 +32,7 @@ interface Event {
   created_at: string | null;
   organization_id: string | null;
   branch_id: string | null;
+  created_by: string | null;
 }
 
 export default function Events() {
@@ -164,16 +167,67 @@ export default function Events() {
     }
   };
 
+  // Same as the database rule: store logins only change the events they made.
+  const canChangeEvent = (event: Event) =>
+    user?.role === 'super_admin' || user?.role === 'hr' || (user?.role === 'manager' && event.created_by === user.id);
+
+  const eventFields: EditField[] = [
+    { key: 'title', label: 'Title', required: true },
+    { key: 'description', label: 'Description', type: 'textarea' },
+    {
+      key: 'type', label: 'Type', type: 'select',
+      options: ['announcement', 'company_event', 'training', 'employee_event', 'urgent', 'birthday']
+        .map(value => ({ value, label: categoryConfig[value as keyof typeof categoryConfig].label })),
+    },
+    ...(user?.role === 'manager' ? [] : [
+      {
+        key: 'visibility', label: 'Visibility', type: 'select' as const,
+        options: [
+          { value: 'company', label: 'Entire Company' },
+          { value: 'organization', label: 'Organization Only' },
+          { value: 'branch', label: 'Branch Only' },
+        ],
+      },
+      {
+        key: 'organization', label: 'Organization', type: 'select' as const, required: true,
+        visible: (v: EditValues) => v.visibility !== 'company',
+        options: organizations.map(o => ({ value: o.id, label: o.name })),
+      },
+      {
+        key: 'branch', label: 'Branch', type: 'select' as const, required: true,
+        visible: (v: EditValues) => v.visibility === 'branch' && !!v.organization,
+        options: (v: EditValues) => getBranchesByOrg(String(v.organization)).map(b => ({ value: b.id, label: b.name })),
+      },
+    ]),
+    { key: 'date', label: 'Event Date', type: 'datetime-local' },
+    { key: 'pinned', label: 'Pin to top', type: 'switch' },
+  ];
+
+  const handleEditEvent = async (event: Event, v: EditValues) => {
+    const changes: Record<string, unknown> = {
+      title: String(v.title).trim(),
+      description: String(v.description).trim() || null,
+      event_type: v.type,
+      event_date: v.date || null,
+      is_pinned: v.pinned,
+    };
+    if (user?.role !== 'manager') {
+      if (v.visibility === 'branch' && !getBranchesByOrg(String(v.organization)).some(b => b.id === v.branch)) {
+        throw new Error('Please select a branch of this organization');
+      }
+      changes.visibility = v.visibility;
+      changes.organization_id = v.visibility === 'company' ? null : v.organization;
+      changes.branch_id = v.visibility === 'branch' ? v.branch : null;
+    }
+    await updateRecord('events', event.id, changes);
+    fetchEvents();
+  };
+
   const handleDeleteEvent = async () => {
     if (!deleteEventId) return;
     
     try {
-      const { error } = await supabase
-        .from('events')
-        .delete()
-        .eq('id', deleteEventId);
-
-      if (error) throw error;
+      await deleteRecord('events', deleteEventId);
 
       toast.success('Event deleted successfully');
       setDeleteEventId(null);
@@ -461,7 +515,28 @@ export default function Events() {
                       <Badge className={`bg-gradient-to-r ${config.color} text-white border-0 text-xs`}>
                         {config.label}
                       </Badge>
-                      {(user?.role === 'super_admin' || user?.role === 'hr') && (
+                      {canChangeEvent(event) && (
+                        <EditRecordButton
+                          className="h-7 w-7 md:h-8 md:w-8"
+                          label="Edit event"
+                          title="Edit Event / Announcement"
+                          fields={eventFields}
+                          initial={{
+                            title: event.title,
+                            description: event.description || '',
+                            type: event.event_type || 'announcement',
+                            visibility: event.visibility || 'company',
+                            organization: event.organization_id || '',
+                            branch: event.branch_id || '',
+                            // Saved and shown exactly as typed, the same as when creating.
+                            date: event.event_date ? event.event_date.slice(0, 16) : '',
+                            pinned: !!event.is_pinned,
+                          }}
+                          successMessage="Event updated"
+                          onSave={v => handleEditEvent(event, v)}
+                        />
+                      )}
+                      {canChangeEvent(event) && (
                         <Button
                           variant="ghost"
                           size="icon"

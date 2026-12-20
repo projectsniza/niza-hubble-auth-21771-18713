@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { useNavigate } from 'react-router-dom';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -292,6 +294,23 @@ export default function AssignedCourses() {
                   <Badge className={a.is_mandatory ? 'bg-destructive/10 text-destructive' : 'bg-primary/10 text-primary'}>
                     {a.is_mandatory ? 'Mandatory' : 'Optional'}
                   </Badge>
+                  <EditRecordButton
+                    className="h-8 w-8"
+                    label="Edit assignment"
+                    title="Edit Assignment"
+                    description="To assign the course to someone else, unassign it and assign it again."
+                    fields={[
+                      { key: 'due', label: 'Due Date', type: 'date', hint: 'Leave empty for no due date.' },
+                      { key: 'mandatory', label: 'Mandatory', type: 'switch' },
+                    ]}
+                    initial={{ due: a.due_date ? a.due_date.slice(0, 10) : '', mandatory: !!a.is_mandatory }}
+                    successMessage="Assignment updated"
+                    onSave={async v => {
+                      const changes = { due_date: String(v.due) || null, is_mandatory: v.mandatory };
+                      await updateRecord('course_assignments', a.id, changes);
+                      setAssignments(prev => prev.map(x => (x.id === a.id ? { ...x, ...changes } : x)));
+                    }}
+                  />
                   <Button
                     variant="ghost"
                     size="icon"

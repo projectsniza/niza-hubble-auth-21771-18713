@@ -1,7 +1,10 @@
 import { useState, useMemo } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
-import { Plus, FileText, Trash2, Download, Share2, Globe, Building, FolderOpen, List, ChevronRight } from 'lucide-react';
+import { Plus, FileText, Download, Share2, Globe, Building, FolderOpen, List, ChevronRight } from 'lucide-react';
 import { useSharedTemplates } from '@/hooks/useSharedTemplates';
 import { useTemplateTypes } from '@/hooks/useTemplateTypes';
 import { useAuth } from '@/contexts/AuthContext';
@@ -11,8 +14,8 @@ import { format } from 'date-fns';
 
 export default function SharedTemplatesPanel() {
   const { user } = useAuth();
-  const { templates, isLoading, deleteSharedTemplate } = useSharedTemplates();
-  const { labelFor } = useTemplateTypes();
+  const { templates, isLoading, deleteSharedTemplate, refetch } = useSharedTemplates();
+  const { types, labelFor } = useTemplateTypes();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [layout, setLayout] = useState<'list' | 'folder'>('list');
   const [openedType, setOpenedType] = useState<string | null>(null);
@@ -45,7 +48,26 @@ export default function SharedTemplatesPanel() {
       </div>
       <div className="flex items-center gap-1">
         {template.file_path && <Button variant="ghost" size="icon" onClick={() => handleDownload(template.file_path)}><Download className="h-4 w-4" /></Button>}
-        <Button variant="ghost" size="icon" onClick={() => deleteSharedTemplate(template.id)} className="text-destructive hover:text-destructive"><Trash2 className="h-4 w-4" /></Button>
+        <EditRecordButton
+              label="Edit template"
+              title="Edit Template"
+              fields={[
+                { key: 'title', label: 'Title', required: true },
+                { key: 'description', label: 'Description', type: 'textarea' },
+                { key: 'type', label: 'Type', type: 'select', options: types.map(t => ({ value: t.value, label: t.label })) },
+              ]}
+              initial={{ title: template.title, description: template.description || '', type: template.template_type }}
+              successMessage="Template updated"
+              onSave={async v => {
+                await updateRecord('shared_templates', template.id, {
+                  title: String(v.title).trim(),
+                  description: String(v.description).trim() || null,
+                  template_type: v.type,
+                });
+                refetch();
+              }}
+            />
+        <ConfirmDeleteButton title="Delete this shared template?" description={`"${template.title}" will no longer be available to any store.`} onConfirm={() => deleteSharedTemplate(template.id)} />
       </div>
     </div>
   );

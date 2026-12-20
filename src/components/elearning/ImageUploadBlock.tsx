@@ -93,7 +93,7 @@ export default function ImageUploadBlock({
             <img src={currentUrl} alt="" className="w-full h-32 object-cover rounded-lg border" />
             <Button 
               type="button" variant="destructive" size="icon" 
-              className="absolute top-1 right-1 h-6 w-6 opacity-0 group-hover:opacity-100 transition-opacity"
+              className="absolute top-1 right-1 h-6 w-6 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity"
               onClick={() => onUpload('')}
             >
               <X className="h-3 w-3" />
@@ -112,7 +112,7 @@ export default function ImageUploadBlock({
       {currentUrl ? (
         <div className="relative group rounded-xl overflow-hidden border-2 border-dashed border-primary/20">
           <img src={currentUrl} alt={caption || ''} className="w-full h-48 object-cover" />
-          <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center gap-2">
+          <div className="absolute inset-0 bg-black/10 [@media(hover:hover)]:bg-black/50 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 transition-opacity flex items-center justify-center gap-2">
             <Button type="button" variant="secondary" size="sm" onClick={() => fileRef.current?.click()}>
               <Upload className="h-3 w-3 mr-1" /> Replace
             </Button>

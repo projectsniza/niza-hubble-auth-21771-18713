@@ -29,6 +29,7 @@ export default function MessagingPanel() {
   const [newDmOpen, setNewDmOpen] = useState(false);
   const [newChatInitialTab, setNewChatInitialTab] = useState<'dm' | 'group'>('dm');
   const [participants, setParticipants] = useState<UserProfile[]>([]);
+  const [participantsVersion, setParticipantsVersion] = useState(0);
   const [actionsOpen, setActionsOpen] = useState(false);
   const [raiseOpen, setRaiseOpen] = useState(false);
   const [actionMessage, setActionMessage] = useState<{
@@ -40,7 +41,7 @@ export default function MessagingPanel() {
   const { conversations, loading: convoLoading, fetchConversations, initializeOrgChat, createDirectMessage, createGroupConversation, deleteConversation } =
     useConversations();
 
-  const { messages, pinnedMessages, loading: msgLoading, sending, sendMessage, togglePin } =
+  const { messages, pinnedMessages, loading: msgLoading, sending, sendMessage, togglePin, fetchMessages } =
     useMessages(selectedConversationId);
 
   const { typingUsers, setTyping } = usePresence(selectedConversationId);
@@ -136,7 +137,7 @@ export default function MessagingPanel() {
     };
 
     fetchParticipants();
-  }, [selectedConversationId]);
+  }, [selectedConversationId, participantsVersion]);
 
   const handleSendMessage = useCallback(
     async (content: string, attachments: any[] = [], replyToId?: string, mentions?: string[]) => {
@@ -259,6 +260,14 @@ export default function MessagingPanel() {
           actionItems={actionItems}
           onSendMessage={handleSendMessage}
           onTogglePin={togglePin}
+          onMessageEdited={() => {
+            fetchMessages();
+            fetchConversations();
+          }}
+          onGroupChanged={() => {
+            setParticipantsVersion(v => v + 1);
+            fetchConversations();
+          }}
           settings={settings}
           onRaiseAction={msg => {
             setActionMessage({ id: msg.id, content: msg.content, senderId: msg.sender_id });

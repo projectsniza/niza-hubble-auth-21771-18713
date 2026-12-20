@@ -1,4 +1,7 @@
 import { useState, useMemo } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -7,13 +10,13 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Plus, Download, FileText, Trash2, Upload, X, Share2, FolderOpen, List, ChevronRight } from 'lucide-react';
+import { Plus, Download, FileText, Upload, X, Share2, FolderOpen, List, ChevronRight } from 'lucide-react';
 import { useStoreTemplates, SharedTemplate, StoreTemplate } from '@/hooks/useSharedTemplates';
 import { useTemplateTypes } from '@/hooks/useTemplateTypes';
 import { format } from 'date-fns';
 
 export default function StoreTemplates() {
-  const { templates, sharedTemplates, isLoading, createStoreTemplate, deleteStoreTemplate } = useStoreTemplates();
+  const { templates, sharedTemplates, isLoading, createStoreTemplate, deleteStoreTemplate, refetch } = useStoreTemplates();
   const { types: templateTypes, labelFor } = useTemplateTypes();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [title, setTitle] = useState('');
@@ -77,7 +80,28 @@ export default function StoreTemplates() {
           </div>
           <div className="flex items-center gap-1">
             {template.file_path && <Button variant="ghost" size="icon" onClick={() => handleDownload(template)} title="Download"><Download className="h-4 w-4" /></Button>}
-            {!isShared && onDelete && <Button variant="ghost" size="icon" onClick={onDelete} className="text-destructive hover:text-destructive" title="Delete"><Trash2 className="h-4 w-4" /></Button>}
+            {!isShared && <EditRecordButton
+              label="Edit template"
+              title="Edit Template"
+              fields={[
+                { key: 'title', label: 'Title', required: true },
+                { key: 'description', label: 'Description', type: 'textarea' },
+                { key: 'type', label: 'Type', type: 'select', options: templateTypes.map(t => ({ value: t.value, label: t.label })) },
+              ]}
+              initial={{ title: template.title, description: template.description || '', type: template.template_type }}
+              successMessage="Template updated"
+              onSave={async v => {
+                await updateRecord('store_templates', template.id, {
+                  title: String(v.title).trim(),
+                  description: String(v.description).trim() || null,
+                  template_type: v.type,
+                });
+                refetch();
+              }}
+            />}
+            {!isShared && onDelete && (
+              <ConfirmDeleteButton title="Delete this template?" description={`"${template.title}" will be removed from your templates.`} onConfirm={onDelete} />
+            )}
           </div>
         </div>
       </CardContent>

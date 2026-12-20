@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -472,6 +474,16 @@ export function BradfordFactor() {
                           <Button size="icon" variant="ghost" onClick={() => openEditAbsence(absence)} title="Edit">
                             <Pencil className="h-4 w-4" />
                           </Button>
+                          <ConfirmDeleteButton
+                            label="Delete"
+                            title="Delete this absence record?"
+                            description={`The absence from ${absence.start_date} to ${absence.end_date} will be permanently removed and will no longer count towards the Bradford score.`}
+                            successMessage="Absence deleted"
+                            onConfirm={async () => {
+                              await deleteRecord('absence_records', absence.id);
+                              fetchData();
+                            }}
+                          />
                           {!absence.return_to_work_completed && (
                             <Button size="sm" variant="outline" onClick={() => handleRTW(absence.id)}>
                               Complete RTW

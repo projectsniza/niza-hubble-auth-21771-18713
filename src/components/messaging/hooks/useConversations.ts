@@ -3,7 +3,8 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import type { Conversation, UserProfile } from '../types';
 
-const ORG_CHAT_NAME = 'Organization Group Chat';
+// The app finds the company-wide chat by this name, so it must not be renamed.
+export const ORG_CHAT_NAME = 'Organization Group Chat';
 
 const isValidDisplayName = (name?: string | null) =>
   Boolean(name && name.trim() && name.trim().toLowerCase() !== 'unknown');

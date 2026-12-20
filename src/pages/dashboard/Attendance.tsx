@@ -1,4 +1,8 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
+import LeaveRequestActions from '@/components/attendance/LeaveRequestActions';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { validateLeaveRequest } from '@/lib/leaveValidation';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrgBranch } from '@/contexts/OrgBranchContext';
@@ -307,17 +311,6 @@ export default function Attendance() {
       toast.success('Mandatory leave added');
       setShowAddMandatory(false);
       setNewMandatory({ title: '', description: '', startDate: '', endDate: '', isPaid: true });
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
-  const handleDeleteMandatory = async (id: string) => {
-    try {
-      const { error } = await supabase.from('mandatory_leave').delete().eq('id', id);
-      if (error) throw error;
-      toast.success('Mandatory leave deleted');
       fetchData();
     } catch (error: any) {
       toast.error(error.message);
@@ -837,12 +830,13 @@ export default function Attendance() {
                         <TableHead className="text-xs md:text-sm">To</TableHead>
                         <TableHead className="text-xs md:text-sm hidden sm:table-cell">Days</TableHead>
                         <TableHead className="text-xs md:text-sm">Status</TableHead>
+                        <TableHead className="text-xs md:text-sm">Actions</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {leaveRequests.length === 0 ? (
                         <TableRow>
-                          <TableCell colSpan={5} className="text-center py-6 md:py-8 text-muted-foreground text-sm">
+                          <TableCell colSpan={6} className="text-center py-6 md:py-8 text-muted-foreground text-sm">
                             No leave requests found
                           </TableCell>
                         </TableRow>
@@ -857,6 +851,9 @@ export default function Attendance() {
                               <Badge variant={req.status === 'approved' ? 'default' : req.status === 'rejected' ? 'destructive' : 'secondary'} className="text-xs">
                                 {req.status}
                               </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <LeaveRequestActions request={req} currentTypeName={req.leave_type?.name} leaveTypes={leaveTypes} onChanged={fetchData} />
                             </TableCell>
                           </TableRow>
                         ))
@@ -881,12 +878,13 @@ export default function Attendance() {
                       <TableHead className="text-xs md:text-sm hidden sm:table-cell">Days</TableHead>
                       <TableHead className="text-xs md:text-sm hidden md:table-cell">Reason</TableHead>
                       <TableHead className="text-xs md:text-sm">Status</TableHead>
+                      <TableHead className="text-xs md:text-sm">Actions</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {leaveRequests.filter(r => r.status === 'pending').length === 0 ? (
                       <TableRow>
-                        <TableCell colSpan={6} className="text-center py-6 md:py-8 text-muted-foreground text-sm">
+                        <TableCell colSpan={7} className="text-center py-6 md:py-8 text-muted-foreground text-sm">
                           No pending requests
                         </TableCell>
                       </TableRow>
@@ -900,6 +898,9 @@ export default function Attendance() {
                           <TableCell className="max-w-[200px] truncate text-xs md:text-sm hidden md:table-cell">{req.reason || '-'}</TableCell>
                           <TableCell>
                             <Badge variant="secondary" className="text-xs">Pending</Badge>
+                          </TableCell>
+                          <TableCell>
+                            <LeaveRequestActions request={req} currentTypeName={req.leave_type?.name} leaveTypes={leaveTypes} onChanged={fetchData} />
                           </TableCell>
                         </TableRow>
                       ))
@@ -1494,7 +1495,8 @@ export default function Attendance() {
                         )}
                       </div>
                       {(user?.role === 'super_admin' || user?.role === 'hr') ? (
-                        <div className="flex gap-2">
+                        <div className="flex items-center gap-2">
+                          <LeaveRequestActions request={req} currentTypeName={req.leave_type?.name} leaveTypes={leaveTypes} onChanged={fetchData} />
                           <Button size="sm" onClick={() => handleApproveReject(req.id, 'approved')}>
                             <Check className="h-4 w-4 mr-1" />
                             Approve
@@ -1505,8 +1507,11 @@ export default function Attendance() {
                           </Button>
                         </div>
                       ) : (
-                        <div className="text-xs text-muted-foreground italic px-3 py-1 bg-muted rounded">
-                          Awaiting HR / Super Admin approval
+                        <div className="flex items-center gap-2">
+                          <LeaveRequestActions request={req} currentTypeName={req.leave_type?.name} leaveTypes={leaveTypes} onChanged={fetchData} />
+                          <div className="text-xs text-muted-foreground italic px-3 py-1 bg-muted rounded">
+                            Awaiting HR / Super Admin approval
+                          </div>
                         </div>
                       )}
                     </div>
@@ -1554,10 +1559,49 @@ export default function Attendance() {
                         <Badge variant={ml.is_paid ? 'default' : 'secondary'}>
                           {ml.is_paid ? 'Paid' : 'Unpaid'}
                         </Badge>
+                        {(user?.role === 'super_admin' || user?.role === 'hr') && (
+                          <EditRecordButton
+                            label="Edit mandatory leave"
+                            title="Edit Mandatory Leave"
+                            fields={[
+                              { key: 'title', label: 'Title', required: true },
+                              { key: 'start', label: 'Start Date', type: 'date', required: true },
+                              { key: 'end', label: 'End Date', type: 'date', required: true },
+                              { key: 'description', label: 'Description', type: 'textarea' },
+                              { key: 'paid', label: 'Paid leave', type: 'switch' },
+                            ]}
+                            initial={{
+                              title: ml.title,
+                              start: ml.start_date,
+                              end: ml.end_date,
+                              description: ml.description || '',
+                              paid: !!ml.is_paid,
+                            }}
+                            successMessage="Mandatory leave updated"
+                            onSave={async v => {
+                              if (v.end < v.start) throw new Error('The end date cannot be before the start date');
+                              await updateRecord('mandatory_leave', ml.id, {
+                                title: String(v.title).trim(),
+                                start_date: v.start,
+                                end_date: v.end,
+                                description: String(v.description).trim() || null,
+                                is_paid: v.paid,
+                              });
+                              fetchData();
+                            }}
+                          />
+                        )}
                         {user?.role === 'super_admin' && (
-                          <Button size="sm" variant="ghost" onClick={() => handleDeleteMandatory(ml.id)}>
-                            <Trash2 className="h-4 w-4 text-destructive" />
-                          </Button>
+                          <ConfirmDeleteButton
+                            label="Delete mandatory leave"
+                            title="Delete this mandatory leave?"
+                            description={`"${ml.title}" will be permanently removed.`}
+                            successMessage="Mandatory leave deleted"
+                            onConfirm={async () => {
+                              await deleteRecord('mandatory_leave', ml.id);
+                              fetchData();
+                            }}
+                          />
                         )}
                       </div>
                     </div>

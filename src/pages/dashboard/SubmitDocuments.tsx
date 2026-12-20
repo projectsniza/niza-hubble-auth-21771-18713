@@ -1,4 +1,7 @@
 import { useState } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { Navigate } from 'react-router-dom';
 import { FileText, Upload, Clock, CheckCircle, XCircle, Eye } from 'lucide-react';
@@ -27,7 +30,7 @@ const getStatusBadge = (status: string) => {
 
 export default function SubmitDocuments() {
   const { user } = useAuth();
-  const { submissions, isLoading, pendingCount } = useDocumentSubmissions();
+  const { submissions, isLoading, pendingCount, refetch } = useDocumentSubmissions();
   const [showSubmitDialog, setShowSubmitDialog] = useState(false);
 
   // Managers, HR, and super_admin can access this page
@@ -164,6 +167,41 @@ export default function SubmitDocuments() {
                     >
                       <Eye className="h-4 w-4" />
                     </Button>
+                    {submission.status === 'pending' && (
+                      <>
+                        <EditRecordButton
+                          label="Edit submission"
+                          title="Edit Submission"
+                          description="You can change the details until the document has been reviewed."
+                          fields={[
+                            { key: 'name', label: 'Document Name', required: true },
+                            { key: 'expiry', label: 'Expiry Date', type: 'date' },
+                            { key: 'notes', label: 'Notes', type: 'textarea' },
+                          ]}
+                          initial={{ name: submission.document_name, expiry: submission.expiry_date || '', notes: submission.notes || '' }}
+                          successMessage="Submission updated"
+                          onSave={async v => {
+                            await updateRecord('document_submissions', submission.id, {
+                              document_name: String(v.name).trim(),
+                              expiry_date: String(v.expiry) || null,
+                              notes: String(v.notes).trim() || null,
+                            }, { status: 'pending' });
+                            refetch();
+                          }}
+                        />
+                        <ConfirmDeleteButton
+                          label="Withdraw submission"
+                          title="Withdraw this submission?"
+                          description={`"${submission.document_name}" will be removed and will not be reviewed. You can submit it again.`}
+                          confirmText="Withdraw"
+                          successMessage="Submission withdrawn"
+                          onConfirm={async () => {
+                            await deleteRecord('document_submissions', submission.id, { status: 'pending' });
+                            refetch();
+                          }}
+                        />
+                      </>
+                    )}
                   </div>
                 </div>
               ))}

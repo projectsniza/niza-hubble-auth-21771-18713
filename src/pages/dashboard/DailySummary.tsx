@@ -200,7 +200,7 @@ export default function DailySummary() {
             />
           </TabsContent>
           <TabsContent value="analytics">
-            {loading ? <LoadingState /> : <DailySummaryCharts rows={rows} />}
+            {loading ? <LoadingState /> : <DailySummaryCharts rows={rows} onDeleted={user?.role === 'super_admin' || user?.role === 'hr' ? () => setRefreshKey(k => k + 1) : undefined} />}
           </TabsContent>
           <TabsContent value="yearly">
             <YearlyComparison branchId={user!.branchId!} />
@@ -252,7 +252,7 @@ export default function DailySummary() {
                   Select a specific branch above to view its detailed daily entries and visualizations.
                 </CardContent></Card>
               ) : (
-                <DailySummaryCharts rows={rows} />
+                <DailySummaryCharts rows={rows} onDeleted={user?.role === 'super_admin' || user?.role === 'hr' ? () => setRefreshKey(k => k + 1) : undefined} />
               )
             )}
           </TabsContent>

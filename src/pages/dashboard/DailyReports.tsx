@@ -1,4 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -28,6 +30,7 @@ interface DailyReport {
   id: string;
   title: string;
   report_type: string | null;
+  report_date?: string | null;
   files: any;
   vendor_ids?: any;
   submitted_by: string;
@@ -471,6 +474,35 @@ export default function DailyReports() {
     if ((user.role === 'hr' || user.role === 'manager') && report.submitted_by === user.id) return true;
     return false;
   }, [user]);
+
+  const renderEditReport = (report: DailyReport) => {
+    const reportDay = report.report_date || (report.submitted_at ? format(new Date(report.submitted_at), 'yyyy-MM-dd') : '');
+    return (
+      <EditRecordButton
+        size="sm"
+        label="Edit report"
+        title="Edit Report"
+        description="The attached files stay as they are."
+        fields={[
+          { key: 'title', label: 'Title', required: true },
+          { key: 'type', label: 'Type', type: 'select', options: reportCategoryOptions.filter(o => o.value !== 'other') },
+          { key: 'date', label: 'Report Date', type: 'date', required: true },
+        ]}
+        initial={{ title: report.title, type: report.report_type || 'report', date: reportDay }}
+        successMessage="Report updated"
+        onSave={async v => {
+          await updateRecord('daily_reports', report.id, {
+            title: String(v.title).trim(),
+            report_type: v.type,
+            report_date: v.date,
+            report_month: String(v.date).slice(0, 7),
+            ...(v.type === 'invoice' ? {} : { vendor_ids: [] }),
+          });
+          await refreshOne(report.id);
+        }}
+      />
+    );
+  };
 
   const handleDeleteReport = async (report: DailyReport) => {
     try {
@@ -966,6 +998,7 @@ export default function DailyReports() {
                   </div>
                 </div>
                 <div className="flex items-center gap-2">
+                  {canDeleteReport(report) && renderEditReport(report)}
                   {canDeleteReport(report) && (
                     <Button
                       variant="ghost"

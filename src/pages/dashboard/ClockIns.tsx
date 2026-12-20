@@ -1,4 +1,8 @@
 import { useState, useEffect } from 'react';
+import { logActivity } from '@/hooks/useActivityLogs';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -34,11 +38,15 @@ interface ClockIn {
   clock_in_time: string;
   clock_out_time: string | null;
   clock_in_method: string | null;
+  notes?: string | null;
   location_id: string | null;
   branch_id: string;
   branch?: { name: string; organization_id: string } | null;
   location?: { name: string } | null;
 }
+
+// Value for a date-and-time input, in the same clock the table shows.
+const toLocalInput = (iso: string | null): string => (iso ? format(new Date(iso), "yyyy-MM-dd'T'HH:mm") : '');
 
 // Convert DMS (Degrees Minutes Seconds) to Decimal
 const dmsToDecimal = (dms: string): number | null => {
@@ -440,6 +448,55 @@ export default function ClockIns() {
     } finally {
       setLoading(false);
     }
+  };
+
+  const canManageClockIns = user?.role === 'super_admin' || user?.role === 'hr' || user?.role === 'manager';
+
+  const describeClockIn = (c: { clock_in_time: string; clock_out_time: string | null }) =>
+    `${format(new Date(c.clock_in_time), 'dd MMM yyyy HH:mm')} to ${c.clock_out_time ? format(new Date(c.clock_out_time), 'dd MMM yyyy HH:mm') : 'still clocked in'}`;
+
+  const logClockInChange = (clockIn: ClockIn, title: string, description: string) => {
+    if (!user) return;
+    return logActivity({
+      userId: user.id,
+      userName: user.name,
+      userRole: user.role,
+      activityType: 'clock_in_change',
+      activityCategory: 'employees',
+      title,
+      description: `${user.name}: ${description}`,
+      organizationId: clockIn.branch?.organization_id,
+      branchId: clockIn.branch_id,
+      metadata: { clock_in_id: clockIn.id, employee_user_id: clockIn.user_id },
+    });
+  };
+
+  const saveClockIn = async (clockIn: ClockIn, name: string, inValue: string, outValue: string, notes: string) => {
+    // Only send the times that were changed, so untouched ones keep their seconds.
+    const nextIn = inValue === toLocalInput(clockIn.clock_in_time) ? clockIn.clock_in_time : new Date(inValue).toISOString();
+    const nextOut = outValue === toLocalInput(clockIn.clock_out_time)
+      ? clockIn.clock_out_time
+      : outValue ? new Date(outValue).toISOString() : null;
+    if (nextOut && new Date(nextOut) <= new Date(nextIn)) throw new Error('Clock out must be after clock in');
+    if (new Date(nextOut || nextIn).getTime() > Date.now() + 60_000) throw new Error('The time cannot be in the future');
+
+    const timesChanged = nextIn !== clockIn.clock_in_time || nextOut !== clockIn.clock_out_time;
+    await updateRecord('clock_ins', clockIn.id, {
+      ...(nextIn !== clockIn.clock_in_time ? { clock_in_time: nextIn } : {}),
+      ...(nextOut !== clockIn.clock_out_time ? { clock_out_time: nextOut } : {}),
+      notes: notes.trim() || null,
+    });
+    if (timesChanged) {
+      await logClockInChange(clockIn, 'Clock-in edited',
+        `${name}, ${describeClockIn(clockIn)} changed to ${describeClockIn({ clock_in_time: nextIn, clock_out_time: nextOut })}`);
+    }
+    fetchData();
+  };
+
+  const deleteClockIn = async (clockIn: ClockIn, name: string) => {
+    await deleteRecord('clock_ins', clockIn.id);
+    await logClockInChange(clockIn, 'Clock-in deleted', `${name}, ${describeClockIn(clockIn)} deleted`);
+    fetchData();
   };
 
   const filteredBranches = newLocation.organizationId 
@@ -1232,6 +1289,7 @@ export default function ClockIns() {
                   <TableHead>Clock Out</TableHead>
                   <TableHead>Duration</TableHead>
                   <TableHead>Status</TableHead>
+                  {canManageClockIns && <TableHead className="text-right">Actions</TableHead>}
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -1261,7 +1319,7 @@ export default function ClockIns() {
                   if (filtered.length === 0) {
                     return (
                       <TableRow>
-                        <TableCell colSpan={7} className="text-center py-8 text-muted-foreground">
+                        <TableCell colSpan={canManageClockIns ? 8 : 7} className="text-center py-8 text-muted-foreground">
                           No clock-in records found for {new Date(parseInt(historyFilterYear), parseInt(historyFilterMonth)).toLocaleString('default', { month: 'long', year: 'numeric' })}
                         </TableCell>
                       </TableRow>
@@ -1299,6 +1357,37 @@ export default function ClockIns() {
                             {clockIn.clock_out_time ? 'Completed' : 'Active'}
                           </Badge>
                         </TableCell>
+                        {canManageClockIns && (
+                          <TableCell className="text-right whitespace-nowrap">
+                            <EditRecordButton
+                              label="Edit clock-in"
+                              title={`Edit clock-in: ${employeeName}`}
+                              description="The old and new times are kept in the activity log. Timesheets are not changed."
+                              fields={[
+                                { key: 'in', label: 'Clock In', type: 'datetime-local', required: true },
+                                {
+                                  key: 'out', label: 'Clock Out', type: 'datetime-local', required: !!clockIn.clock_out_time,
+                                  hint: clockIn.clock_out_time ? undefined : 'Leave empty while the person is still at work.',
+                                },
+                                { key: 'notes', label: 'Notes', type: 'textarea' },
+                              ]}
+                              initial={{
+                                in: toLocalInput(clockIn.clock_in_time),
+                                out: toLocalInput(clockIn.clock_out_time),
+                                notes: clockIn.notes || '',
+                              }}
+                              successMessage="Clock-in updated"
+                              onSave={v => saveClockIn(clockIn, employeeName, String(v.in), String(v.out), String(v.notes))}
+                            />
+                            <ConfirmDeleteButton
+                              label="Delete clock-in"
+                              title="Delete this clock-in?"
+                              description={`${employeeName}, ${format(new Date(clockIn.clock_in_time), 'dd MMM yyyy, HH:mm')}. It will be permanently removed; its times are kept in the activity log. Timesheets are not changed.`}
+                              successMessage="Clock-in deleted"
+                              onConfirm={() => deleteClockIn(clockIn, employeeName)}
+                            />
+                          </TableCell>
+                        )}
                       </TableRow>
                     );
                   });

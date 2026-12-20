@@ -1,4 +1,6 @@
 import { useState, useEffect } from 'react';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -389,9 +391,29 @@ export default function CourseBuilder() {
                             <h4 className="font-medium text-sm">{mod.title}</h4>
                             <Badge variant="outline" className="text-xs">{mod.lessons?.length || 0} lessons</Badge>
                           </div>
-                          <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => { setDeleteTarget({ type: 'module', id: mod.id, name: mod.title }); setShowDeleteDialog(true); }}>
-                            <Trash2 className="h-3 w-3 text-destructive" />
-                          </Button>
+                          <div className="flex gap-1">
+                            <EditRecordButton
+                              className="h-7 w-7"
+                              label="Edit module"
+                              title="Edit Module"
+                              fields={[
+                                { key: 'title', label: 'Title', required: true },
+                                { key: 'description', label: 'Description', type: 'textarea' },
+                              ]}
+                              initial={{ title: mod.title, description: mod.description || '' }}
+                              successMessage="Module updated"
+                              onSave={async v => {
+                                await updateRecord('course_modules', mod.id, {
+                                  title: String(v.title).trim(),
+                                  description: String(v.description).trim() || null,
+                                });
+                                fetchModules(course.id);
+                              }}
+                            />
+                            <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => { setDeleteTarget({ type: 'module', id: mod.id, name: mod.title }); setShowDeleteDialog(true); }}>
+                              <Trash2 className="h-3 w-3 text-destructive" />
+                            </Button>
+                          </div>
                         </div>
                         {expandedModule === mod.id && (
                           <div className="mt-2 ml-6 space-y-2">

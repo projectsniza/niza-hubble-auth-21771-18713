@@ -1,4 +1,5 @@
 import { useState, useMemo, useCallback } from 'react';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -2528,14 +2529,14 @@ export default function Lottery() {
                                 >
                                   <Edit2 className="h-4 w-4" />
                                 </Button>
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  className="text-muted-foreground hover:text-destructive"
-                                  onClick={() => deleteGameMutation.mutate(game.id)}
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </Button>
+                                <ConfirmDeleteButton
+                                  className="text-muted-foreground"
+                                  label="Remove game"
+                                  title="Remove this game?"
+                                  description="It is taken out of its slot. All its past daily records and sales are kept."
+                                  confirmText="Remove"
+                                  onConfirm={() => deleteGameMutation.mutateAsync(game.id)}
+                                />
                               </>
                             )}
                           </div>

@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import LeaveRequestActions from '@/components/attendance/LeaveRequestActions';
 import { validateLeaveRequest } from '@/lib/leaveValidation';
 import { localDateString, todayUK } from '@/lib/ukDate';
 import { useAuth } from '@/contexts/AuthContext';
@@ -348,12 +349,13 @@ export default function MyProfile() {
                   <TableHead>End Date</TableHead>
                   <TableHead>Status</TableHead>
                   <TableHead>Reason</TableHead>
+                  <TableHead>Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {leaveRequests.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={5} className="text-center py-8 text-muted-foreground">
+                    <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">
                       No leave requests
                     </TableCell>
                   </TableRow>
@@ -367,6 +369,9 @@ export default function MyProfile() {
                         <Badge className={getStatusBadge(leave.status)}>{leave.status}</Badge>
                       </TableCell>
                       <TableCell>{leave.reason || '-'}</TableCell>
+                      <TableCell>
+                        <LeaveRequestActions request={leave} currentTypeName={leave.leave_types?.name} leaveTypes={leaveTypes} onChanged={fetchData} />
+                      </TableCell>
                     </TableRow>
                   ))
                 )}
