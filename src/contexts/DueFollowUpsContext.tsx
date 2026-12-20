@@ -1,9 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
+import { chunkValues } from '@/lib/supabasePagination';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
-import { differenceInDays, parseISO, format, addHours } from 'date-fns';
+import { format } from 'date-fns';
 import { toast } from 'sonner';
-import { employeeHasLeft } from '@/lib/employeeLeft';
+import { completeChanges } from '@/lib/documentAlerts';
+import { documentAlertsChanged, fetchDueDocuments, onDocumentAlertsChanged } from '@/lib/dueDocuments';
+import { changeErrorMessage } from '@/lib/recordChanges';
 
 export interface DueItem {
   id: string;
@@ -16,6 +19,8 @@ export interface DueItem {
   snoozedUntil?: string | null;
   isDismissed?: boolean;
   isCompleted?: boolean;
+  /** Documents: the longest reminder interval that applied */
+  windowDays?: number;
   employee_name?: string | null;
   employee_email?: string | null;
   employee_job_title?: string | null;
@@ -79,6 +84,15 @@ interface DueFollowUpsContextType {
   viewDocument: (item: DueItem) => Promise<void>;
   openReviewModal: (startIndex?: number, customItems?: DueItem[]) => void;
   reviewItemsList: DueItem[];
+}
+
+/** Snooze, acknowledge and restore are stored on the document, so every login and browser sees the same. */
+async function saveDocumentState(ids: string[], changes: { alerts_snoozed_until?: string | null; alerts_acknowledged_at?: string | null }) {
+  for (const part of chunkValues(ids)) {
+    const { data, error } = await supabase.from('documents').update(changes).in('id', part).select('id');
+    if (error) throw error;
+    if ((data?.length || 0) < part.length) throw new Error('Some documents were not changed: you do not have permission for them.');
+  }
 }
 
 const DueFollowUpsContext = createContext<DueFollowUpsContextType | undefined>(undefined);
@@ -176,172 +190,8 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
     const hasDocAccess = ['super_admin', 'hr'].includes(user.role);
     if (hasDocAccess) {
       try {
-        let followUpIntervals = [30];
-        const { data: followSettings } = await supabase
-          .from('document_follow_up_settings')
-          .select('follow_up_intervals, is_active')
-          .is('organization_id', null)
-          .maybeSingle();
-
-        if (followSettings?.is_active && followSettings.follow_up_intervals?.length > 0) {
-          followUpIntervals = followSettings.follow_up_intervals;
-        }
-        const maxInterval = Math.max(...followUpIntervals);
-
-        const { data: docsData, error: docError } = await supabase
-          .from('documents')
-          .select(`
-            id,
-            title,
-            file_name,
-            file_path,
-            expiry_date,
-            follow_up_date,
-            created_at,
-            folder_id,
-            employee_id,
-            verified_at,
-            employee:employees(
-              id,
-              first_name,
-              last_name,
-              email,
-              job_title,
-              status,
-              deactivation_reason,
-              leaving_date,
-              branch_id,
-              organization_id,
-              organizations(name),
-              branches(name)
-            ),
-            folder:folders(
-              id,
-              name,
-              path,
-              folder_type,
-              parent_id,
-              employee_id,
-              branch_id,
-              organization_id
-            )
-          `)
-          .or('expiry_date.not.is.null,follow_up_date.not.is.null')
-          .is('verified_at', null)
-          .limit(200);
-
-        if (!docError && docsData) {
-          // Identify any missing employee IDs to batch resolve
-          const missingEmpIds = new Set<string>();
-          docsData.forEach((doc: any) => {
-            if (!doc.employee) {
-              if (doc.employee_id) missingEmpIds.add(doc.employee_id);
-              if (doc.folder?.employee_id) missingEmpIds.add(doc.folder.employee_id);
-              if (doc.file_path) {
-                const match = doc.file_path.match(/employees\/([0-9a-fA-F-]{36})/);
-                if (match) missingEmpIds.add(match[1]);
-              }
-            }
-          });
-
-          const empMap = new Map<string, any>();
-          if (missingEmpIds.size > 0) {
-            try {
-              const { data: extraEmps } = await supabase
-                .from('employees')
-                .select(`
-                  id,
-                  first_name,
-                  last_name,
-                  email,
-                  job_title,
-                  status,
-                  deactivation_reason,
-                  leaving_date,
-                  branch_id,
-                  organization_id
-                `)
-                .in('id', Array.from(missingEmpIds));
-              if (extraEmps) {
-                extraEmps.forEach((e: any) => empMap.set(e.id, e));
-              }
-            } catch (empErr) {
-              console.error('Error fetching missing employees for due items:', empErr);
-            }
-          }
-
-          // People marked as left in Scheduling's staff list (their status may still say active).
-          const separated = new Set<string>();
-          try {
-            const ids = Array.from(new Set(docsData.map((d: any) => d.employee?.id || d.employee_id || d.folder?.employee_id).filter(Boolean)));
-            for (let i = 0; i < ids.length; i += 100) {
-              const { data: seps } = await supabase
-                .from('employee_separations')
-                .select('employee_id, left_on')
-                .in('employee_id', ids.slice(i, i + 100))
-                .lte('left_on', nowIso.slice(0, 10));
-              (seps || []).forEach((r: any) => r.employee_id && separated.add(r.employee_id));
-            }
-          } catch (sepErr) {
-            console.error('Error checking employee separations for due items:', sepErr);
-          }
-
-          docsData.forEach((doc: any) => {
-            const isCompletedLocal = localStorage.getItem(`doc_completed_${doc.id}`);
-            if (isCompletedLocal) return;
-
-            const snoozedUntilStr = localStorage.getItem(`doc_snoozed_${doc.id}`);
-            const isSnoozed = !!(snoozedUntilStr && new Date(snoozedUntilStr) > now);
-
-            const isDismissedSession = !!sessionStorage.getItem(`doc_dismissed_${doc.id}`);
-
-            let isOverdue = false;
-            let isUpcoming = false;
-            let dueDate = doc.follow_up_date || doc.expiry_date || nowIso;
-
-            // Check Expiry Date
-            if (doc.expiry_date) {
-              const daysUntilExpiry = differenceInDays(new Date(doc.expiry_date), now);
-              if (daysUntilExpiry < 0) {
-                isOverdue = true;
-                dueDate = doc.expiry_date;
-              } else if (daysUntilExpiry <= maxInterval) {
-                isUpcoming = true;
-                dueDate = doc.expiry_date;
-              }
-            }
-
-            // Check Follow-up Date
-            if (!isOverdue && doc.follow_up_date) {
-              const daysUntilFollowUp = differenceInDays(new Date(doc.follow_up_date), now);
-              if (daysUntilFollowUp < 0) {
-                isOverdue = true;
-                dueDate = doc.follow_up_date;
-              } else if (daysUntilFollowUp <= maxInterval) {
-                isUpcoming = true;
-                dueDate = doc.follow_up_date;
-              }
-            }
-
-            if (isOverdue || isUpcoming) {
-              // 1. Resolve employee object
-              let emp = doc.employee || null;
-              if (!emp) {
-                if (doc.employee_id && empMap.has(doc.employee_id)) {
-                  emp = empMap.get(doc.employee_id);
-                } else if (doc.folder?.employee_id && empMap.has(doc.folder.employee_id)) {
-                  emp = empMap.get(doc.folder.employee_id);
-                } else if (doc.file_path) {
-                  const m = doc.file_path.match(/employees\/([0-9a-fA-F-]{36})/);
-                  if (m && empMap.has(m[1])) {
-                    emp = empMap.get(m[1]);
-                  }
-                }
-              }
-
-              // Staff who have left (resigned, dismissed, deactivated, deleted) no longer raise alerts.
-              if (employeeHasLeft(emp, separated)) return;
-
+        const dueDocuments = await fetchDueDocuments(user.id);
+        dueDocuments.forEach(({ doc, employee: emp, alert, windowDays }) => {
               // 2. Resolve employee display fields
               let empName: string | null = null;
               let empEmail: string | null = null;
@@ -441,13 +291,14 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
               fetchedList.push({
                 id: `doc_${doc.id}`,
                 rawId: doc.id,
-                sourceType: isOverdue ? 'document_overdue' : 'document_upcoming',
+                sourceType: alert.overdue ? 'document_overdue' : 'document_upcoming',
                 title: doc.title || doc.file_name || 'Document Follow-up',
                 description: doc.file_name,
-                due_date: dueDate,
-                isSnoozed,
-                snoozedUntil: isSnoozed ? snoozedUntilStr : null,
-                isDismissed: isDismissedSession,
+                due_date: alert.dueDate,
+                isSnoozed: alert.snoozed,
+                snoozedUntil: alert.snoozed ? doc.alerts_snoozed_until : null,
+                isDismissed: alert.acknowledged,
+                windowDays,
                 employee_name: empName,
                 employee_email: empEmail,
                 employee_job_title: empJobTitle,
@@ -475,9 +326,7 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
                   folder_name: doc.folder?.name || null,
                 },
               });
-            }
-          });
-        }
+        });
       } catch (err) {
         console.error('Error checking documents for due items:', err);
       }
@@ -511,7 +360,8 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
   useEffect(() => {
     fetchDueItems();
     const interval = setInterval(fetchDueItems, 60_000);
-    return () => clearInterval(interval);
+    const stopListening = onDocumentAlertsChanged(fetchDueItems);
+    return () => { clearInterval(interval); stopListening(); };
   }, [fetchDueItems]);
 
   // Derived filtered collections
@@ -537,7 +387,12 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         return;
       }
     } else {
-      localStorage.setItem(`doc_snoozed_${item.rawId}`, until.toISOString());
+      try {
+        await saveDocumentState([item.rawId], { alerts_snoozed_until: until.toISOString() });
+      } catch (error) {
+        toast.error(changeErrorMessage(error, 'Failed to snooze'));
+        return;
+      }
     }
 
     toast.success(`Snoozed until ${format(until, 'MMM d, HH:mm')}`);
@@ -566,7 +421,12 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         .update({ snoozed_until: null })
         .eq('id', item.rawId);
     } else {
-      localStorage.removeItem(`doc_snoozed_${item.rawId}`);
+      try {
+        await saveDocumentState([item.rawId], { alerts_snoozed_until: null });
+      } catch (error) {
+        toast.error(changeErrorMessage(error, 'Failed to restore'));
+        return;
+      }
     }
 
     setAllItems((prev) =>
@@ -593,9 +453,13 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         .in('id', reminderIds);
     }
 
-    docIds.forEach((id) => {
-      localStorage.setItem(`doc_snoozed_${id}`, until.toISOString());
-    });
+    try {
+      await saveDocumentState(docIds, { alerts_snoozed_until: until.toISOString() });
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to snooze the documents'));
+      documentAlertsChanged();
+      return;
+    }
 
     setAllItems((prev) =>
       prev.map((i) =>
@@ -619,8 +483,13 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         .eq('id', item.rawId);
       toast.success('Reminder acknowledged');
     } else {
-      sessionStorage.setItem(`doc_dismissed_${item.rawId}`, 'true');
-      toast.success('Document follow-up acknowledged for this session');
+      try {
+        await saveDocumentState([item.rawId], { alerts_acknowledged_at: new Date().toISOString() });
+      } catch (error) {
+        toast.error(changeErrorMessage(error, 'Failed to acknowledge'));
+        return;
+      }
+      toast.success(item.sourceType === 'document_upcoming' ? 'Acknowledged for everyone. It comes back if the date passes.' : 'Acknowledged for everyone');
     }
 
     setAllItems((prev) =>
@@ -645,7 +514,12 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         .update({ is_dismissed: false })
         .eq('id', item.rawId);
     } else {
-      sessionStorage.removeItem(`doc_dismissed_${item.rawId}`);
+      try {
+        await saveDocumentState([item.rawId], { alerts_acknowledged_at: null });
+      } catch (error) {
+        toast.error(changeErrorMessage(error, 'Failed to restore'));
+        return;
+      }
     }
 
     setAllItems((prev) =>
@@ -670,9 +544,13 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         .in('id', reminderIds);
     }
 
-    docIds.forEach((id) => {
-      sessionStorage.setItem(`doc_dismissed_${id}`, 'true');
-    });
+    try {
+      await saveDocumentState(docIds, { alerts_acknowledged_at: new Date().toISOString() });
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to acknowledge the documents'));
+      documentAlertsChanged();
+      return;
+    }
 
     setAllItems((prev) =>
       prev.map((i) => (!i.isSnoozed ? { ...i, isDismissed: true } : i))
@@ -681,21 +559,18 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
     setIsPopupOpen(false);
     setReviewItemsList([]);
     setCurrentItemIndex(0);
-    toast.success(`All ${count} item${count > 1 ? 's' : ''} acknowledged for this session`);
+    toast.success(`All ${count} item${count > 1 ? 's' : ''} acknowledged`);
   };
 
   const restoreAll = async () => {
-    // Clear all client-side storage keys for snooze & dismiss
-    Object.keys(localStorage).forEach((key) => {
-      if (key.startsWith('doc_snoozed_')) {
-        localStorage.removeItem(key);
-      }
-    });
-    Object.keys(sessionStorage).forEach((key) => {
-      if (key.startsWith('doc_dismissed_')) {
-        sessionStorage.removeItem(key);
-      }
-    });
+    const hiddenDocuments = allItems.filter((i) => i.sourceType !== 'reminder' && (i.isSnoozed || i.isDismissed)).map((i) => i.rawId);
+    try {
+      await saveDocumentState(hiddenDocuments, { alerts_snoozed_until: null, alerts_acknowledged_at: null });
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to restore the documents'));
+      documentAlertsChanged();
+      return;
+    }
 
     // Reset reminders in Supabase
     try {
@@ -727,27 +602,24 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
       }
       toast.success('Reminder marked complete');
     } else if (item.document) {
-      const { error } = await supabase
+      const { data: saved, error } = await supabase
         .from('documents')
-        .update({
-          follow_up_date: null,
-          verified_at: new Date().toISOString(),
-        })
-        .eq('id', item.rawId);
-
-      localStorage.setItem(`doc_completed_${item.rawId}`, new Date().toISOString());
+        .update(completeChanges(item.document, item.windowDays ?? 30))
+        .eq('id', item.rawId)
+        .select('id');
 
       const empName = item.employee_name || (item.employee
         ? `${item.employee.first_name || ''} ${item.employee.last_name || ''}`.trim()
         : null);
 
-      if (error) {
+      if (error || !saved?.length) {
         toast.error('Failed to mark document complete');
         return;
       }
       toast.success(empName ? `Document follow-up for ${empName} marked complete` : 'Document follow-up marked complete');
     }
 
+    if (item.sourceType !== 'reminder') documentAlertsChanged();
     setAllItems((prev) => prev.filter((i) => i.id !== item.id));
     setReviewItemsList((prev) => {
       const next = prev.filter((i) => i.id !== item.id);
@@ -811,7 +683,7 @@ export function DueFollowUpsProvider({ children }: { children: React.ReactNode }
         allUpcomingCount,
         allReminderCount,
         loading,
-        refetch: fetchDueItems,
+        refetch: async () => documentAlertsChanged(),
         isPopupOpen,
         setIsPopupOpen,
         currentItemIndex,

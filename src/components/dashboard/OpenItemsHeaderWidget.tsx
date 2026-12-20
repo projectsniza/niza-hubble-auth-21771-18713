@@ -727,7 +727,7 @@ function ItemCard({
               size="sm"
               onClick={onAcknowledge}
               className="h-6 px-2 text-[11px] rounded-lg text-muted-foreground hover:text-foreground"
-              title="Dismiss for session"
+              title="Dismiss for everyone"
             >
               Dismiss
             </Button>

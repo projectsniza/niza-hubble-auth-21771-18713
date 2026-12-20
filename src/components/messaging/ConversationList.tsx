@@ -38,6 +38,8 @@ interface ConversationListProps {
   selectedId: string | null;
   onSelect: (id: string) => void;
   onNewDM: () => void;
+  /** Not given = creating groups is switched off */
+  onNewGroup?: () => void;
   onDeleteConversation?: (id: string) => Promise<boolean>;
   loading: boolean;
 }
@@ -49,6 +51,7 @@ export default function ConversationList({
   selectedId,
   onSelect,
   onNewDM,
+  onNewGroup,
   onDeleteConversation,
   loading,
 }: ConversationListProps) {
@@ -172,6 +175,10 @@ export default function ConversationList({
     return conversations.find(c => c.name === 'Organization Group Chat');
   }, [conversations]);
 
+  const groupChats = useMemo(() => {
+    return filteredConversations.filter(c => c.is_group && c.name !== 'Organization Group Chat');
+  }, [filteredConversations]);
+
   const directMessages = useMemo(() => {
     return filteredConversations.filter(c => !c.is_group);
   }, [filteredConversations]);
@@ -219,6 +226,12 @@ export default function ConversationList({
           <UserPlus className="h-3.5 w-3.5" />
           <span>New Direct Message</span>
         </Button>
+        {onNewGroup && (
+          <Button size="sm" variant="outline" onClick={onNewGroup} className="w-full h-9 px-3 text-xs font-semibold gap-2 rounded-xl justify-center">
+            <Users className="h-3.5 w-3.5" />
+            <span>New Group Chat</span>
+          </Button>
+        )}
 
         {/* Search Bar */}
         <div className="relative">
@@ -328,6 +341,46 @@ export default function ConversationList({
                   </Badge>
                 )}
               </button>
+            </div>
+          )}
+
+          {groupChats.length > 0 && (
+            <div className="space-y-1">
+              <p className="text-[10px] font-bold text-muted-foreground px-2 py-0.5 uppercase tracking-wider">
+                Group Chats ({groupChats.length})
+              </p>
+              {groupChats.map(conv => (
+                <button
+                  key={conv.id}
+                  type="button"
+                  onClick={() => onSelect(conv.id)}
+                  className={`w-full flex items-center gap-2.5 p-2.5 rounded-xl transition-all border ${
+                    selectedId === conv.id
+                      ? 'bg-primary/10 border-primary/40 text-primary shadow-xs'
+                      : 'border-transparent hover:bg-background/80 hover:border-border/60'
+                  }`}
+                >
+                  <div className="h-9 w-9 rounded-xl bg-primary/10 flex items-center justify-center text-primary flex-shrink-0">
+                    <Users className="h-4 w-4" />
+                  </div>
+                  <div className="flex-1 min-w-0 text-left">
+                    <div className="flex items-center justify-between gap-1">
+                      <p className={`text-xs text-foreground truncate ${(conv.unread_count ?? 0) > 0 ? 'font-bold' : 'font-semibold'}`}>
+                        {conv.name || 'Group Chat'}
+                      </p>
+                      {conv.last_message && (
+                        <span className="text-[10px] text-muted-foreground flex-shrink-0">{formatTime(conv.last_message.created_at)}</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground truncate mt-0.5">{renderMessageSnippet(conv.last_message)}</p>
+                  </div>
+                  {(conv.unread_count ?? 0) > 0 && (
+                    <Badge variant="default" className="h-5 min-w-5 flex items-center justify-center p-0 text-[10px] font-bold">
+                      {conv.unread_count}
+                    </Badge>
+                  )}
+                </button>
+              ))}
             </div>
           )}
 

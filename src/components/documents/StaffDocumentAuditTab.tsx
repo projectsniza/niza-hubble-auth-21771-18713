@@ -1,4 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
+import { documentAlertsChanged } from '@/lib/dueDocuments';
+import { markReplaced, UploadDetailsDialog, uploadDetailColumns, type UploadDetails } from './DocumentUploadDetails';
 import { todayUK } from '@/lib/ukDate';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
@@ -1006,9 +1008,16 @@ export default function StaffDocumentAuditTab() {
   }, [employees, splitViewEmployeeId]);
 
   // SINGLE UPLOAD BUTTON ON LEFT SIDE: Uploads directly inside employee's folder
-  const handleFileUploadToEmployeeFolder = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
+
+  const handleFileUploadToEmployeeFolder = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !splitViewEmployeeId) return;
+    e.target.value = '';
+    if (file && splitViewEmployeeId) setUploadFile(file);
+  };
+
+  const uploadToEmployeeFolder = async (file: File, details: UploadDetails) => {
+    if (!splitViewEmployeeId) return;
 
     setIsUploadingToFolder(true);
     try {
@@ -1044,11 +1053,16 @@ export default function StaffDocumentAuditTab() {
           employee_id: splitViewEmployeeId,
           folder_id: folderId || null,
           uploaded_by: user?.id,
+          ...uploadDetailColumns(details),
         })
         .select()
         .single();
 
       if (insertErr) throw insertErr;
+
+      await markReplaced(details.replacesId, newDoc.id);
+      documentAlertsChanged();
+      setUploadFile(null);
 
       toast.success(`Uploaded ${file.name} to employee folder`);
 
@@ -1062,7 +1076,6 @@ export default function StaffDocumentAuditTab() {
       toast.error('Upload failed: ' + (err.message || 'Unknown error'));
     } finally {
       setIsUploadingToFolder(false);
-      e.target.value = '';
     }
   };
 
@@ -2090,6 +2103,17 @@ export default function StaffDocumentAuditTab() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <UploadDetailsDialog
+        items={uploadFile && [{ key: uploadFile.name, name: uploadFile.name }]}
+        title="Upload to Employee Folder"
+        description="Set an expiry date to be reminded before the document runs out."
+        confirmText="Upload"
+        folderId={activeDocFolder?.id}
+        employeeId={splitViewEmployeeId}
+        onCancel={() => setUploadFile(null)}
+        onConfirm={details => uploadFile && uploadToEmployeeFolder(uploadFile, details[0])}
+      />
     </div>
   );
 }

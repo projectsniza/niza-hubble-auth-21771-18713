@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
+import { findMentions } from './mentions';
+import { messageFeatureOn } from './messageAlerts';
 import { EditRecordDialog } from '@/components/shared/EditRecordButton';
 import { updateRecord } from '@/lib/recordChanges';
 import GroupSettingsDialog from './GroupSettingsDialog';
@@ -70,6 +72,8 @@ interface ChatAreaProps {
   loading: boolean;
   sending: boolean;
   typingUsers: string[];
+  /** Not given = typing indicators are switched off */
+  onTyping?: (typing: boolean) => void;
   participants: UserProfile[];
   actionItems?: ActionItem[];
   onSendMessage: (
@@ -92,6 +96,7 @@ export default function ChatArea({
   loading,
   sending,
   typingUsers,
+  onTyping,
   participants,
   actionItems = [],
   onSendMessage,
@@ -130,6 +135,8 @@ export default function ChatArea({
   const [showPinnedMessages, setShowPinnedMessages] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastTypingRef = useRef(0);
+  const attachmentsAllowed = messageFeatureOn(settings, 'allow_file_attachments');
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -368,6 +375,10 @@ export default function ChatArea({
   const handleInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const value = e.target.value;
     setNewMessage(value);
+    if (onTyping && value && Date.now() - lastTypingRef.current > 1500) {
+      lastTypingRef.current = Date.now();
+      onTyping(true);
+    }
     setCursorPosition(e.target.selectionStart || 0);
 
     // Check for @ mentions only in group conversations
@@ -406,15 +417,7 @@ export default function ChatArea({
   );
 
   // Extract mentioned user IDs from message
-  const extractMentions = (text: string): string[] => {
-    const mentionedIds: string[] = [];
-    participants.forEach(p => {
-      if (text.includes(`@${p.name}`)) {
-        mentionedIds.push(p.id);
-      }
-    });
-    return mentionedIds;
-  };
+  const extractMentions = (text: string): string[] => findMentions(text, participants).filter(id => id !== user?.id);
 
   // Send message
   const handleSend = async () => {
@@ -437,6 +440,7 @@ export default function ChatArea({
       );
 
       if (success) {
+        onTyping?.(false);
         if (actionItemMode && conversation) {
           const targetAssignee = (!isGroup && otherParticipant?.id)
             ? otherParticipant.id
@@ -1148,16 +1152,18 @@ export default function ChatArea({
             onChange={handleFileSelect}
             accept="*/*"
           />
-          <Button
-            variant="ghost"
-            size="icon"
-            className="shrink-0"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={uploading}
-            title="Attach file"
-          >
-            <Paperclip className="h-5 w-5" />
-          </Button>
+          {attachmentsAllowed && (
+            <Button
+              variant="ghost"
+              size="icon"
+              className="shrink-0"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={uploading}
+              title="Attach file"
+            >
+              <Paperclip className="h-5 w-5" />
+            </Button>
+          )}
 
           {/* Action Item Tagging Button in the typing bar */}
           <Button

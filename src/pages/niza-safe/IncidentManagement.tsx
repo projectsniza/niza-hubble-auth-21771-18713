@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
-import { deleteRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { logActivity } from '@/hooks/useActivityLogs';
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -33,6 +33,14 @@ interface FileInfo {
   type?: string;
 }
 
+const INCIDENT_STATUSES: Record<string, string> = {
+  reported: 'Reported',
+  investigation: 'Investigating',
+  actions_taken: 'Actions taken',
+  closed: 'Closed',
+};
+const statusLabel = (status: string) => INCIDENT_STATUSES[status] || status;
+
 export default function IncidentManagement() {
   const { toast } = useToast();
   const { user } = useAuth();
@@ -55,6 +63,7 @@ export default function IncidentManagement() {
   const [filterOrg, setFilterOrg] = useState('');
   const [filterBranch, setFilterBranch] = useState('');
   const canFilter = isAdminOrHR(user);
+  const canChangeStatus = canFilter || user?.role === 'manager';
 
   const [formData, setFormData] = useState({
     title: '',
@@ -378,6 +387,23 @@ export default function IncidentManagement() {
     setShowCreateDialog(true);
   };
 
+  const [savingStatus, setSavingStatus] = useState(false);
+  const changeStatus = async (incident: any, status: string) => {
+    setSavingStatus(true);
+    try {
+      const closed = status === 'closed';
+      const changes = { status, closed_by: closed ? user?.id : null, closed_at: closed ? new Date().toISOString() : null };
+      await updateRecord('incidents', incident.id, changes);
+      setSelectedIncident((prev: any) => (prev?.id === incident.id ? { ...prev, ...changes } : prev));
+      setIncidents((prev: any[]) => prev.map(i => (i.id === incident.id ? { ...i, ...changes } : i)));
+      toast({ title: closed ? 'Incident closed' : 'Status updated', description: `"${incident.title}" is now ${statusLabel(status)}.` });
+    } catch (error) {
+      toast({ title: 'Error', description: changeErrorMessage(error, 'Could not change the status'), variant: 'destructive' });
+    } finally {
+      setSavingStatus(false);
+    }
+  };
+
   const openViewDialog = (incident: any) => {
     setSelectedIncident(incident);
     setShowViewDialog(true);
@@ -411,7 +437,7 @@ export default function IncidentManagement() {
         ${sectionTitle('General Information')}
         ${row('Title', incident.title)}
         ${row('Type', incident.incident_type)}
-        ${row('Status', incident.status)}
+        ${row('Status', statusLabel(incident.status))}
         ${row('Incident Date', incident.incident_date ? format(new Date(incident.incident_date), 'PPP') : '-')}
         ${row('Incident Time', md.incident_time)}
         ${row('Location', incident.location_details)}
@@ -522,7 +548,7 @@ export default function IncidentManagement() {
     if (!q) return true;
     const md = (i.medical_documents || {}) as any;
     return [
-      i.title, i.description, i.location_details, i.status, i.incident_type,
+      i.title, i.description, i.location_details, i.status, statusLabel(i.status), i.incident_type,
       i.severity, i.reported_by_name, md.person_name, md.witness1_name, md.witness2_name,
       i.incident_date,
     ].some((v: any) => typeof v === 'string' && v.toLowerCase().includes(q));
@@ -534,7 +560,8 @@ export default function IncidentManagement() {
   const getStatusBadgeColor = (status: string) => {
     switch (status) {
       case 'closed': return 'bg-green-500 text-white';
-      case 'investigating': return 'bg-amber-500 text-white';
+      case 'investigation': return 'bg-amber-500 text-white';
+      case 'actions_taken': return 'bg-purple-500 text-white';
       case 'reported': return 'bg-blue-500 text-white';
       default: return 'bg-muted text-muted-foreground';
     }
@@ -675,7 +702,7 @@ export default function IncidentManagement() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge>
+                        <Badge className={getStatusBadgeColor(item.status)}>{statusLabel(item.status)}</Badge>
                       </TableCell>
                       <TableCell>
                         <div className="flex gap-2">
@@ -735,7 +762,7 @@ export default function IncidentManagement() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge>
+                        <Badge className={getStatusBadgeColor(item.status)}>{statusLabel(item.status)}</Badge>
                       </TableCell>
                       <TableCell>
                         <div className="flex gap-2">
@@ -1136,7 +1163,19 @@ export default function IncidentManagement() {
                 </div>
                 <div>
                   <Label className="text-muted-foreground">Status</Label>
-                  <Badge className={getStatusBadgeColor(selectedIncident.status)}>{selectedIncident.status}</Badge>
+                  {canChangeStatus ? (
+                    <Select value={selectedIncident.status} onValueChange={v => changeStatus(selectedIncident, v)} disabled={savingStatus}>
+                      <SelectTrigger className="mt-1" aria-label="Status"><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        {Object.entries(INCIDENT_STATUSES).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <div><Badge className={getStatusBadgeColor(selectedIncident.status)}>{statusLabel(selectedIncident.status)}</Badge></div>
+                  )}
+                  {selectedIncident.closed_at && (
+                    <p className="text-xs text-muted-foreground mt-1">Closed {format(new Date(selectedIncident.closed_at), 'PPP')}</p>
+                  )}
                 </div>
               </div>
               <div>

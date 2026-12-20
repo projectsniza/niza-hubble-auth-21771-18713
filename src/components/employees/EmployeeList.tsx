@@ -58,7 +58,7 @@ const DEACTIVATION_REASONS = [
 
 export const getDeactivationReasonConfig = (reason: string | null) => {
   if (!reason) return null;
-  return DEACTIVATION_REASONS.find(r => r.value === reason) || { value: reason, label: reason, color: 'bg-gray-100 text-gray-700 border-gray-200' };
+  return DEACTIVATION_REASONS.find(r => r.value === reason) || { value: reason, label: reason.replace(/_/g, ' '), color: 'bg-gray-100 text-gray-700 border-gray-200' };
 };
 
 interface EmployeeListProps {
@@ -259,6 +259,10 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
         const { error: profileError } = await profileUpdate;
         if (profileError) throw new Error('Employee reactivated, but the login could not be restored: ' + profileError.message);
       }
+
+      // Also clear a "Mark as Left" from Scheduling, or they would still count as a leaver (no document reminders).
+      const { error: leftError } = await supabase.from('employee_separations').delete().eq('employee_id', employee.id);
+      if (leftError) throw new Error('Employee reactivated, but the "left" mark in Scheduling could not be removed: ' + leftError.message);
 
       toast.success(`${employee.first_name} ${employee.last_name} has been reactivated`);
       fetchEmployees(true);

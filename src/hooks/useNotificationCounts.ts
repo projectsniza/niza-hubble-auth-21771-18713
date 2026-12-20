@@ -1,4 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
+import { fetchDueDocuments, onDocumentAlertsChanged } from '@/lib/dueDocuments';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -100,7 +101,8 @@ export function useNotificationCounts() {
 
       if (['super_admin', 'hr'].includes(user.role)) {
         promises.push((async () => { try { const r = await supabase.from('employees').select('*', { count: 'exact', head: true }).eq('account_activated', false).eq('status', 'active'); pendingAccountsCount = r.count || 0; } catch {} })());
-        promises.push((async () => { try { const r = await supabase.from('documents').select('*', { count: 'exact', head: true }).lte('follow_up_date', new Date().toISOString()).is('verified_at', null); pendingDocs = r.count || 0; } catch {} })());
+        // The same reminders as the popup: expiry and follow-up dates, without snoozed or acknowledged ones
+        promises.push((async () => { try { pendingDocs = (await fetchDueDocuments(user.id)).filter(d => !d.alert.snoozed && !d.alert.acknowledged).length; } catch {} })());
       }
 
       if (notEmployee) {
@@ -143,7 +145,8 @@ export function useNotificationCounts() {
   useEffect(() => {
     fetchCounts();
     const interval = setInterval(fetchCounts, 60000);
-    return () => clearInterval(interval);
+    const stopListening = onDocumentAlertsChanged(fetchCounts);
+    return () => { clearInterval(interval); stopListening(); };
   }, [fetchCounts]);
 
   return { counts, loading, refetch: fetchCounts };

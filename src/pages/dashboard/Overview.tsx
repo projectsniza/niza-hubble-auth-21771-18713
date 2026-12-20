@@ -1,4 +1,5 @@
 import { Card } from '@/components/ui/card';
+import { fetchDueDocuments } from '@/lib/dueDocuments';
 import { todayUK } from '@/lib/ukDate';
 import HeroArt from '@/components/ui/hero-art';
 import { useAuth } from '@/contexts/AuthContext';
@@ -15,7 +16,8 @@ interface DocumentFollowUp {
   id: string;
   title: string;
   file_name: string;
-  follow_up_date: string;
+  due_date: string;
+  expires: boolean;
   employee: { first_name: string; last_name: string } | null;
 }
 
@@ -90,31 +92,25 @@ export default function Overview() {
   }, []);
 
   const fetchDocumentFollowUps = useCallback(async () => {
-    const today = new Date();
-    const thirtyDaysFromNow = new Date();
-    thirtyDaysFromNow.setDate(today.getDate() + 30);
-
-    const [overdueRes, upcomingRes] = await Promise.all([
-      supabase
-        .from('documents')
-        .select('id, title, file_name, follow_up_date, employee:employees(first_name, last_name)')
-        .not('follow_up_date', 'is', null)
-        .lt('follow_up_date', today.toISOString().split('T')[0])
-        .order('follow_up_date', { ascending: true })
-        .limit(10),
-      supabase
-        .from('documents')
-        .select('id, title, file_name, follow_up_date, employee:employees(first_name, last_name)')
-        .not('follow_up_date', 'is', null)
-        .gte('follow_up_date', today.toISOString().split('T')[0])
-        .lte('follow_up_date', thirtyDaysFromNow.toISOString().split('T')[0])
-        .order('follow_up_date', { ascending: true })
-        .limit(10)
-    ]);
-
-    setOverdueFollowUps(overdueRes.data || []);
-    setUpcomingFollowUps(upcomingRes.data || []);
-  }, []);
+    if (!user?.id) return;
+    const all = await fetchDueDocuments(user.id).catch(error => {
+      console.error('Error fetching document follow-ups:', error);
+      return [];
+    });
+    const due = all
+      .filter(d => !d.alert.snoozed && !d.alert.acknowledged)
+      .map(d => ({
+        id: d.doc.id,
+        title: d.doc.title,
+        file_name: d.doc.file_name,
+        employee: d.employee,
+        due_date: d.alert.dueDate,
+        expires: d.alert.kind === 'expiry',
+        overdue: d.alert.overdue,
+      }));
+    setOverdueFollowUps(due.filter(d => d.overdue));
+    setUpcomingFollowUps(due.filter(d => !d.overdue));
+  }, [user?.id]);
 
   const fetchPendingApprovals = useCallback(async () => {
     const { data } = await supabase
@@ -445,7 +441,7 @@ export default function Overview() {
                           </p>
                         </div>
                         <Badge variant="destructive" className="text-xs">
-                          Overdue {formatDistanceToNow(new Date(doc.follow_up_date), { addSuffix: false })}
+                          {doc.expires ? 'Expired' : 'Overdue'} {formatDistanceToNow(new Date(doc.due_date), { addSuffix: false })}
                         </Badge>
                       </div>
                     ))}
@@ -458,7 +454,7 @@ export default function Overview() {
                           </p>
                         </div>
                         <Badge variant="secondary" className="text-xs">
-                          {format(new Date(doc.follow_up_date), 'MMM dd')}
+                          {doc.expires ? 'Expires ' : ''}{format(new Date(doc.due_date), 'MMM dd')}
                         </Badge>
                       </div>
                     ))}

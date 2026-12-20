@@ -17,6 +17,8 @@
 //   branch = their branches).   Store login (manager): their own branch(es).
 //   A custom role's organisation / branches override the profile, the same way the app does.
 //   A login whose custom role has Documents switched OFF gets no emails at all.
+//   Documents that were replaced by a newer one, have reminders switched off, or were marked complete are left out
+//   (same rule as src/lib/documentAlerts.ts).
 //   Documents of staff who have left are left out (status, leaving reason, leaving date or Scheduling "left").
 //
 //   POST { action: "explain", email }       why one address does / does not get alerts (sends nothing)
@@ -149,7 +151,9 @@ serve(async (req) => {
     for (let from = 0; ; from += 1000) {
       const { data, error } = await admin
         .from("documents")
-        .select("id, title, file_name, expiry_date, follow_up_date, employee_id, folder_id")
+        .select("id, title, file_name, expiry_date, follow_up_date, employee_id, folder_id, alerts_completed_for")
+        .eq("alerts_enabled", true)
+        .is("replaced_by_id", null)
         .or(`expiry_date.lte.${horizon},follow_up_date.lte.${horizon}`)
         .order("id")
         .range(from, from + 999);
@@ -225,6 +229,8 @@ serve(async (req) => {
       for (const kind of ["expiry", "follow_up"] as const) {
         const due: string | null = kind === "expiry" ? d.expiry_date : d.follow_up_date;
         if (!due) continue;
+        // "Mark complete" in the app: this expiry date is dealt with. A new expiry date alerts again.
+        if (kind === "expiry" && d.alerts_completed_for && String(d.alerts_completed_for).slice(0, 10) === due.slice(0, 10)) continue;
         const days = toDay(due) - today;
         const dueDate = due.slice(0, 10);
         const steps: number[] = days < 0 ? [0] : intervals.filter((i: number) => days <= i);

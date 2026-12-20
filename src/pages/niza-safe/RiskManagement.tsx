@@ -84,6 +84,7 @@ export default function RiskManagement() {
     location_details: '',
     priority: 'medium',
     responsibilities: '',
+    review_date: '',
   });
 
   const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>([]);
@@ -213,6 +214,7 @@ export default function RiskManagement() {
       location_details: '',
       priority: 'medium',
       responsibilities: '',
+      review_date: '',
     });
     setAttachedFiles([]);
     setSelectedOrg('');
@@ -241,6 +243,7 @@ export default function RiskManagement() {
       location_details: item.location_details || '',
       priority: item.priority || 'medium',
       responsibilities: item.responsibilities || '',
+      review_date: item.review_date?.slice(0, 10) || '',
     });
     setAttachedFiles(getFilesColumn(item, type));
     setShowEditDialog(true);
@@ -258,6 +261,7 @@ export default function RiskManagement() {
             hazard_description: formData.hazard_description,
             control_measures: formData.control_measures,
             risk_level: formData.risk_level,
+            review_date: formData.review_date || null,
             evidence_files: attachedFiles as any,
           }).eq('id', selectedItem.id));
           break;
@@ -368,7 +372,7 @@ export default function RiskManagement() {
           ({ error } = await supabase.from('risk_assessments').insert({
             title: formData.title, description: formData.description,
             hazard_description: formData.hazard_description, control_measures: formData.control_measures,
-            risk_level: formData.risk_level, organization_id: orgId!, branch_id: branchId!,
+            risk_level: formData.risk_level, review_date: formData.review_date || null, organization_id: orgId!, branch_id: branchId!,
             created_by: authUser?.id, evidence_files: attachedFiles as any,
           }));
           break;
@@ -714,6 +718,7 @@ export default function RiskManagement() {
                 <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Hazard Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.hazard_description} onChange={(e) => setFormData({...formData, hazard_description: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Control Measures</Label><Textarea rows={6} className="min-h-[120px]" value={formData.control_measures} onChange={(e) => setFormData({...formData, control_measures: e.target.value})} /></div>
+                <div className="space-y-2"><Label htmlFor="risk-review-date">Review Date</Label><Input id="risk-review-date" type="date" value={formData.review_date} onChange={(e) => setFormData({...formData, review_date: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Risk Level</Label>
                   <Select value={formData.risk_level} onValueChange={(v) => setFormData({...formData, risk_level: v})}>
                     <SelectTrigger><SelectValue /></SelectTrigger>
@@ -784,6 +789,7 @@ export default function RiskManagement() {
                   <div><Label className="text-muted-foreground">Control Measures</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.control_measures || '-'}</p></div>
                   <div className="flex gap-4">
                     <div><Label className="text-muted-foreground">Risk Level</Label><Badge className={`mt-1 ${getRiskBadgeColor(selectedItem.risk_level)}`}>{selectedItem.risk_level}</Badge></div>
+                    <div><Label className="text-muted-foreground">Review Date</Label><p className="mt-1">{selectedItem.review_date ? format(new Date(selectedItem.review_date), 'PPP') : 'Not set'}</p></div>
                     <div><Label className="text-muted-foreground">Status</Label><Badge className={`mt-1 ${getStatusBadgeColor(selectedItem.status)}`}>{selectedItem.status}</Badge></div>
                   </div>
                   {isAdmin && (
@@ -848,6 +854,7 @@ export default function RiskManagement() {
                 <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Hazard Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.hazard_description} onChange={(e) => setFormData({...formData, hazard_description: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Control Measures</Label><Textarea rows={6} className="min-h-[120px]" value={formData.control_measures} onChange={(e) => setFormData({...formData, control_measures: e.target.value})} /></div>
+                <div className="space-y-2"><Label htmlFor="risk-review-date">Review Date</Label><Input id="risk-review-date" type="date" value={formData.review_date} onChange={(e) => setFormData({...formData, review_date: e.target.value})} /></div>
                 <div className="space-y-2"><Label>Risk Level</Label>
                   <Select value={formData.risk_level} onValueChange={(v) => setFormData({...formData, risk_level: v})}>
                     <SelectTrigger><SelectValue /></SelectTrigger>

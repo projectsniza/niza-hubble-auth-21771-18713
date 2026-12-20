@@ -113,6 +113,8 @@ export async function getRecycleBinCount(): Promise<number> {
   return count || 0;
 }
 
+const REPLACED_IDS = '_replaced_ids';
+
 /**
  * Move a document to the Recycle Bin (90-day retention). The complete row is kept, so a restore
  * brings back the employee, folder, dates and everything else. The stored file is not touched.
@@ -127,7 +129,11 @@ export async function moveToRecycleBin(
   // Read the full row (the screen's copy may be missing columns).
   const { data: full, error: readError } = await supabase.from('documents').select('*').eq('id', doc.id).maybeSingle();
   if (readError) throw readError;
-  const row = (full || doc) as Record<string, any>;
+  const row = { ...((full || doc) as Record<string, any>) };
+
+  // Deleting a replacement frees the older documents it replaced; remember them so a restore links them again.
+  const { data: replaced } = await supabase.from('documents').select('id').eq('replaced_by_id', doc.id);
+  if (replaced?.length) row[REPLACED_IDS] = replaced.map(r => r.id);
 
   const employeeName = doc.employee ? `${doc.employee.first_name} ${doc.employee.last_name}`.trim() : null;
   const { error: binError } = await supabase.from('deleted_documents').upsert(
@@ -164,7 +170,12 @@ export async function restoreFromRecycleBin(docId: string): Promise<boolean> {
   if (error) throw error;
   if (!bin) throw new Error('Document not found in recycle bin');
 
-  const original = { ...((bin.original || {}) as Record<string, any>) };
+  const { [REPLACED_IDS]: replacedIds, ...original } = (bin.original || {}) as Record<string, any>;
+
+  if (original.replaced_by_id) {
+    const { data: newer } = await supabase.from('documents').select('id').eq('id', original.replaced_by_id).maybeSingle();
+    if (!newer) original.replaced_by_id = null;
+  }
 
   if (original.folder_id) {
     const { data: folderCheck } = await supabase.from('folders').select('id').eq('id', original.folder_id).maybeSingle();
@@ -181,6 +192,9 @@ export async function restoreFromRecycleBin(docId: string): Promise<boolean> {
 
   const { error: insertError } = await supabase.from('documents').insert(original as any);
   if (insertError) throw insertError;
+  if (Array.isArray(replacedIds) && replacedIds.length > 0) {
+    await supabase.from('documents').update({ replaced_by_id: docId }).in('id', replacedIds).is('replaced_by_id', null);
+  }
 
   const { error: removeError } = await supabase.from('deleted_documents').delete().eq('id', docId);
   if (removeError) throw removeError;

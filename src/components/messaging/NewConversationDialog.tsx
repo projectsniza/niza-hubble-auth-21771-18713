@@ -20,6 +20,7 @@ import {
   Store,
   X,
   UserPlus,
+  Check,
 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
@@ -30,6 +31,8 @@ interface NewConversationDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onCreateDM: (userId: string) => Promise<string | null>;
+  mode?: 'dm' | 'group';
+  onCreateGroup?: (name: string, userIds: string[]) => Promise<string | null>;
 }
 
 type RoleFilter = 'all' | 'managers' | 'admins' | 'employees';
@@ -38,6 +41,8 @@ export default function NewConversationDialog({
   open,
   onOpenChange,
   onCreateDM,
+  mode = 'dm',
+  onCreateGroup,
 }: NewConversationDialogProps) {
   const { user } = useAuth();
   const [users, setUsers] = useState<UserProfile[]>([]);
@@ -45,12 +50,17 @@ export default function NewConversationDialog({
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<RoleFilter>('all');
   const [creating, setCreating] = useState<string | null>(null);
+  const isGroup = mode === 'group';
+  const [groupName, setGroupName] = useState('');
+  const [members, setMembers] = useState<string[]>([]);
 
   useEffect(() => {
     if (open) {
       fetchUsers();
       setSearch('');
       setRoleFilter('all');
+      setGroupName('');
+      setMembers([]);
     }
   }, [open]);
 
@@ -186,7 +196,21 @@ export default function NewConversationDialog({
     });
   }, [users, roleFilter, search]);
 
+  const handleCreateGroup = async () => {
+    if (!onCreateGroup || !groupName.trim() || members.length === 0) return;
+    setCreating('group');
+    try {
+      if (await onCreateGroup(groupName.trim(), members)) onOpenChange(false);
+    } finally {
+      setCreating(null);
+    }
+  };
+
   const handleSelectUser = async (targetUserId: string) => {
+    if (isGroup) {
+      setMembers(prev => (prev.includes(targetUserId) ? prev.filter(id => id !== targetUserId) : [...prev, targetUserId]));
+      return;
+    }
     setCreating(targetUserId);
     try {
       const conversationId = await onCreateDM(targetUserId);
@@ -209,13 +233,24 @@ export default function NewConversationDialog({
                 <MessageSquare className="h-5 w-5" />
               </div>
               <div>
-                <DialogTitle className="text-lg font-bold">New Direct Message</DialogTitle>
+                <DialogTitle className="text-lg font-bold">{isGroup ? 'New Group Chat' : 'New Direct Message'}</DialogTitle>
                 <DialogDescription className="text-xs">
-                  Choose a colleague, store manager, or administrator to chat with
+                  {isGroup ? 'Name the group and choose who is in it' : 'Choose a colleague, store manager, or administrator to chat with'}
                 </DialogDescription>
               </div>
             </div>
           </DialogHeader>
+
+          {isGroup && (
+            <Input
+              placeholder="Group name"
+              aria-label="Group name"
+              value={groupName}
+              maxLength={80}
+              onChange={e => setGroupName(e.target.value)}
+              className="h-9 text-xs bg-background rounded-xl"
+            />
+          )}
 
           {/* Search Box */}
           <div className="relative">
@@ -310,6 +345,7 @@ export default function NewConversationDialog({
                 type="button"
                 onClick={() => handleSelectUser(u.id)}
                 disabled={creating !== null}
+                aria-pressed={isGroup ? members.includes(u.id) : undefined}
                 className="w-full flex items-center gap-3 p-2.5 rounded-xl hover:bg-muted/70 transition-all text-left border border-transparent hover:border-border/60 disabled:opacity-50 group"
               >
                 <Avatar className={`h-9 w-9 border ${getAvatarColor(u.role)}`}>
@@ -338,10 +374,14 @@ export default function NewConversationDialog({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1 text-xs font-semibold text-primary opacity-0 group-hover:opacity-100 transition-opacity">
-                  <span>Chat</span>
-                  <UserPlus className="h-3.5 w-3.5" />
-                </div>
+                {isGroup ? (
+                  <Check className={`h-4 w-4 text-primary flex-shrink-0 ${members.includes(u.id) ? '' : 'invisible'}`} />
+                ) : (
+                  <div className="flex items-center gap-1 text-xs font-semibold text-primary opacity-0 group-hover:opacity-100 transition-opacity">
+                    <span>Chat</span>
+                    <UserPlus className="h-3.5 w-3.5" />
+                  </div>
+                )}
 
                 {creating === u.id && (
                   <div className="h-4 w-4 animate-spin border-2 border-primary border-t-transparent rounded-full flex-shrink-0" />
@@ -353,7 +393,8 @@ export default function NewConversationDialog({
 
         {/* Footer */}
         <div className="p-3 bg-muted/20 border-t flex items-center justify-between text-xs text-muted-foreground flex-shrink-0">
-          <span>{filteredUsers.length} colleague{filteredUsers.length !== 1 ? 's' : ''} available</span>
+          <span>{isGroup ? `${members.length} selected` : `${filteredUsers.length} colleague${filteredUsers.length !== 1 ? 's' : ''} available`}</span>
+          <div className="flex items-center gap-2">
           <Button
             variant="ghost"
             size="sm"
@@ -362,6 +403,12 @@ export default function NewConversationDialog({
           >
             Close
           </Button>
+          {isGroup && (
+            <Button size="sm" className="h-7 text-xs rounded-lg" onClick={handleCreateGroup} disabled={creating !== null || !groupName.trim() || members.length === 0}>
+              {creating ? 'Creating...' : 'Create Group'}
+            </Button>
+          )}
+          </div>
         </div>
       </DialogContent>
     </Dialog>

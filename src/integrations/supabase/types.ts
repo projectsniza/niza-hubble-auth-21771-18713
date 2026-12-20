@@ -2356,6 +2356,10 @@ export type Database = {
       }
       documents: {
         Row: {
+          alerts_acknowledged_at: string | null
+          alerts_completed_for: string | null
+          alerts_enabled: boolean
+          alerts_snoozed_until: string | null
           created_at: string | null
           document_type_id: string | null
           employee_id: string | null
@@ -2367,6 +2371,7 @@ export type Database = {
           folder_id: string | null
           follow_up_date: string | null
           id: string
+          replaced_by_id: string | null
           title: string
           updated_at: string | null
           uploaded_by: string | null
@@ -2377,6 +2382,10 @@ export type Database = {
           verified_by_signature: string | null
         }
         Insert: {
+          alerts_acknowledged_at?: string | null
+          alerts_completed_for?: string | null
+          alerts_enabled?: boolean
+          alerts_snoozed_until?: string | null
           created_at?: string | null
           document_type_id?: string | null
           employee_id?: string | null
@@ -2388,6 +2397,7 @@ export type Database = {
           folder_id?: string | null
           follow_up_date?: string | null
           id?: string
+          replaced_by_id?: string | null
           title: string
           updated_at?: string | null
           uploaded_by?: string | null
@@ -2398,6 +2408,10 @@ export type Database = {
           verified_by_signature?: string | null
         }
         Update: {
+          alerts_acknowledged_at?: string | null
+          alerts_completed_for?: string | null
+          alerts_enabled?: boolean
+          alerts_snoozed_until?: string | null
           created_at?: string | null
           document_type_id?: string | null
           employee_id?: string | null
@@ -2409,6 +2423,7 @@ export type Database = {
           folder_id?: string | null
           follow_up_date?: string | null
           id?: string
+          replaced_by_id?: string | null
           title?: string
           updated_at?: string | null
           uploaded_by?: string | null
@@ -2854,34 +2869,43 @@ export type Database = {
       }
       employee_separations: {
         Row: {
+          blocked_login: string | null
           branch_id: string | null
           created_at: string
           employee_id: string
           id: string
           left_on: string
           organization_id: string | null
+          previous_leaving_date: string | null
+          previous_status: string | null
           reason: string | null
           recorded_by: string | null
           updated_at: string
         }
         Insert: {
+          blocked_login?: string | null
           branch_id?: string | null
           created_at?: string
           employee_id: string
           id?: string
           left_on?: string
           organization_id?: string | null
+          previous_leaving_date?: string | null
+          previous_status?: string | null
           reason?: string | null
           recorded_by?: string | null
           updated_at?: string
         }
         Update: {
+          blocked_login?: string | null
           branch_id?: string | null
           created_at?: string
           employee_id?: string
           id?: string
           left_on?: string
           organization_id?: string | null
+          previous_leaving_date?: string | null
+          previous_status?: string | null
           reason?: string | null
           recorded_by?: string | null
           updated_at?: string

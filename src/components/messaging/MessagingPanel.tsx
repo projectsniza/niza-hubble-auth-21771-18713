@@ -1,4 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { markMentionsRead, messageFeatureOn, setOpenConversation } from './messageAlerts';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -25,7 +27,8 @@ export default function MessagingPanel() {
   const { user } = useAuth();
   const [settings, setSettings] = useState<Record<string, string>>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
+  const [searchParams, setSearchParams] = useSearchParams();
+  const [selectedConversationId, setSelectedConversationId] = useState<string | null>(() => searchParams.get('conversation'));
   const [newDmOpen, setNewDmOpen] = useState(false);
   const [newChatInitialTab, setNewChatInitialTab] = useState<'dm' | 'group'>('dm');
   const [participants, setParticipants] = useState<UserProfile[]>([]);
@@ -52,6 +55,7 @@ export default function MessagingPanel() {
   const openActionCount = actionItems.filter(i => i.status !== 'closed').length;
 
 
+  const showTyping = messageFeatureOn(settings, 'typing_indicators_enabled');
   const isEmployee = user?.role === 'employee';
   const canUseMessaging = !isEmployee || settings['employee_messaging_enabled'] === 'true';
 
@@ -85,6 +89,29 @@ export default function MessagingPanel() {
       fetchSettings();
     }
   }, [user]);
+
+  // "Open" on a mention alert leads here with ?conversation=...
+  useEffect(() => {
+    const requested = searchParams.get('conversation');
+    if (!requested) return;
+    setSelectedConversationId(requested);
+    setSearchParams({}, { replace: true });
+  }, [searchParams, setSearchParams]);
+
+  // While a chat is on screen its mentions count as seen.
+  useEffect(() => {
+    if (!user?.id || !selectedConversationId || !canUseMessaging) return;
+    const seen = () => {
+      setOpenConversation(selectedConversationId);
+      if (!document.hidden) void markMentionsRead(user.id, selectedConversationId);
+    };
+    seen();
+    document.addEventListener('visibilitychange', seen);
+    return () => {
+      document.removeEventListener('visibilitychange', seen);
+      setOpenConversation(null);
+    };
+  }, [user?.id, selectedConversationId, canUseMessaging]);
 
   // Initialize org chat and select it by default
   useEffect(() => {
@@ -174,6 +201,8 @@ export default function MessagingPanel() {
       if (conversationId) {
         setSelectedConversationId(conversationId);
         toast.success(`Group "${groupName}" created`);
+      } else {
+        toast.error('The group could not be created');
       }
       return conversationId;
     },
@@ -244,7 +273,8 @@ export default function MessagingPanel() {
           conversations={conversations}
           selectedId={selectedConversationId}
           onSelect={setSelectedConversationId}
-          onNewDM={() => setNewDmOpen(true)}
+          onNewDM={() => handleOpenNewChat('dm')}
+          onNewGroup={messageFeatureOn(settings, 'allow_group_chats') ? () => handleOpenNewChat('group') : undefined}
           onDeleteConversation={handleDeleteConversation}
           loading={convoLoading}
         />
@@ -255,7 +285,8 @@ export default function MessagingPanel() {
           pinnedMessages={pinnedMessages}
           loading={msgLoading}
           sending={sending}
-          typingUsers={typingUsers}
+          typingUsers={showTyping ? typingUsers : []}
+          onTyping={showTyping ? setTyping : undefined}
           participants={participants}
           actionItems={actionItems}
           onSendMessage={handleSendMessage}
@@ -316,6 +347,8 @@ export default function MessagingPanel() {
         open={newDmOpen}
         onOpenChange={setNewDmOpen}
         onCreateDM={handleCreateDM}
+        mode={newChatInitialTab}
+        onCreateGroup={handleCreateGroup}
       />
     </>
   );

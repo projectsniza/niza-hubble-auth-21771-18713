@@ -1,4 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
+import { documentAlertsChanged } from '@/lib/dueDocuments';
+import { markReplaced, ReplaceAndAlertFields, uploadDetailColumns, useReplaceableDocuments, type UploadDetails } from './DocumentUploadDetails';
 import { localDateString } from '@/lib/ukDate';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
@@ -22,6 +24,8 @@ interface UploadDocumentDialogProps {
   verificationMessage?: string;
 }
 
+const NEW_DETAILS: UploadDetails = { expiryDate: '', alerts: true, replacesId: '' };
+
 export default function UploadDocumentDialog({ 
   open, 
   onOpenChange, 
@@ -33,6 +37,8 @@ export default function UploadDocumentDialog({
   const { toast } = useToast();
   const [fileName, setFileName] = useState('');
   const [expiryDate, setExpiryDate] = useState<Date>();
+  const [details, setDetails] = useState<UploadDetails>(NEW_DETAILS);
+  const replaceable = useReplaceableDocuments(open, folderId);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   
@@ -42,6 +48,11 @@ export default function UploadDocumentDialog({
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isDrawing, setIsDrawing] = useState(false);
   const [hasSignature, setHasSignature] = useState(false);
+
+  // A choice made for one folder must not carry over to the next upload.
+  useEffect(() => {
+    if (open) setDetails(NEW_DETAILS);
+  }, [open, folderId]);
 
   useEffect(() => {
     if (open && canvasRef.current) {
@@ -168,14 +179,16 @@ export default function UploadDocumentDialog({
 
       if (uploadError) throw uploadError;
 
+      const newId = crypto.randomUUID();
       const insertData: any = {
+        id: newId,
         title: fileName || selectedFile.name,
         file_name: selectedFile.name,
         file_path: filePath,
         file_size: selectedFile.size,
         file_type: selectedFile.type,
         folder_id: folderId || null,
-        expiry_date: expiryDate ? localDateString(expiryDate) : null,
+        ...uploadDetailColumns({ ...details, expiryDate: expiryDate ? localDateString(expiryDate) : '' }),
       };
 
       if (requiresEsignature) {
@@ -191,6 +204,9 @@ export default function UploadDocumentDialog({
         .insert(insertData);
 
       if (dbError) throw dbError;
+
+      await markReplaced(details.replacesId, newId);
+      documentAlertsChanged();
 
       toast({
         title: "Document Uploaded",
@@ -304,6 +320,8 @@ export default function UploadDocumentDialog({
               </PopoverContent>
             </Popover>
           </div>
+
+          <ReplaceAndAlertFields value={details} onChange={setDetails} documents={replaceable} />
 
           {/* E-Signature Section */}
           {requiresEsignature && (

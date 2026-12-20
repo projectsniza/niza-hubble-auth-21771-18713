@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { UploadDetailsDialog, type UploadDetails } from './DocumentUploadDetails';
 import { FileText, CheckCircle, XCircle, Clock, Eye, Download, User, Building2, Calendar } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { Button } from '@/components/ui/button';
@@ -47,6 +48,7 @@ export default function DocumentSubmissionsTab() {
   const [isRejectDialogOpen, setIsRejectDialogOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState('');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [approving, setApproving] = useState<DocumentSubmission | null>(null);
 
   const handleViewDocument = async (submission: DocumentSubmission) => {
     try {
@@ -63,10 +65,13 @@ export default function DocumentSubmissionsTab() {
     }
   };
 
-  const handleApprove = async (submission: DocumentSubmission) => {
+  const handleApprove = async (submission: DocumentSubmission, details: UploadDetails) => {
     setIsProcessing(true);
     try {
-      approveSubmission(submission.id);
+      await approveSubmission({ submissionId: submission.id, details });
+      setApproving(null);
+    } catch {
+      // The message is shown by the mutation; keep the dialog open.
     } finally {
       setIsProcessing(false);
     }
@@ -235,7 +240,7 @@ export default function DocumentSubmissionsTab() {
                             variant="ghost"
                             size="icon"
                             className="text-green-600 hover:text-green-700 hover:bg-green-100"
-                            onClick={() => handleApprove(submission)}
+                            onClick={() => setApproving(submission)}
                             disabled={isProcessing}
                             title="Approve"
                           >
@@ -261,6 +266,16 @@ export default function DocumentSubmissionsTab() {
           </Table>
         </Card>
       )}
+
+      <UploadDetailsDialog
+        items={approving ? [{ key: approving.id, name: approving.document_name, expiryDate: approving.expiry_date?.slice(0, 10) }] : null}
+        title="Approve Document"
+        description={`The document goes into ${approving?.employee?.first_name || 'the employee'}'s folder. If it is a newer version, choose the one it replaces so the old reminders stop.`}
+        confirmText="Approve"
+        employeeId={approving?.employee_id}
+        onCancel={() => setApproving(null)}
+        onConfirm={details => approving && handleApprove(approving, details[0])}
+      />
 
       {/* Reject Dialog */}
       <Dialog open={isRejectDialogOpen} onOpenChange={setIsRejectDialogOpen}>

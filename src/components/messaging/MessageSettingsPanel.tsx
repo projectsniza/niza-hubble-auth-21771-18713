@@ -1,4 +1,7 @@
 import { useState, useEffect } from 'react';
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
 import { Switch } from '@/components/ui/switch';
@@ -70,7 +73,19 @@ export default function MessageSettingsPanel() {
     return getValue(key) === 'true';
   };
 
-  const handleSave = async () => {
+  const [confirmRetention, setConfirmRetention] = useState(false);
+
+  const handleSave = async (confirmed = false) => {
+    const days = changes.message_retention_days;
+    if (days !== undefined && !/^\d{1,5}$/.test(days)) {
+      toast.error('Message Retention Period must be a whole number of days, or 0 to keep messages forever');
+      return;
+    }
+    if (days !== undefined && Number(days) > 0 && !confirmed) {
+      setConfirmRetention(true);
+      return;
+    }
+    setConfirmRetention(false);
     setSaving(true);
     try {
       for (const [key, value] of Object.entries(changes)) {
@@ -117,13 +132,31 @@ export default function MessageSettingsPanel() {
             Refresh
           </Button>
           {hasChanges && (
-            <Button size="sm" onClick={handleSave} disabled={saving}>
+            <Button size="sm" onClick={() => handleSave()} disabled={saving}>
               <Save className="h-4 w-4 mr-2" />
               {saving ? 'Saving...' : 'Save Changes'}
             </Button>
           )}
         </div>
       </div>
+
+      <AlertDialog open={confirmRetention} onOpenChange={setConfirmRetention}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete messages older than {changes.message_retention_days} days?</AlertDialogTitle>
+            <AlertDialogDescription>
+              From tonight, every message older than {changes.message_retention_days} days is permanently deleted for everyone, in all chats.
+              This cannot be undone. Pinned messages are kept.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction className="bg-destructive text-destructive-foreground hover:bg-destructive/90" onClick={() => handleSave(true)}>
+              Save and delete old messages
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Info Alert */}
       <Alert>
@@ -352,7 +385,7 @@ export default function MessageSettingsPanel() {
             <div className="space-y-1">
               <Label className="text-base font-medium">Message Retention Period</Label>
               <p className="text-sm text-muted-foreground">
-                Number of days to keep messages (0 = keep forever)
+                Number of days to keep messages (0 = keep forever). Older messages are permanently deleted every night. Pinned messages are kept.
               </p>
             </div>
             <div className="flex items-center gap-2">

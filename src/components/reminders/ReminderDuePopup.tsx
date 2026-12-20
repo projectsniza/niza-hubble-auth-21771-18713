@@ -215,7 +215,7 @@ export default function ReminderDuePopup() {
               size="sm"
               className="h-7 px-2 text-xs gap-1 rounded-lg border-border text-muted-foreground hover:text-foreground hidden sm:inline-flex"
               onClick={acknowledgeAll}
-              title="Dismiss all items for this session"
+              title="Dismiss all items for everyone"
             >
               <BellOff className="h-3 w-3" />
               <span>Dismiss All</span>

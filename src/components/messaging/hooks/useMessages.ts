@@ -129,12 +129,13 @@ export function useMessages(conversationId: string | null) {
 
         // Insert mentions
         if (mentionedUserIds.length > 0 && newMessage) {
-          await supabase.from('message_mentions').insert(
+          const { error: mentionError } = await supabase.from('message_mentions').insert(
             mentionedUserIds.map(uid => ({
               message_id: newMessage.id,
               mentioned_user_id: uid,
             }))
           );
+          if (mentionError) toast.error('Message sent, but the people you mentioned could not be alerted');
         }
 
         // Update conversation updated_at

@@ -1,4 +1,6 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { documentAlertsChanged } from '@/lib/dueDocuments';
+import { markReplaced, uploadDetailColumns, type UploadDetails } from '@/components/documents/DocumentUploadDetails';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
@@ -137,7 +139,7 @@ export const useDocumentSubmissions = (status?: string) => {
   });
 
   const approveSubmission = useMutation({
-    mutationFn: async (submissionId: string) => {
+    mutationFn: async ({ submissionId, details }: { submissionId: string; details: UploadDetails }) => {
       if (!user) throw new Error('Not authenticated');
 
       // Get the submission details first
@@ -166,15 +168,17 @@ export const useDocumentSubmissions = (status?: string) => {
       }
 
       // Create the document in the documents table
+      const newId = crypto.randomUUID();
       const { error: docError } = await supabase
         .from('documents')
         .insert({
+          id: newId,
           title: submission.document_name,
           file_path: submission.file_path,
           file_name: submission.file_name,
           file_size: submission.file_size,
           file_type: submission.file_type,
-          expiry_date: submission.expiry_date,
+          ...uploadDetailColumns(details),
           folder_id: employeeFolder.id,
           employee_id: submission.employee_id,
           uploaded_by: user.id,
@@ -191,12 +195,15 @@ export const useDocumentSubmissions = (status?: string) => {
           reviewed_at: new Date().toISOString(),
         })
         .eq('id', submissionId);
-      
+
       if (updateError) throw updateError;
+
+      await markReplaced(details.replacesId, newId);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['document-submissions'] });
       queryClient.invalidateQueries({ queryKey: ['documents'] });
+      documentAlertsChanged();
       toast.success('Document approved and added to employee folder');
     },
     onError: (error) => {
@@ -235,7 +242,7 @@ export const useDocumentSubmissions = (status?: string) => {
     submissions,
     isLoading,
     submitDocument: submitDocument.mutate,
-    approveSubmission: approveSubmission.mutate,
+    approveSubmission: approveSubmission.mutateAsync,
     rejectSubmission: rejectSubmission.mutate,
     refetch,
     pendingCount: submissions.filter(s => s.status === 'pending').length,

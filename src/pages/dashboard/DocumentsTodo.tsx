@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
+import { fetchDueDocumentsWithin } from '@/lib/dueDocuments';
 import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { differenceInCalendarDays, format, parseISO } from 'date-fns';
+import { format, parseISO } from 'date-fns';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -31,8 +32,8 @@ interface TodoDocument {
 const HORIZON_DAYS = 30;
 
 /**
- * Documents that need someone to act: unverified documents whose follow-up or expiry date is overdue or
- * within 30 days, and staff uploads waiting for review. Access rules decide which ones each login sees;
+ * Documents that need someone to act: documents whose follow-up or expiry date is overdue or
+ * within 30 days (not replaced, switched off or marked complete), and staff uploads waiting for review. Access rules decide which ones each login sees;
  * people who have left are not listed.
  */
 export default function DocumentsTodo() {
@@ -44,19 +45,8 @@ export default function DocumentsTodo() {
     queryKey: ['documents-todo', user?.id, user?.role],
     enabled: !!user,
     queryFn: async (): Promise<TodoDocument[]> => {
-      const today = new Date();
-      const horizon = format(new Date(today.getTime() + HORIZON_DAYS * 86400000), 'yyyy-MM-dd');
-
-      const [docsRes, subsRes] = await Promise.all([
-        supabase
-          .from('documents')
-          .select(`id, title, file_name, expiry_date, follow_up_date, employee_id,
-            employee:employees(id, first_name, last_name, status, deactivation_reason, leaving_date),
-            folder:folders(name)`)
-          .is('verified_at', null)
-          .or(`expiry_date.lte.${horizon},follow_up_date.lte.${horizon}`)
-          .order('expiry_date', { ascending: true, nullsFirst: false })
-          .limit(1000),
+      const [dueDocuments, subsRes] = await Promise.all([
+        fetchDueDocumentsWithin(HORIZON_DAYS),
         supabase
           .from('document_submissions')
           .select('id, document_name, created_at, submitted_by_name, employee:employees(id, first_name, last_name, status, deactivation_reason, leaving_date), branch:branches(name)')
@@ -64,23 +54,14 @@ export default function DocumentsTodo() {
           .order('created_at', { ascending: true })
           .limit(1000),
       ]);
-      if (docsRes.error) throw docsRes.error;
       if (subsRes.error) throw subsRes.error;
 
       const items: TodoDocument[] = [];
       const personName = (e: any) => (e ? `${e.first_name || ''} ${e.last_name || ''}`.trim() : '');
 
-      for (const d of (docsRes.data || []) as any[]) {
-        if (employeeHasLeft(d.employee)) continue;
-        // The earlier of the two dates is the one to act on
-        const dates = [
-          d.expiry_date ? { label: 'Expires', date: String(d.expiry_date).slice(0, 10) } : null,
-          d.follow_up_date ? { label: 'Follow up', date: String(d.follow_up_date).slice(0, 10) } : null,
-        ].filter(Boolean) as { label: string; date: string }[];
-        const due = dates.filter(x => x.date <= horizon).sort((a, b) => a.date.localeCompare(b.date))[0];
-        if (!due) continue;
-        const days = differenceInCalendarDays(parseISO(due.date), today);
-        const overdue = days < 0;
+      for (const { doc: d, employee, alert } of dueDocuments) {
+        const { days, overdue } = alert;
+        const due = { label: alert.kind === 'expiry' ? 'Expires' : 'Follow up', date: alert.dueDate };
         items.push({
           id: `doc-${d.id}`,
           name: d.title || d.file_name,
@@ -88,7 +69,7 @@ export default function DocumentsTodo() {
           action: overdue
             ? (due.label === 'Expires' ? 'Expired: replace or renew' : 'Follow-up overdue')
             : days === 0 ? 'Due today' : `Due in ${days} day${days === 1 ? '' : 's'}`,
-          location: [personName(d.employee), d.folder?.name].filter(Boolean).join(' · ') || 'Documents',
+          location: [personName(employee), d.folder?.name].filter(Boolean).join(' · ') || 'Documents',
           kind: overdue ? 'followup_overdue' : days <= 7 ? 'followup_7d' : 'followup_30d',
           daysUntil: days,
           link: `/dashboard/documents?filter=${overdue ? 'overdue' : 'upcoming'}`,

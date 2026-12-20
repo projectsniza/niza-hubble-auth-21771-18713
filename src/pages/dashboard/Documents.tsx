@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from 'react';
+import { alertsOffReason, alertSwitchChanges, documentAlert, DOCUMENT_ALERT_COLUMNS, type DocumentAlertFields } from '@/lib/documentAlerts';
+import { documentAlertsChanged } from '@/lib/dueDocuments';
+import { markReplaced, UploadDetailsDialog, uploadDetailColumns, type UploadDetails } from '@/components/documents/DocumentUploadDetails';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -11,12 +14,12 @@ import { Badge } from '@/components/ui/badge';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { 
   ShieldX, Upload, FolderPlus, FileText, ChevronRight, Folder, File, 
-  Search, Clock, AlertTriangle, Eye, Download, Trash2, Lock, Edit2, Home, FileSignature, ClipboardCheck, Files, Inbox
+  Search, Clock, AlertTriangle, Eye, Download, Trash2, Lock, Edit2, Home, FileSignature, ClipboardCheck, Files, Inbox, Bell, BellOff
 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
-import { format, differenceInDays } from 'date-fns';
+import { format } from 'date-fns';
 import CreateFolderDialog from '@/components/documents/CreateFolderDialog';
 import UploadDocumentDialog from '@/components/documents/UploadDocumentDialog';
 import DocumentDetailsDialog from '@/components/documents/DocumentDetailsDialog';
@@ -48,6 +51,8 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from '@/components/ui/label';
 
+const DOCUMENT_COLUMNS = `id, title, file_name, file_path, expiry_date, follow_up_date, created_at, folder_id, ${DOCUMENT_ALERT_COLUMNS}, employee:employees(first_name, last_name, status, deactivation_reason)` as '*';
+
 interface FolderItem {
   id: string;
   name: string;
@@ -69,7 +74,7 @@ interface FolderItem {
   } | null;
 }
 
-interface DocumentItem {
+interface DocumentItem extends DocumentAlertFields {
   id: string;
   title: string;
   file_name: string;
@@ -219,8 +224,10 @@ export default function Documents() {
       const rows = await fetchAllPages<DocumentItem>((from, to) =>
         supabase
           .from('documents')
-          .select('id, title, file_name, file_path, expiry_date, follow_up_date, created_at, folder_id, employee:employees(first_name, last_name, status, deactivation_reason)')
+          .select(DOCUMENT_COLUMNS)
           .or(`expiry_date.lte.${limit},follow_up_date.lte.${limit}`)
+          .eq('alerts_enabled', true)
+          .is('replaced_by_id', null)
           .order('expiry_date', { ascending: true, nullsFirst: false })
           .order('id').range(from, to)
       );
@@ -313,7 +320,7 @@ export default function Documents() {
             .order('name'),
           supabase
             .from('documents')
-            .select('id, title, file_name, file_path, expiry_date, follow_up_date, created_at, folder_id, employee:employees(first_name, last_name, status, deactivation_reason)')
+            .select(DOCUMENT_COLUMNS)
             .eq('folder_id', currentFolderId)
             .order('created_at', { ascending: false }),
         ]);
@@ -333,7 +340,7 @@ export default function Documents() {
               if (!res || !res.generatedCount || stale()) return;
               const { data: fresh } = await supabase
                 .from('documents')
-                .select('id, title, file_name, file_path, expiry_date, follow_up_date, created_at, folder_id, employee:employees(first_name, last_name, status, deactivation_reason)')
+                .select(DOCUMENT_COLUMNS)
                 .eq('folder_id', currentFolderId)
                 .order('created_at', { ascending: false });
               if (!stale() && fresh) setDocuments(fresh as any);
@@ -494,30 +501,18 @@ export default function Documents() {
     }
   };
 
+  /** Show a saved change at once, here and in the reminder popup and counters. */
+  const applyDocumentChanges = (id: string, changes: Partial<DocumentItem>) => {
+    const apply = (d: DocumentItem) => (d.id === id ? { ...d, ...changes } : d);
+    setDocuments(prev => prev.map(apply));
+    setAllDocuments(prev => prev.map(apply));
+    documentAlertsChanged();
+    fetchFlaggedDocuments();
+  };
+
   const getDocumentStatus = (doc: DocumentItem) => {
-    // Check expiry date against configured intervals for "upcoming" status
-    if (doc.expiry_date) {
-      const daysUntilExpiry = differenceInDays(new Date(doc.expiry_date), new Date());
-      
-      // If expiry date has passed, it's overdue
-      if (daysUntilExpiry < 0) return 'overdue';
-      
-      // Check if within any of the configured follow-up intervals
-      // Use the max interval to determine "upcoming" threshold
-      const maxInterval = Math.max(...followUpIntervals);
-      if (daysUntilExpiry <= maxInterval) return 'upcoming';
-    }
-    
-    // Fallback: check follow_up_date directly if set
-    if (doc.follow_up_date) {
-      const daysUntilFollowUp = differenceInDays(new Date(doc.follow_up_date), new Date());
-      if (daysUntilFollowUp < 0) return 'overdue';
-      
-      const maxInterval = Math.max(...followUpIntervals);
-      if (daysUntilFollowUp <= maxInterval) return 'upcoming';
-    }
-    
-    return 'normal';
+    const alert = documentAlert(doc, Math.max(...followUpIntervals));
+    return !alert ? 'normal' : alert.overdue ? 'overdue' : 'upcoming';
   };
 
   // Only use global documents when the user landed here via the upcoming/overdue
@@ -663,7 +658,9 @@ export default function Documents() {
   };
 
   // Drag-and-drop file upload directly into the current folder
-  const uploadDroppedFiles = async (files: File[]) => {
+  const [droppedFiles, setDroppedFiles] = useState<File[] | null>(null);
+
+  const uploadDroppedFiles = async (files: File[], details: UploadDetails[]) => {
     if (!files.length) return;
     if (!currentFolderId) {
       toast.error('Open a folder first to drop files into it');
@@ -672,8 +669,9 @@ export default function Documents() {
     setIsDropUploading(true);
     let success = 0;
     let failed = 0;
-    for (const file of files) {
+    for (const [index, file] of files.entries()) {
       try {
+        const newId = crypto.randomUUID();
         const fileExt = file.name.split('.').pop() || 'bin';
         const filePath = `${crypto.randomUUID()}.${fileExt}`;
         const { error: uploadError } = await supabase.storage
@@ -682,6 +680,8 @@ export default function Documents() {
         if (uploadError) throw uploadError;
 
         const { error: dbError } = await supabase.from('documents').insert({
+          id: newId,
+          ...uploadDetailColumns(details[index]),
           title: file.name.split('.').slice(0, -1).join('.') || file.name,
           file_name: file.name,
           file_path: filePath,
@@ -690,6 +690,7 @@ export default function Documents() {
           folder_id: currentFolderId,
         });
         if (dbError) throw dbError;
+        await markReplaced(details[index].replacesId, newId);
         success++;
       } catch (err: any) {
         console.error('Drop upload failed:', err);
@@ -697,6 +698,8 @@ export default function Documents() {
       }
     }
     setIsDropUploading(false);
+    setDroppedFiles(null);
+    documentAlertsChanged();
     if (success > 0) toast.success(`Uploaded ${success} file(s)`);
     if (failed > 0) toast.error(`${failed} file(s) failed to upload`);
     fetchFoldersAndDocuments();
@@ -767,7 +770,7 @@ export default function Documents() {
     }
 
     if (files.length === 0) return;
-    await uploadDroppedFiles(files);
+    setDroppedFiles(files);
   };
 
   if (!hasAccess) {
@@ -1072,6 +1075,7 @@ export default function Documents() {
                 <div className="space-y-2">
                   {filteredDocuments.map((doc) => {
                     const status = getDocumentStatus(doc);
+                    const offReason = alertsOffReason(doc);
                     return (
                       <Card 
                         key={doc.id} 
@@ -1135,6 +1139,12 @@ export default function Documents() {
                                     Expires: {format(new Date(doc.expiry_date), 'dd MMM yyyy')}
                                   </Badge>
                                 )}
+                                {offReason && (
+                                  <Badge variant="outline" className="gap-1 text-muted-foreground">
+                                    <BellOff className="h-3 w-3" />
+                                    {offReason === 'replaced' ? 'Replaced by a newer document' : offReason === 'completed' ? 'Marked complete' : 'Reminders off'}
+                                  </Badge>
+                                )}
                                 {isOverdueOrUpcoming && doc.folder_id && (
                                   <Badge variant="secondary" className="gap-1">
                                     <Folder className="h-3 w-3" />
@@ -1168,6 +1178,26 @@ export default function Documents() {
                               <Download className="h-4 w-4" />
                             </Button>
                             {canEditDocuments && (
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title={offReason ? 'Reminders are off. Turn them on' : 'Reminders are on. Turn them off'}
+                                aria-label={offReason ? 'Turn reminders on' : 'Turn reminders off'}
+                                onClick={async () => {
+                                  const changes = alertSwitchChanges(!!offReason);
+                                  try {
+                                    await updateRecord('documents', doc.id, changes);
+                                    applyDocumentChanges(doc.id, changes);
+                                    toast.success(offReason ? 'Reminders turned on for this document' : 'Reminders turned off for this document');
+                                  } catch (error) {
+                                    toast.error(changeErrorMessage(error, 'Could not change the reminders'));
+                                  }
+                                }}
+                              >
+                                {offReason ? <BellOff className="h-4 w-4 text-muted-foreground" /> : <Bell className="h-4 w-4" />}
+                              </Button>
+                            )}
+                            {canEditDocuments && (
                               <EditRecordButton
                                 label="Edit document details"
                                 title="Edit Document"
@@ -1185,9 +1215,7 @@ export default function Documents() {
                                     follow_up_date: String(v.followUp) || null,
                                   };
                                   await updateRecord('documents', doc.id, changes);
-                                  const apply = (d: DocumentItem) => (d.id === doc.id ? { ...d, ...changes } : d);
-                                  setDocuments(prev => prev.map(apply));
-                                  setAllDocuments(prev => prev.map(apply));
+                                  applyDocumentChanges(doc.id, changes);
                                 }}
                               />
                             )}
@@ -1272,6 +1300,16 @@ export default function Documents() {
           fetchFoldersAndDocuments();
           fetchAllDocuments();
         }}
+      />
+
+      <UploadDetailsDialog
+        items={droppedFiles && droppedFiles.map((file, index) => ({ key: `${index}-${file.name}`, name: file.name }))}
+        title={droppedFiles?.length === 1 ? 'Upload 1 file' : `Upload ${droppedFiles?.length || 0} files`}
+        description="Set an expiry date to be reminded before a document runs out."
+        confirmText="Upload"
+        folderId={currentFolderId}
+        onCancel={() => setDroppedFiles(null)}
+        onConfirm={details => droppedFiles && uploadDroppedFiles(droppedFiles, details)}
       />
 
       {/* Delete Document Confirmation (Big Box Popup with 90-Day Retrieval Guarantee) */}

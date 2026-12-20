@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import MessageAlertsListener from '@/components/messaging/MessageAlertsListener';
 import RouteErrorBoundary from '@/components/shared/RouteErrorBoundary';
 import { Outlet, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
@@ -60,6 +61,7 @@ export default function Dashboard() {
       <TaskReminderListener />
       {isAdminLike && can('reminders') && <ReminderDuePopup />}
       {can('messages') && <ActionRequiredPopup />}
+      {can('messages') && <MessageAlertsListener />}
       {can('events') && <TodayEventsPopup />}
       {(can('onboarding') || can('employee_management')) && <ContractWorkflowPopup />}
       {/* Desktop Sidebar */}

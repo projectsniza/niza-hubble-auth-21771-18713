@@ -1,7 +1,7 @@
 import React, { useEffect, useState, useCallback } from 'react';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -41,6 +41,7 @@ export function StaffListLive() {
   const [search, setSearch] = useState('');
   const [markDialog, setMarkDialog] = useState<{ open: boolean; emp?: any }>({ open: false });
   const [reason, setReason] = useState('');
+  const [marking, setMarking] = useState(false);
 
   const isPrivileged = user?.role === 'super_admin' || user?.role === 'hr';
 
@@ -99,8 +100,6 @@ export function StaffListLive() {
         if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
         return query.range(from, to);
       });
-      setAllEmployees(emps);
-
       const seps = await fetchAllPages<any>((from, to) => supabase
         .from('employee_separations')
         .select('id, employee_id, left_on, reason')
@@ -109,6 +108,21 @@ export function StaffListLive() {
       const sepMap: Record<string, { id: string; left_on: string; reason: string | null }> = {};
       seps.forEach((s: any) => { sepMap[s.employee_id] = { id: s.id, left_on: s.left_on, reason: s.reason }; });
       setSeparated(sepMap);
+
+      // People who left are inactive, so the list above does not have them: add them for Edit and Undo.
+      const listed = new Set(emps.map((e: any) => e.id));
+      for (const ids of chunkValues(Object.keys(sepMap).filter(id => !listed.has(id)))) {
+        let query = supabase
+          .from('employees')
+          .select('id, first_name, last_name, branch_id, branch:branches(name), organization_id, status')
+          .in('id', ids)
+          .eq('status', 'inactive');
+        if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
+        const { data: left, error } = await query;
+        if (error) throw error;
+        emps.push(...(left || []));
+      }
+      setAllEmployees(emps);
     } finally {
       setLoading(false);
     }
@@ -123,15 +137,12 @@ export function StaffListLive() {
   const markAsLeft = async () => {
     if (!markDialog.emp) return;
     const emp = markDialog.emp;
-    const { error } = await supabase.from('employee_separations').insert({
-      employee_id: emp.id,
-      branch_id: emp.branch_id,
-      organization_id: emp.organization_id,
-      reason: reason.trim() || null,
-      recorded_by: user?.id,
-    });
+    setMarking(true);
+    // Records the leaving date, makes the employee inactive and blocks their login, all or nothing.
+    const { data, error } = await (supabase.rpc as any)('mark_employee_left', { p_employee_id: emp.id, p_reason: reason.trim() || null });
+    setMarking(false);
     if (error) { toast.error(error.message); return; }
-    toast.success(`${emp.first_name} ${emp.last_name} flagged as left the job`);
+    toast.success(`${emp.first_name} ${emp.last_name} marked as left${data?.login_blocked ? ' and can no longer sign in' : ''}`);
     setMarkDialog({ open: false });
     setReason('');
     load();
@@ -232,6 +243,16 @@ export function StaffListLive() {
                       )}
                       {sep && isPrivileged && (
                         <div className="flex items-center justify-end gap-1">
+                          {e.status !== 'inactive' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              title="Marked as left, but still active and able to sign in"
+                              onClick={() => { setReason(sep.reason || ''); setMarkDialog({ open: true, emp: e }); }}
+                            >
+                              Deactivate &amp; block login
+                            </Button>
+                          )}
                           <EditRecordButton
                             label="Edit leaving details"
                             title={`${e.first_name} ${e.last_name}: leaving details`}
@@ -254,11 +275,12 @@ export function StaffListLive() {
                             size="sm"
                             label="Undo mark as left"
                             title={`Undo "left" for ${e.first_name} ${e.last_name}?`}
-                            description="The leaving record is removed and the person shows as active in this list again."
+                            description="The leaving record is removed. If they were deactivated and blocked from signing in when marked as left, that is undone too."
                             confirmText="Undo"
                             successMessage="Marked as active again"
                             onConfirm={async () => {
-                              await deleteRecord('employee_separations', sep.id);
+                              const { error } = await (supabase.rpc as any)('undo_employee_left', { p_separation_id: sep.id });
+                              if (error) throw error;
                               load();
                             }}
                           >
@@ -283,6 +305,10 @@ export function StaffListLive() {
           {markDialog.emp && (
             <div className="space-y-3 py-2">
               <p className="text-sm">{markDialog.emp.first_name} {markDialog.emp.last_name} — {markDialog.emp.branch?.name}</p>
+              <p className="text-xs text-muted-foreground">
+                They become inactive and can no longer sign in. Enter their last hours first: past timesheets keep
+                everything recorded, but they no longer appear for new hours or in the Monthly Hours tab.
+              </p>
               <div>
                 <Label className="text-xs">Reason (optional)</Label>
                 <Textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} className="mt-1" />
@@ -291,7 +317,7 @@ export function StaffListLive() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setMarkDialog({ open: false })}>Cancel</Button>
-            <Button variant="destructive" onClick={markAsLeft}>Flag as Left</Button>
+            <Button variant="destructive" onClick={markAsLeft} disabled={marking}>{marking ? 'Saving...' : 'Mark as Left'}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

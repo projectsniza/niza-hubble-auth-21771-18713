@@ -20,6 +20,7 @@ export function usePresence(conversationId: string | null) {
           {
             user_id: user.id,
             status,
+            ...(status === 'online' ? {} : { is_typing_in: null }),
             last_seen: new Date().toISOString(),
             updated_at: new Date().toISOString(),
           },
@@ -96,7 +97,9 @@ export function usePresence(conversationId: string | null) {
 
       // Set typing users
       const typing = (presenceData || [])
-        .filter(p => p.is_typing_in === conversationId && p.user_id !== user?.id)
+        // Someone who closed the page while typing must not stay "typing"
+        .filter(p => p.is_typing_in === conversationId && p.user_id !== user?.id
+          && Date.now() - new Date(p.updated_at || 0).getTime() < 60_000)
         .map(p => p.user_id);
 
       setTypingUsers(typing);
