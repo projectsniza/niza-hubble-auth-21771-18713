@@ -49,18 +49,22 @@ export function AbnormalBehaviourReport() {
         const startStr = format(start, 'yyyy-MM-dd');
         const endStr = format(end, 'yyyy-MM-dd');
 
-        let empQ = supabase
-          .from('employees')
-          .select('id, first_name, last_name, branch:branches(name), branch_id')
-          .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
-        if (user?.role === 'manager' && user?.branchId) {
-          empQ = empQ.eq('branch_id', user.branchId);
-        }
-        if (user?.branchIds?.length) empQ = empQ.in('branch_id', user.branchIds);
-        const emps = await fetchAllPages<any>((from, to) => empQ.order('id').range(from, to));
+        // People who have left are included: only days they actually worked are flagged
+        const emps = await fetchAllPages<any>((from, to) => {
+          let empQ = supabase
+            .from('employees')
+            .select('id, first_name, last_name, status, branch:branches(name), branch_id')
+            .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature', 'inactive', 'terminated', 'deleted']);
+          if (user?.role === 'manager' && user?.branchId) {
+            empQ = empQ.eq('branch_id', user.branchId);
+          }
+          if (user?.branchIds?.length) empQ = empQ.in('branch_id', user.branchIds);
+          return empQ.order('id').range(from, to);
+        });
         const empMap: Record<string, { name: string; branch: string }> = {};
         (emps || []).forEach((e: any) => {
-          empMap[e.id] = { name: `${e.first_name} ${e.last_name}`, branch: e.branch?.name || '—' };
+          const left = ['inactive', 'terminated', 'deleted'].includes(e.status);
+          empMap[e.id] = { name: `${e.first_name} ${e.last_name}${left ? ' (left)' : ''}`, branch: e.branch?.name || '—' };
         });
         const ids = (emps || []).map((e: any) => e.id);
         if (cancelled) return;

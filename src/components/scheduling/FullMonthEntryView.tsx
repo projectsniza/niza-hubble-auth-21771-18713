@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '@/contexts/AuthContext';
 import { formatHours } from '@/lib/formatHours';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -60,6 +61,11 @@ interface EmpRow {
 export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, selectedBranch, onJumpToWeek, searchQuery = '', reloadToken = 0, onPrintWeek }: Props) {
   const weeks = useMemo(() => getPayrollWeeks(currentMonth), [currentMonth]);
   const { start: payStart, end: payEnd } = useMemo(() => getPayrollPeriod(currentMonth), [currentMonth]);
+  // Same branches as the single-week table: a store sees its branch, HR with chosen branches sees only those
+  const { user } = useAuth();
+  const scopeKey = user?.role === 'manager' && user.branchId
+    ? user.branchId
+    : user?.role === 'hr' ? (user.branchIds || []).join(',') : '';
   const [loading, setLoading] = useState(true);
   const [byWeek, setByWeek] = useState<Record<string, EmpRow[]>>({});
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -70,6 +76,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
 
   useEffect(() => {
     let cancelled = false;
+    const scope = scopeKey ? scopeKey.split(',') : [];
     (async () => {
       setLoading(true);
       setLoadError(null);
@@ -103,6 +110,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
             .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
           if (filterMode === 'organization' && selectedOrg) empQ = empQ.eq('organization_id', selectedOrg);
           if (filterMode === 'branch' && selectedBranch) empQ = empQ.eq('branch_id', selectedBranch);
+          if (scope.length) empQ = empQ.in('branch_id', scope);
           return empQ.order('id').range(from, to);
         });
         // People who have left since: the weeks they worked stay listed, as in the single-week table
@@ -115,6 +123,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
             .lte('week_start_date', rangeEnd);
           if (filterMode === 'organization' && selectedOrg) query = query.eq('employee.organization_id', selectedOrg);
           if (filterMode === 'branch' && selectedBranch) query = query.eq('employee.branch_id', selectedBranch);
+          if (scope.length) query = query.in('employee.branch_id', scope);
           return query.order('id').range(from, to);
         });
         const tempEntriesRequest = fetchAllPages((from, to) =>
@@ -216,6 +225,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
           const workBranchId = entry.branch_id || temp.branch_id;
           if (filterMode === 'organization' && selectedOrg && temp.organization_id !== selectedOrg) return;
           if (filterMode === 'branch' && selectedBranch && workBranchId !== selectedBranch) return;
+          if (scope.length && !scope.includes(workBranchId)) return;
           const name = `${temp.first_name || ''} ${temp.last_name || ''}`.trim().toUpperCase();
           const identity = `${workBranchId}|${name}|${temp.source_branch_id || ''}|${String(temp.source_name || '').trim().toUpperCase()}`;
           const key = `${identity}|${entry.entry_date}`;
@@ -311,7 +321,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monthKey, filterMode, selectedOrg, selectedBranch, reloadKey, reloadToken]);
+  }, [monthKey, filterMode, selectedOrg, selectedBranch, reloadKey, reloadToken, scopeKey]);
 
 
   if (loading) {

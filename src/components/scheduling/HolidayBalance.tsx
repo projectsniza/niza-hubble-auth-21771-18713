@@ -40,6 +40,7 @@ interface Employee {
   organization_id: string;
   branch_id: string;
   branch?: { name: string };
+  status?: string;
 }
 
 interface PayrollNote {
@@ -71,6 +72,7 @@ export interface EmployeeBalance {
   holidayTotal: number;
 }
 
+const LEFT_STATUSES = ['inactive', 'terminated', 'deleted'];
 const MONTHS = ['April', 'May', 'June', 'July', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar'];
 const DEFAULT_WEEKLY_HOURS = 40;
 const DEFAULT_HOLIDAY_DAYS = 28;
@@ -146,7 +148,9 @@ export function HolidayBalance() {
     ]);
     if (orgsRes.error || branchesRes.error) toast.error('The organization and branch lists could not be loaded. Please refresh the page.', { id: 'branch-list-failed' });
     if (!orgsRes.error) setOrganizations(orgsRes.data || []);
-    if (!branchesRes.error) setBranches(branchesRes.data || []);
+    // HR / custom roles limited to some branches only pick from those
+    const scope = user?.branchIds || [];
+    if (!branchesRes.error) setBranches((branchesRes.data || []).filter(b => scope.length === 0 || scope.includes(b.id)));
   };
 
   const notesSeq = useRef(0);
@@ -184,14 +188,16 @@ export function HolidayBalance() {
     setFailed(false);
     try {
       const employees = await fetchAllPages<any>((from, to) => {
+        // People who have left are kept for the holiday year they worked in (dropped below when they have no hours in it)
         let query = supabase.from('employees')
-          .select('id, first_name, last_name, organization_id, branch_id, branch:branches(name)')
-          .eq('status', 'active');
+          .select('id, first_name, last_name, organization_id, branch_id, status, branch:branches(name)')
+          .in('status', ['active', ...LEFT_STATUSES]);
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
         if (user?.branchIds?.length) query = query.in('branch_id', user.branchIds);
         return query.order('id').range(from, to);
       });
       if (seq !== loadSeq.current) return false; // another year is open now
+      const listedIds = new Set((employees || []).map(e => e.id));
       if (!employees || employees.length === 0) {
         setBalances([]);
         return true;
@@ -214,14 +220,22 @@ export function HolidayBalance() {
 
       // Per-day entries — bucket by entry_date so weeks straddling the 21st
       // (payroll cycle boundary) split correctly between cycles.
-      const tsIds = (timesheets || []).map(t => t.id);
+      // Only sheets of the people listed here
+      const listedSheets = (timesheets || []).filter(t => listedIds.has(t.employee_id));
+      const tsIds = listedSheets.map(t => t.id);
       const tsToEmp = new Map<string, string>();
-      (timesheets || []).forEach(t => tsToEmp.set(t.id, t.employee_id));
+      listedSheets.forEach(t => tsToEmp.set(t.id, t.employee_id));
 
-      // A few requests at a time: a whole year one after another took minutes for All Company
+      // A few requests at a time: a whole year one after another took minutes for All Company.
+      // Only days inside the holiday year that have something on them are read: empty days and days outside the year
+      // add nothing to any month below, and leaving them out roughly halves what is downloaded.
       const entries: any[] = await fetchInBatches(tsIds, slice => fetchAllPages((from, to) => supabase.from('timesheet_entries')
         .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
-        .in('timesheet_id', slice).order('id').range(from, to)));
+        .in('timesheet_id', slice)
+        .gte('entry_date', format(yearStart, 'yyyy-MM-dd'))
+        .lt('entry_date', format(yearEnd, 'yyyy-MM-dd'))
+        .or('shift_start_time.not.is.null,shift_end_time.not.is.null,actual_hours.neq.0,holiday_hours.neq.0,sick_hours.neq.0')
+        .order('id').range(from, to)), 8);
 
       // Same rules as Weekly Timesheets / Monthly Hours (read-only reuse, no change to them):
       //  - worked hours per day come from calculateEntryWorkedHours (shift times minus break,
@@ -248,7 +262,9 @@ export function HolidayBalance() {
         });
       });
 
-      const employeeIds = employees.map(employee => employee.id);
+      // Leavers stay only when they have hours in this holiday year
+      const shown = employees.filter(emp => !LEFT_STATUSES.includes(emp.status) || entriesByEmpDate.has(emp.id));
+      const employeeIds = shown.map(employee => employee.id);
       const [contracts, holidayBalances] = await Promise.all([
         fetchInBatches<string, any>(employeeIds, ids => fetchAllPages((from, to) => supabase.from('employee_contracts')
           .select('employee_id, weekly_contracted_hours, holiday_entitlement_days, contract_type')
@@ -263,7 +279,7 @@ export function HolidayBalance() {
       const carryForwardMap = new Map(holidayBalances?.map(h => [h.employee_id, h.carry_forward_hours || 0]) || []);
 
       const branchGroups: Record<string, Employee[]> = {};
-      employees.forEach(emp => {
+      shown.forEach(emp => {
         const branchName = emp.branch?.name || 'Unassigned';
         if (!branchGroups[branchName]) branchGroups[branchName] = [];
         branchGroups[branchName].push(emp as Employee);

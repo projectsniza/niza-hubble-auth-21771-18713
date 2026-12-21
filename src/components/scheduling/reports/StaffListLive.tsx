@@ -45,6 +45,7 @@ export function StaffListLive() {
   const [marking, setMarking] = useState(false);
 
   const isPrivileged = user?.role === 'super_admin' || user?.role === 'hr';
+  const branchIdsKey = (user?.branchIds || []).join(',');
 
   const [failed, setFailed] = useState(false);
   const loadSeq = useRef(0);
@@ -52,6 +53,8 @@ export function StaffListLive() {
   /** `quiet` = the 30 second refresh: the list stays on screen while it loads, and stays as it is if that fails. */
   const load = useCallback(async (quiet = false) => {
     const seq = ++loadSeq.current;
+    // HR / custom roles limited to some branches see only those (the same as Weekly Timesheets)
+    const scope = branchIdsKey ? branchIdsKey.split(',') : [];
     if (!quiet) { setLoading(true); setFailed(false); }
     try {
       // Currently clocked-in
@@ -62,6 +65,7 @@ export function StaffListLive() {
           .is('clock_out_time', null)
           .order('id');
         if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
+        else if (scope.length) query = query.in('branch_id', scope);
         return query.range(from, to);
       });
 
@@ -103,6 +107,7 @@ export function StaffListLive() {
           .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature'])
           .order('id');
         if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
+        else if (scope.length) query = query.in('branch_id', scope);
         return query.range(from, to);
       });
       const seps = await fetchAllPages<any>((from, to) => supabase
@@ -122,6 +127,7 @@ export function StaffListLive() {
           .in('id', ids)
           .eq('status', 'inactive');
         if (user?.role === 'manager' && user?.branchId) query = query.eq('branch_id', user.branchId);
+        else if (scope.length) query = query.in('branch_id', scope);
         const { data: left, error } = await query;
         if (error) throw error;
         emps.push(...(left || []));
@@ -137,7 +143,7 @@ export function StaffListLive() {
     } finally {
       if (seq === loadSeq.current) setLoading(false);
     }
-  }, [user?.role, user?.branchId]);
+  }, [user?.role, user?.branchId, branchIdsKey]);
 
   useEffect(() => {
     load();

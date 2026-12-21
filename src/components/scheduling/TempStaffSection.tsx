@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
@@ -33,6 +34,7 @@ interface TempEmployee {
   source_branch_id: string | null;
   source_name: string | null;
   source_branch?: { name: string } | null;
+  branch?: { name: string } | null;
 }
 
 interface TempEntry {
@@ -65,9 +67,13 @@ interface Props {
   searchQuery?: string;
   /** Temporary staff or their hours were changed here */
   onChanged?: () => void;
+  /** With no branch picked: the branches in view (empty = every branch this login can see) */
+  branchIds?: string[];
+  /** Whether the payroll month is locked for one branch (used when several branches are listed) */
+  isBranchLocked?: (branchId: string) => boolean;
 }
 
-export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll, searchQuery = '', onChanged }: Props) {
+export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll, searchQuery = '', onChanged, branchIds, isBranchLocked }: Props) {
   const { user } = useAuth();
   const [temps, setTemps] = useState<TempEmployee[]>([]);
   const [entries, setEntries] = useState<TempEntry[]>([]);
@@ -89,19 +95,23 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   const weekStartStr = format(weekStart, 'yyyy-MM-dd');
   const weekEndStr = format(weekDays[weekDays.length - 1], 'yyyy-MM-dd');
 
+  const branchIdsKey = (branchIds || []).join(',');
   const loadWeek = useCallback(async () => {
     const seq = ++loadSeq.current; // a slow answer for another week or branch must not replace this one
     const isCurrent = () => seq === loadSeq.current;
-    if (!branchId) { setTemps([]); setEntries([]); return; }
+    const inView = branchIdsKey ? branchIdsKey.split(',') : [];
 
-    const tempsData = await fetchAllPages<TempEmployee>((from, to) => supabase
-      .from('temporary_employees')
-      .select('*, source_branch:branches!temporary_employees_source_branch_id_fkey(name)')
-      .eq('branch_id', branchId)
-      .lte('start_date', weekEndStr)
-      .or(`end_date.is.null,end_date.gte.${weekStartStr}`)
-      .order('id')
-      .range(from, to));
+    const tempsData = await fetchAllPages<TempEmployee>((from, to) => {
+      let query = supabase
+        .from('temporary_employees')
+        .select('*, source_branch:branches!temporary_employees_source_branch_id_fkey(name), branch:branches!temporary_employees_branch_id_fkey(name)')
+        .lte('start_date', weekEndStr)
+        .or(`end_date.is.null,end_date.gte.${weekStartStr}`);
+      // One branch, or (All Company / organisation view) every branch in view
+      if (branchId) query = query.eq('branch_id', branchId);
+      else if (inView.length > 0) query = query.in('branch_id', inView);
+      return query.order('id').range(from, to);
+    });
 
     const list = tempsData;
 
@@ -129,7 +139,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
       setEntries([]);
     }
     if (isCurrent()) setLoadState('ready');
-  }, [branchId, weekStartStr, weekEndStr]);
+  }, [branchId, branchIdsKey, weekStartStr, weekEndStr]);
 
   const refresh = useCallback(() => {
     const started = loadSeq.current + 1;
@@ -227,11 +237,9 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   };
 
   const endTemp = async (temp: TempEmployee) => {
-    const { error } = await supabase
-      .from('temporary_employees')
-      .update({ end_date: format(new Date(), 'yyyy-MM-dd'), is_active: false })
-      .eq('id', temp.id);
-    if (error) { toast.error(error.message); return; }
+    try {
+      await updateRecord('temporary_employees', temp.id, { end_date: format(new Date(), 'yyyy-MM-dd'), is_active: false });
+    } catch (error) { toast.error(changeErrorMessage(error, 'Could not end the engagement')); return; }
     toast.success(`Ended ${temp.first_name}'s temp engagement`);
     fetchData();
   };
@@ -266,9 +274,8 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
     const sourceName = isOther ? (editForm.source_name.trim() || null) : null;
     if (isOther && !sourceName) { toast.error('Please enter the source name for "Other"'); return; }
 
-    const { error } = await supabase
-      .from('temporary_employees')
-      .update({
+    try {
+      await updateRecord('temporary_employees', editingTemp.id, {
         first_name: editForm.first_name.trim(),
         last_name: editForm.last_name.trim(),
         role: editForm.role.trim() || null,
@@ -276,9 +283,8 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
         end_date: editForm.end_date || null,
         source_branch_id: sourceBranchId,
         source_name: sourceName,
-      })
-      .eq('id', editingTemp.id);
-    if (error) { toast.error(error.message); return; }
+      });
+    } catch (error) { toast.error(changeErrorMessage(error, 'Could not save the changes')); return; }
     toast.success('Temporary employee updated');
     setEditingTemp(null);
     fetchData();
@@ -288,14 +294,14 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   // removed when a temp employee is "deleted" — Super Admin can soft-archive
   // instead so monthly/weekly timesheet history remains intact.
   const deleteTemp = async (temp: TempEmployee) => {
-    const { error } = await supabase
-      .from('temporary_employees')
-      .update({ is_active: false, end_date: format(new Date(), 'yyyy-MM-dd') })
-      .eq('id', temp.id);
-    if (error) { toast.error(`Could not archive: ${error.message}`); return; }
+    try {
+      await updateRecord('temporary_employees', temp.id, { is_active: false, end_date: format(new Date(), 'yyyy-MM-dd') });
+    } catch (error) { toast.error(`Could not archive: ${changeErrorMessage(error, 'not allowed')}`); return; }
     toast.success(`${temp.first_name} archived. Past timesheet entries preserved.`);
     fetchData();
   };
+
+  const lockedFor = (temp: TempEmployee) => isLocked || !!isBranchLocked?.(temp.branch_id);
 
   const computeHours = (start: string | null, end: string | null) => {
     if (!start || !end) return 0;
@@ -307,7 +313,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   };
 
   const saveCell = async (temp: TempEmployee, day: Date, dayOfWeek: string, key: string, opts?: { clear?: boolean }) => {
-    if (isLocked) { toast.error('This payroll period is locked — unlock it in Lock Status before editing.'); return; }
+    if (lockedFor(temp)) { toast.error('This payroll period is locked — unlock it in Lock Status before editing.'); return; }
     const edit = editingCell[key];
     const dateStr = format(day, 'yyyy-MM-dd');
     const inRange = dateStr >= temp.start_date && (!temp.end_date || dateStr <= temp.end_date);
@@ -324,10 +330,16 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
     const hours = computeHours(startTime, endTime);
 
     if (existing?.id) {
-      const { error } = await supabase.from('temporary_timesheet_entries').update({
+      const { data: saved, error } = await supabase.from('temporary_timesheet_entries').update({
         shift_start_time: startTime, shift_end_time: endTime, actual_hours: hours,
-      }).eq('id', existing.id);
+      }).eq('id', existing.id).select('id');
       if (error) { toast.error(`Save failed: ${error.message}`); return; }
+      // A refused change comes back as no rows, not as an error
+      if (!saved || saved.length === 0) {
+        setEditingCell(prev => { const c = { ...prev }; delete c[key]; return c; });
+        toast.error('Not saved: this payroll month is locked for this branch, or you do not have permission to change it.');
+        return;
+      }
     } else {
       const { error } = await supabase.from('temporary_timesheet_entries').insert({
         temporary_employee_id: temp.id,
@@ -372,7 +384,6 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
     return true;
   }, [isDateInPayroll]);
 
-  if (!branchId) return null;
 
   const totalHours = entries
     .filter(e => {
@@ -387,7 +398,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
         <div className="flex items-center justify-between gap-2 flex-wrap">
           <CardTitle className="text-sm font-semibold flex items-center gap-2 text-amber-800 dark:text-amber-300">
             <UserPlus className="h-4 w-4" />
-            TEMPORARY STAFF — WEEK
+            TEMPORARY STAFF — WEEK{!branchId && ' (ALL BRANCHES IN VIEW)'}
             <Badge variant="outline" className="bg-amber-100 text-amber-800 border-amber-300 text-[10px]">
               {temps.length} temp{temps.length === 1 ? '' : 's'}
             </Badge>
@@ -397,7 +408,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
               </Badge>
             )}
           </CardTitle>
-          <Button size="sm" variant="outline" onClick={() => setShowAdd(true)} disabled={isLocked} className="h-7 text-xs">
+          <Button size="sm" variant="outline" onClick={() => setShowAdd(true)} disabled={isLocked || !branchId} title={!branchId ? 'Choose a branch to add temporary staff' : ''} className="h-7 text-xs">
             {isLocked ? <Lock className="h-3 w-3 mr-1" /> : <Plus className="h-3 w-3 mr-1" />}
             Add Temporary Employee
           </Button>
@@ -461,6 +472,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                                 <Building2 className="h-2.5 w-2.5" />{src}
                               </div>
                             )}
+                            {!branchId && temp.branch?.name && <div className="text-[10px] font-semibold text-muted-foreground">at {temp.branch.name}</div>}
                             {temp.role && <div className="text-[10px] text-muted-foreground">{temp.role}</div>}
                             {temp.end_date && <div className="text-[10px] text-muted-foreground">Until {format(parseISO(temp.end_date), 'dd MMM')}</div>}
                           </div>
@@ -473,7 +485,8 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                         const inRange = dateStr >= temp.start_date && (!temp.end_date || dateStr <= temp.end_date);
                         const cellKey = `${temp.id}-${dayIdx}`;
                         const editing = editingCell[cellKey];
-                        const disabled = isLocked || !inPayroll || !inRange;
+                        const locked = lockedFor(temp);
+                        const disabled = locked || !inPayroll || !inRange;
 
                         if (!inPayroll || !inRange) {
                           return (
@@ -519,7 +532,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                                   disabled={disabled}
                                   onClick={() => setEditingCell(p => ({ ...p, [cellKey]: { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' } }))}
                                   className="cursor-pointer hover:bg-amber-100/40 dark:hover:bg-amber-900/30 px-1 py-0.5 rounded w-full disabled:opacity-50 disabled:cursor-not-allowed"
-                                  title={disabled && isLocked ? 'Period is locked' : ''}
+                                  title={disabled && locked ? 'Period is locked' : ''}
                                 >
                                   {entry?.shift_start_time ? formatTime(entry.shift_start_time) : <span className="text-muted-foreground">-</span>}
                                 </button>
@@ -566,7 +579,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                                   disabled={disabled}
                                   onClick={() => setEditingCell(p => ({ ...p, [cellKey]: { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' } }))}
                                   className="cursor-pointer hover:bg-amber-100/40 dark:hover:bg-amber-900/30 px-1 py-0.5 rounded w-full disabled:opacity-50 disabled:cursor-not-allowed"
-                                  title={disabled && isLocked ? 'Period is locked' : ''}
+                                  title={disabled && locked ? 'Period is locked' : ''}
                                 >
                                   {entry?.shift_end_time ? formatTime(entry.shift_end_time) : <span className="text-muted-foreground">-</span>}
                                 </button>

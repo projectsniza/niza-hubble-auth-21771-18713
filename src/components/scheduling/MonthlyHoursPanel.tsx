@@ -22,6 +22,7 @@ const getPayrollPeriod = (m: Date) => ({
 interface Row {
   employee_id: string;
   name: string;
+  left?: boolean;
   branch: string;
   worked: number;
   holiday: number;
@@ -30,6 +31,8 @@ interface Row {
   takenToDate: number;
   accumulated: number;
 }
+
+const LEFT_STATUSES = ['inactive', 'terminated', 'deleted'];
 
 export function MonthlyHoursPanel() {
   const { user } = useAuth();
@@ -55,21 +58,24 @@ export function MonthlyHoursPanel() {
         const startStr = format(start, 'yyyy-MM-dd');
         const endStr = format(end, 'yyyy-MM-dd');
 
-        // Employees scoped by role
-        let empQ = supabase
-          .from('employees')
-          .select('id, first_name, last_name, branch_id, branch:branches(name), user_id')
-          .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
-        if (user?.role === 'manager' && user?.branchId) {
-          empQ = empQ.eq('branch_id', user.branchId);
-        }
-        if (user?.branchIds?.length) {
-          empQ = empQ.in('branch_id', user.branchIds);
-        }
-        if (user?.role === 'employee') {
-          empQ = empQ.eq('user_id', user.id);
-        }
-        const empList = await fetchAllPages((from, to) => empQ.order('id').range(from, to));
+        // Employees scoped by role. People who have left are read too and kept only for months they have hours in.
+        // A new query for every page (one query object reused across pages stacked up its ordering).
+        const empList = await fetchAllPages((from, to) => {
+          let empQ = supabase
+            .from('employees')
+            .select('id, first_name, last_name, branch_id, status, branch:branches(name), user_id')
+            .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature', ...LEFT_STATUSES]);
+          if (user?.role === 'manager' && user?.branchId) {
+            empQ = empQ.eq('branch_id', user.branchId);
+          }
+          if (user?.branchIds?.length) {
+            empQ = empQ.in('branch_id', user.branchIds);
+          }
+          if (user?.role === 'employee') {
+            empQ = empQ.eq('user_id', user.id);
+          }
+          return empQ.order('id').range(from, to);
+        });
         const ids = empList.map(e => e.id);
         if (cancelled) return;
         if (!ids.length) { setRows([]); return; }
@@ -145,7 +151,14 @@ export function MonthlyHoursPanel() {
           totals.holiday += Number(entry.holiday_hours) || 0;
         });
 
-        const built: Row[] = empList.map((e: any) => {
+        const hasLeft = (e: any) => LEFT_STATUSES.includes(e.status);
+        const built: Row[] = empList
+          .filter((e: any) => {
+            if (!hasLeft(e)) return true;
+            const m = entriesByEmp[e.id];
+            return !!m && (m.w !== 0 || m.h !== 0 || m.s !== 0);
+          })
+          .map((e: any) => {
           const m = entriesByEmp[e.id] || { w: 0, h: 0, s: 0 };
           // Holiday accrual - same rule as the Holiday Balance tab / Holiday Working sheet:
           //   earned = (worked hours + holiday hours taken) / 52 weeks * 5.6 weeks
@@ -155,6 +168,7 @@ export function MonthlyHoursPanel() {
           return {
             employee_id: e.id,
             name: `${e.first_name} ${e.last_name}`,
+            left: hasLeft(e),
             branch: e.branch?.name || '—',
             worked: m.w,
             holiday: m.h,
@@ -241,7 +255,10 @@ export function MonthlyHoursPanel() {
                 <TableRow><TableCell colSpan={8} className="text-center text-muted-foreground py-6">No data</TableCell></TableRow>
               ) : filtered.map(r => (
                 <TableRow key={r.employee_id}>
-                  <TableCell className="font-medium">{r.name}</TableCell>
+                  <TableCell className="font-medium">
+                    {r.name}
+                    {r.left && <span className="ml-2 rounded border px-1 text-[10px] font-normal text-muted-foreground">Left</span>}
+                  </TableCell>
                   <TableCell>{r.branch}</TableCell>
                   <TableCell className="text-right">{r.worked.toFixed(1)}</TableCell>
                   <TableCell className="text-right text-amber-700">{r.holiday.toFixed(1)}</TableCell>

@@ -102,7 +102,12 @@ export default function BalancesView({ groupedByBranch, yearStart }: Props) {
                       return (
                         <TableRow key={b.employee.id} className="cursor-pointer" onClick={() => setOpen(b)}>
                           <TableCell>
-                            <div className="font-medium">{b.employee.first_name} {b.employee.last_name}</div>
+                            <div className="font-medium">
+                              {b.employee.first_name} {b.employee.last_name}
+                              {['inactive', 'terminated', 'deleted'].includes(b.employee.status || '') && (
+                                <Badge variant="outline" className="ml-2 text-[10px] py-0">Left</Badge>
+                              )}
+                            </div>
                             <div className="text-xs text-muted-foreground">
                               {b.contract_type === 'Full-Time' ? 'Full-time' : 'Part-time'} · avg {hrs(b.total_worked_with_holiday / b.weeks_worked, 1)} h a week
                             </div>

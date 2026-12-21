@@ -56,6 +56,7 @@ import { snapToHalfHour, HALF_HOUR_TIME_STEP } from '@/lib/timeSnap';
 import { FullMonthEntryView } from './FullMonthEntryView';
 import { chunkValues, fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { PrintScheduleDialog } from './PrintScheduleDialog';
+import { EDITOR_FIELDS, editorSignature, lockMonthOfWeek } from '@/lib/timesheetEditing';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateShiftHours, calculateTemporaryEntryHours, sumDatedTimesheetEntries } from '@/lib/timesheetCalculations';
 import { exportTimesheetWorkbook, includeTemporaryEmployeesInMonthlyExport, type ExcelShiftEntry, type ExcelEmployeeWeek, type ExcelMonthlySection, type ExcelWeekSection } from '@/lib/timesheetExcelExport';
 import { matchesNameSearch } from '@/lib/nameSearch';
@@ -200,6 +201,10 @@ const entryTotal = (entry: Partial<TimesheetEntry> | null | undefined) =>
 // This only decides who is LISTED: no hours or totals are calculated differently.
 const LEFT_STATUSES = ['inactive', 'terminated', 'deleted'];
 const hasLeft = (emp?: { status?: string } | null) => Boolean(emp?.status && LEFT_STATUSES.includes(emp.status));
+
+// Which payroll month locks a week, and what counts as a changed day in the edit panel: see timesheetEditing.ts
+const NOT_SAVED_LOCKED = 'Not saved: this payroll month is locked for this branch, or you do not have permission to change this timesheet.';
+const SHEET_SELECT = '*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))';
 const timesheetHasRecordedTime = (ts: { total_worked_hours?: number; total_holiday_hours?: number; total_sick_hours?: number; total_adjustment_hours?: number; entries?: Partial<TimesheetEntry>[] }) =>
   (Number(ts.total_worked_hours) || 0) !== 0 ||
   (Number(ts.total_holiday_hours) || 0) !== 0 ||
@@ -261,6 +266,8 @@ export function TimesheetView() {
   const [lastMonthAdjustment, setLastMonthAdjustment] = useState<Record<string, number>>({});
   const [inlineEditing, setInlineEditing] = useState<Record<string, Record<string, { start: string; end: string }>>>({});
   const [isMonthLocked, setIsMonthLocked] = useState<boolean>(false);
+  // "branch|month start" of every locked branch for this payroll month and the next (the last week can belong to the next)
+  const [lockedKeys, setLockedKeys] = useState<Set<string>>(() => new Set());
   // Per-branch weekly hour targets (Super Admin configures via the "Hour Targets" tab)
   const [branchTargets, setBranchTargets] = useState<Record<string, { target: number; low: number; high: number }>>({});
   // Per-branch temporary-staff hours for the current week (used in target indicator + summary)
@@ -501,8 +508,14 @@ export function TimesheetView() {
   const weekEnd = currentWeekStart ? endOfWeek(currentWeekStart, { weekStartsOn: 1 }) : new Date();
   const weekDays = currentWeekStart ? eachDayOfInterval({ start: currentWeekStart, end: weekEnd }) : [];
   // What is on screen now. A refresh after a slow save must load this week, not the week that was open when saving began.
-  const onScreen = useRef({ weekStart: currentWeekStart, month: currentMonth });
-  onScreen.current = { weekStart: currentWeekStart, month: currentMonth };
+  // The organisation / branch picked in the filter is loaded from the database, not filtered afterwards, so one branch loads quickly
+  const serverFilter = canViewFilters && filterMode === 'branch' && selectedBranch
+    ? { branchId: selectedBranch, orgId: '' }
+    : canViewFilters && filterMode === 'organization' && selectedOrg
+      ? { branchId: '', orgId: selectedOrg }
+      : { branchId: '', orgId: '' };
+  const onScreen = useRef({ weekStart: currentWeekStart, month: currentMonth, filter: serverFilter });
+  onScreen.current = { weekStart: currentWeekStart, month: currentMonth, filter: serverFilter };
 
   // A new month reloads everything. Moving between weeks of the same month only
   // reloads that week: the month-wide data does not depend on the week, and
@@ -520,6 +533,16 @@ export function TimesheetView() {
       fetchData({ weekOnly: true });
     }
   }, [currentMonth, selectedWeekIndex]);
+
+  // Picking another organisation or branch loads just that part (the first run is the load above)
+  const filterKey = `${serverFilter.branchId}|${serverFilter.orgId}`;
+  const loadedFilterKeyRef = useRef(filterKey);
+  useEffect(() => {
+    if (loadedFilterKeyRef.current === filterKey) return;
+    loadedFilterKeyRef.current = filterKey;
+    setInlineEditing({});
+    fetchData();
+  }, [filterKey]);
 
   // Fetch weekly hour targets (one row per branch) - accessible to all roles via RLS
   useEffect(() => {
@@ -679,24 +702,39 @@ export function TimesheetView() {
   const canBypassLock = user?.role === 'super_admin';
   const editingDisabled = isMonthLocked && !canBypassLock;
 
+  // All locked branches are read, so sheets of a locked branch are read-only in the All Company and organisation views too
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      if (!lockBranchId) { setIsMonthLocked(false); return; }
       const monthStartStr = format(getPayrollPeriod(currentMonth).start, 'yyyy-MM-dd');
+      const nextStartStr = format(getPayrollPeriod(addMonths(currentMonth, 1)).start, 'yyyy-MM-dd');
       const { data, error } = await supabase
         .from('timesheet_month_locks')
-        .select('id')
-        .eq('branch_id', lockBranchId)
-        .eq('month_start', monthStartStr)
-        .maybeSingle();
+        .select('branch_id, month_start')
+        .in('month_start', [monthStartStr, nextStartStr]);
       if (cancelled) return;
       // The database refuses changes to a locked month either way; this only decides what the screen offers
       if (error) toast.error('Could not check whether this month is locked.', { id: 'lock-check-failed' });
-      setIsMonthLocked(!!data);
+      const keys = new Set((data || []).map((row: { branch_id: string; month_start: string }) => `${row.branch_id}|${String(row.month_start).slice(0, 10)}`));
+      setLockedKeys(keys);
+      setIsMonthLocked(!!lockBranchId && keys.has(`${lockBranchId}|${monthStartStr}`));
     })();
     return () => { cancelled = true; };
   }, [lockBranchId, currentMonth, lockVersion]);
+
+  /** True when this sheet's branch and payroll month are locked (Super Admins may still edit). */
+  const sheetLocked = useCallback((ts?: { branch_id?: string | null; week_start_date?: string | null } | null) => {
+    if (canBypassLock) return false;
+    if (editingDisabled) return true;
+    if (!ts?.branch_id || !ts.week_start_date) return false;
+    return lockedKeys.has(`${ts.branch_id}|${lockMonthOfWeek(ts.week_start_date)}`);
+  }, [canBypassLock, editingDisabled, lockedKeys]);
+  /** Same for a branch in the payroll month on screen (temporary staff). */
+  const branchLocked = useCallback((branchId?: string | null) => {
+    if (canBypassLock) return false;
+    if (editingDisabled) return true;
+    return !!branchId && lockedKeys.has(`${branchId}|${format(getPayrollPeriod(currentMonth).start, 'yyyy-MM-dd')}`);
+  }, [canBypassLock, editingDisabled, lockedKeys, currentMonth]);
 
   const fetchOrganizationsAndBranches = async () => {
     const [orgsRes, branchesRes] = await Promise.all([
@@ -714,7 +752,7 @@ export function TimesheetView() {
   const monthLoadSeq = useRef(0);
 
   const fetchData = async (opts?: { weekOnly?: boolean }) => {
-    const { weekStart: currentWeekStart, month: currentMonth } = onScreen.current;
+    const { weekStart: currentWeekStart, month: currentMonth, filter } = onScreen.current;
     let weekDone = false;
     setLoading(true);
     setWeekFailed(false);
@@ -734,8 +772,23 @@ export function TimesheetView() {
           .order('id');
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
         if (user?.role === 'hr' && scopedBranchIds.length > 0) query = query.in('branch_id', scopedBranchIds);
+        if (filter.branchId) query = query.eq('branch_id', filter.branchId);
+        if (filter.orgId) query = query.eq('organization_id', filter.orgId);
         return query.range(from, to);
       });
+
+      // Sheets of the chosen branch, plus sheets of its current staff kept at a branch they moved from
+      const branchStaffIds = filter.branchId ? (employeesData || []).map((e: any) => e.id) : [];
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const applySheetFilter = (query: any): any => {
+        if (filter.branchId) {
+          return branchStaffIds.length > 0 && branchStaffIds.length <= 150
+            ? query.or(`branch_id.eq.${filter.branchId},employee_id.in.(${branchStaffIds.join(',')})`)
+            : query.eq('branch_id', filter.branchId);
+        }
+        if (filter.orgId) return query.eq('organization_id', filter.orgId);
+        return query;
+      };
 
       // A newer week load has started: drop this week's results, but a full load still goes on to the month data
       const weekIsCurrent = () => weekSeq === weekLoadSeq.current;
@@ -746,11 +799,12 @@ export function TimesheetView() {
       const weekTimesheetsData = await fetchAllPages((from, to) => {
         let query = supabase
           .from('timesheets')
-          .select('*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))')
+          .select(SHEET_SELECT)
           .eq('week_start_date', weekStartStr)
           .order('id');
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
         if (user?.role === 'hr' && scopedBranchIds.length > 0) query = query.in('branch_id', scopedBranchIds);
+        query = applySheetFilter(query);
         return query.range(from, to);
       });
 
@@ -800,25 +854,29 @@ export function TimesheetView() {
       const monthTimesheetsRequest = fetchAllPages((from, to) => {
         let query = supabase
           .from('timesheets')
-          .select('*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))')
+          .select(SHEET_SELECT)
           .gte('week_start_date', format(monthRangeStart, 'yyyy-MM-dd'))
           .lte('week_start_date', format(payroll.end, 'yyyy-MM-dd'))
           .order('id');
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
         if (user?.role === 'hr' && scopedBranchIds.length > 0) query = query.in('branch_id', scopedBranchIds);
+        query = applySheetFilter(query);
         return query.range(from, to);
       });
       // Only the ids: the rows themselves come with their timesheets below. Asking for every entry together with
       // its timesheet, employee and branch was the slowest request on this page and the one that timed out.
-      const datedIdsRequest = fetchAllPages<{ id: string; timesheet_id: string }>((from, to) =>
-        supabase
+      // With a branch or organisation picked, only that part's entries are asked for.
+      const datedIdsRequest = fetchAllPages<{ id: string; timesheet_id: string }>((from, to) => {
+        const scoped = filter.branchId || filter.orgId;
+        let query: any = supabase
           .from('timesheet_entries')
-          .select('id, timesheet_id')
+          .select(scoped ? 'id, timesheet_id, sheet:timesheets!inner(branch_id, organization_id)' : 'id, timesheet_id')
           .gte('entry_date', format(payroll.start, 'yyyy-MM-dd'))
-          .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'))
-          .order('id')
-          .range(from, to)
-      );
+          .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'));
+        if (filter.branchId) query = query.eq('sheet.branch_id', filter.branchId);
+        if (filter.orgId) query = query.eq('sheet.organization_id', filter.orgId);
+        return query.order('id').range(from, to);
+      });
       const [monthTimesheetsData, datedIds] = await Promise.all([monthTimesheetsRequest, datedIdsRequest]);
 
       // Fetch entries for ALL month timesheets so partial weeks (week 1 starting
@@ -864,7 +922,7 @@ export function TimesheetView() {
         const [otherSheets, otherEntries] = await Promise.all([
           fetchInBatches(otherSheetIds, ids => fetchAllPages((from, to) => supabase
             .from('timesheets')
-            .select('*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))')
+            .select(SHEET_SELECT)
             .in('id', ids)
             .order('id')
             .range(from, to))),
@@ -917,7 +975,67 @@ export function TimesheetView() {
     }
   };
 
-  const createTimesheetForEmployee = async (employee: Employee) => {
+  // After a save, approval, delete or create: reload only those sheets instead of the whole month for everyone.
+  const refreshSheets = async (ids: string[]) => {
+    const unique = Array.from(new Set(ids.filter(Boolean)));
+    if (unique.length === 0) return;
+    try {
+      const [sheets, sheetEntries] = await Promise.all([
+        fetchInBatches(unique, chunk => fetchAllPages((from, to) => supabase
+          .from('timesheets').select(SHEET_SELECT).in('id', chunk).order('id').range(from, to))),
+        fetchInBatches(unique, chunk => fetchAllPages((from, to) => supabase
+          .from('timesheet_entries').select('*').in('timesheet_id', chunk).order('entry_date').order('id').range(from, to))),
+      ]);
+      const entriesBySheet = new Map<string, any[]>();
+      sheetEntries.forEach((e: any) => {
+        const list = entriesBySheet.get(e.timesheet_id) || [];
+        list.push(e);
+        entriesBySheet.set(e.timesheet_id, list);
+      });
+      const fresh = new Map<string, Timesheet>(sheets.map((s: any) => [s.id, { ...s, entries: entriesBySheet.get(s.id) || [] }]));
+      const { weekStart, month } = onScreen.current;
+      const weekStr = format(weekStart, 'yyyy-MM-dd');
+      const payroll = getPayrollPeriod(month);
+      const monthFrom = format(startOfWeek(payroll.start, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+      const monthTo = format(payroll.end, 'yyyy-MM-dd');
+      // Replace sheets in place (a sheet already listed stays listed), drop deleted ones, add new ones that belong on screen
+      const merge = (prev: Timesheet[], belongs: (s: Timesheet) => boolean) => {
+        const seen = new Set<string>();
+        const next: Timesheet[] = [];
+        prev.forEach(s => {
+          if (!unique.includes(s.id)) { next.push(s); return; }
+          seen.add(s.id);
+          const updated = fresh.get(s.id);
+          if (updated) next.push(updated);
+        });
+        fresh.forEach((s, id) => { if (!seen.has(id) && belongs(s)) next.push(s); });
+        return next;
+      };
+      setTimesheets(prev => merge(prev, s => s.week_start_date === weekStr));
+      setAllMonthTimesheets(prev => merge(prev, s => s.week_start_date >= monthFrom && s.week_start_date <= monthTo));
+    } catch (error) {
+      console.warn('Changed timesheets could not be reloaded on their own, reloading the month:', error);
+      fetchData();
+    }
+  };
+
+  const createTimesheetForEmployee = async (employee: Employee): Promise<string | null> => {
+    // A transferred person may still have an empty sheet for this week at the branch they left: move it instead of
+    // making a second one (the database allows one sheet per person per week).
+    const leftBehind = timesheets.find(t => t.employee_id === employee.id);
+    if (leftBehind) {
+      if (timesheetHasRecordedTime(leftBehind) || leftBehind.branch_id === employee.branch_id) {
+        toast.error(`${employee.first_name} already has a timesheet this week at ${getTimesheetBranchName(leftBehind)}. Edit that one.`);
+        return null;
+      }
+      try {
+        await updateRecord('timesheets', leftBehind.id, { branch_id: employee.branch_id, organization_id: employee.organization_id });
+        return leftBehind.id;
+      } catch (error) {
+        toast.error(changeErrorMessage(error, `${employee.first_name}'s empty timesheet at their old branch could not be moved.`));
+        return null;
+      }
+    }
     try {
       const { data: timesheet, error } = await supabase
         .from('timesheets')
@@ -933,6 +1051,10 @@ export function TimesheetView() {
         .select()
         .single();
 
+      if (error?.code === '23505') {
+        // A sheet this login cannot see, usually at the branch the person moved from
+        throw new Error(`${employee.first_name} already has a timesheet this week at another branch (they may have moved branch). Ask HR or a Super Admin to move it to this branch.`);
+      }
       if (error) throw error;
 
       const entryInserts = weekDays.map((day, idx) => ({
@@ -948,35 +1070,42 @@ export function TimesheetView() {
       }));
 
       const { error: daysError } = await supabase.from('timesheet_entries').insert(entryInserts);
-      if (daysError) throw new Error(`The timesheet for ${employee.first_name} was created without its days. Open it with the pencil button to add them.`);
-      return true;
+      if (daysError) {
+        toast.error(`The timesheet for ${employee.first_name} was created without its days. Open it with the pencil button to add them.`);
+      }
+      return timesheet.id as string;
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to create timesheet';
       toast.error(message);
-      return false;
+      return null;
     }
   };
 
   const [creatingAll, setCreatingAll] = useState(false);
   
   const createAllTimesheets = async () => {
-    const employeesWithoutTimesheet = filteredEmployees.filter(
-      emp => !timesheets.some(t => t.employee_id === emp.id)
-    );
-    if (employeesWithoutTimesheet.length === 0) {
+    // Same list as the button's count: people with no sheet here, including those whose only sheet is an empty one
+    // left at a branch they moved from (that one is moved over instead of creating a duplicate)
+    const toCreate = employeesWithoutTimesheet;
+    if (toCreate.length === 0) {
       toast.info('All employees already have timesheets for this week');
       return;
     }
-    setCreatingAll(true);
-    let count = 0;
-    for (const emp of employeesWithoutTimesheet) {
-      const success = await createTimesheetForEmployee(emp);
-      if (success) count++;
+    if (sheetLocked({ branch_id: lockBranchId, week_start_date: format(currentWeekStart, 'yyyy-MM-dd') })) {
+      toast.error('This payroll period is locked.');
+      return;
     }
-    toast.success(`Created ${count} timesheets`);
+    setCreatingAll(true);
+    const created: string[] = [];
+    for (const emp of toCreate) {
+      const id = await createTimesheetForEmployee(emp);
+      if (id) created.push(id);
+    }
+    if (created.length === toCreate.length) toast.success(`Created ${created.length} timesheets`);
+    else toast.warning(`Created ${created.length} of ${toCreate.length} timesheets. The others are explained above.`);
     setCreatingAll(false);
     setFullViewVersion(v => v + 1);
-    fetchData();
+    await refreshSheets(created);
   };
 
   // The seven days of one sheet. Days that were never created (the connection dropped while the sheet was being
@@ -993,7 +1122,7 @@ export function TimesheetView() {
     };
     const rows = await read();
     const start = parseLocalDate(timesheet.week_start_date);
-    if (editingDisabled || timesheet.status === 'approved' || start.getDay() !== 1) return rows;
+    if (sheetLocked(timesheet) || timesheet.status === 'approved' || start.getDay() !== 1) return rows;
     const present = new Set(rows.map(r => r.entry_date));
     const missing = eachDayOfInterval({ start, end: endOfWeek(start, { weekStartsOn: 1 }) })
       .map((day, idx) => ({
@@ -1014,6 +1143,9 @@ export function TimesheetView() {
     return read();
   };
 
+  // Each day of the open edit panel as it was when the panel opened
+  const editorOriginal = useRef<Map<string, string>>(new Map());
+
   const editorLoadFailed = (error: unknown) => {
     console.error('Timesheet could not be opened:', error);
     toast.error('The timesheet could not be loaded. Check the connection and try again.');
@@ -1030,6 +1162,7 @@ export function TimesheetView() {
       }
       setSelectedTimesheet(timesheet);
       setEntries(rows);
+      editorOriginal.current = new Map(rows.map(r => [r.id as string, editorSignature(r)]));
       setInlineEditing({}); // an open grid edit would be drawn over the saved times
       setShowEditPanel(true);
     });
@@ -1077,6 +1210,7 @@ export function TimesheetView() {
         }
         setSelectedTimesheet(existingTimesheet);
         setEntries(rows);
+        editorOriginal.current = new Map(rows.map(r => [r.id as string, editorSignature(r)]));
         setInlineEditing({});
         setShowEditPanel(true);
       } else {
@@ -1103,6 +1237,7 @@ export function TimesheetView() {
             .select()
             .single();
 
+          if (error?.code === '23505') throw new Error(`${employee.first_name} already has a timesheet for this week at another branch (they may have moved branch). Ask HR or a Super Admin to move it.`);
           if (error) throw error;
 
           const entryInserts = wkDays.map((day, idx) => ({
@@ -1126,8 +1261,9 @@ export function TimesheetView() {
 
           setSelectedTimesheet(newSheet);
           setEntries(newEntries);
+          editorOriginal.current = new Map(newEntries.map(r => [r.id as string, editorSignature(r)]));
           setShowEditPanel(true);
-          fetchData(); // Refresh data
+          void refreshSheets([timesheet.id]);
         } catch (error: unknown) {
           const message = error instanceof Error ? error.message : 'Failed to create timesheet';
           toast.error(message);
@@ -1180,46 +1316,57 @@ export function TimesheetView() {
 
   const saveTimesheet = async () => {
     if (!selectedTimesheet) return;
-    if (editingDisabled) { toast.error('This payroll period is locked.'); return; }
+    if (sheetLocked(selectedTimesheet)) { toast.error('This payroll period is locked.'); return; }
     setSaving(true);
     try {
-      const periodEntries = entries.filter(e => isDateStringInPayrollPeriod(e.entry_date, currentMonth));
-      const totalWorked = periodEntries.reduce((sum, e) => sum + (Number(e.actual_hours) || 0), 0);
-      const totalHoliday = periodEntries.reduce((sum, e) => sum + (Number(e.holiday_hours) || 0), 0);
-      const totalSick = periodEntries.reduce((sum, e) => sum + (Number(e.sick_hours) || 0), 0);
-      const totalAdj = periodEntries.reduce((sum, e) => sum + (Number(e.adjustment_hours) || 0), 0);
-
-      for (const entry of entries) {
-        if (!isDateStringInPayrollPeriod(entry.entry_date, currentMonth)) continue;
-        if (entry.id) {
-          const { error: entryErr } = await supabase.from('timesheet_entries').update({
-            shift_start_time: entry.shift_start_time,
-            shift_end_time: entry.shift_end_time,
-            break_duration_minutes: entry.break_duration_minutes,
-            actual_hours: entry.actual_hours,
-            holiday_hours: entry.holiday_hours,
-            sick_hours: entry.sick_hours,
-            adjustment_hours: entry.adjustment_hours,
-            entry_type: entry.entry_type,
-            notes: entry.notes
-          }).eq('id', entry.id);
-          if (entryErr) throw new Error(`Could not save ${entry.day_of_week || 'entry'}: ${entryErr.message}`);
-        }
+      // Only the days changed in this panel are saved, so a day someone else changed meanwhile (for example in the
+      // grid) is not put back to how it was when the panel opened.
+      const changed = entries.filter(e =>
+        e.id && isDateStringInPayrollPeriod(e.entry_date, currentMonth) &&
+        editorSignature(e) !== editorOriginal.current.get(e.id));
+      if (changed.length === 0) {
+        toast.info('No changes to save');
+        setShowEditPanel(false);
+        return;
       }
 
-      const { error: tsErr } = await supabase.from('timesheets').update({
-        total_worked_hours: totalWorked,
-        total_holiday_hours: totalHoliday,
-        total_sick_hours: totalSick,
-        total_adjustment_hours: totalAdj
-      }).eq('id', selectedTimesheet.id);
-      if (tsErr) throw new Error(`Could not save totals: ${tsErr.message}`);
+      const { data: current, error: readErr } = await supabase
+        .from('timesheet_entries')
+        .select(`id, ${EDITOR_FIELDS.join(', ')}`)
+        .in('id', changed.map(e => e.id as string));
+      if (readErr) throw new Error(`Could not check for other changes: ${readErr.message}`);
+      const currentById = new Map((current || []).map((row: any) => [row.id, row]));
+      const clash = changed.find(e => {
+        const now = currentById.get(e.id);
+        return !now || editorSignature(now) !== editorOriginal.current.get(e.id as string);
+      });
+      if (clash) {
+        toast.error(`Someone else changed ${clash.day_of_week || clash.entry_date} on this timesheet while you had it open, so nothing was saved. Close it and open it again to see their change.`, { duration: 10000 });
+        return;
+      }
 
+      for (const entry of changed) {
+        const { data: saved, error: entryErr } = await supabase.from('timesheet_entries').update({
+          shift_start_time: entry.shift_start_time,
+          shift_end_time: entry.shift_end_time,
+          break_duration_minutes: entry.break_duration_minutes,
+          actual_hours: entry.actual_hours,
+          holiday_hours: entry.holiday_hours,
+          sick_hours: entry.sick_hours,
+          adjustment_hours: entry.adjustment_hours,
+          entry_type: entry.entry_type,
+          notes: entry.notes
+        }).eq('id', entry.id as string).select('id');
+        if (entryErr) throw new Error(`Could not save ${entry.day_of_week || 'entry'}: ${entryErr.message}`);
+        if (!saved || saved.length === 0) throw new Error(NOT_SAVED_LOCKED);
+        editorOriginal.current.set(entry.id as string, editorSignature(entry));
+      }
+      // The week's stored totals are kept by the database from all seven days (the same as a grid edit).
 
       toast.success('Timesheet saved');
       setInlineEditing({});
       setShowEditPanel(false);
-      fetchData();
+      await refreshSheets([selectedTimesheet.id]);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to save timesheet';
       toast.error(message);
@@ -1230,7 +1377,7 @@ export function TimesheetView() {
 
   // Removes one person's whole week. The database removes its daily entries with it.
   const deleteTimesheet = async (ts: Timesheet) => {
-    if (editingDisabled) throw new Error('This payroll period is locked.');
+    if (sheetLocked(ts)) throw new Error('This payroll period is locked.');
     await deleteRecord('timesheets', ts.id);
     if (user) {
       const times = (ts.entries || [])
@@ -1252,11 +1399,11 @@ export function TimesheetView() {
     try {
       await supabase.rpc('calculate_holiday_balance', { p_employee_id: ts.employee_id });
     } catch { /* the balance is recalculated on the next approval */ }
-    fetchData();
+    await refreshSheets([ts.id]);
   };
 
   const approveTimesheet = async (timesheetId: string) => {
-    if (editingDisabled) { toast.error('This payroll period is locked.'); return; }
+    if (editingDisabled || sheetLocked(timesheets.find(t => t.id === timesheetId))) { toast.error('This payroll period is locked.'); return; }
     try {
       await updateRecord('timesheets', timesheetId, {
         status: 'approved',
@@ -1271,7 +1418,7 @@ export function TimesheetView() {
         } catch {}
       }
       toast.success('Timesheet approved');
-      fetchData();
+      await refreshSheets([timesheetId]);
     } catch (error: unknown) {
       const message = changeErrorMessage(error, 'Failed to approve timesheet');
       toast.error(message);
@@ -1342,10 +1489,6 @@ export function TimesheetView() {
   }, [editingDisabled, checkStoreVerification]);
 
   const saveInlineTime = useCallback(async (timesheet: Timesheet, dayOfWeek: string, opts?: { clear?: boolean; keepEditing?: boolean }) => {
-    if (editingDisabled) {
-      toast.error('This payroll period is locked.');
-      return;
-    }
     const edit = inlineEditing[timesheet.id]?.[dayOfWeek];
     const entry = entryForColumn(timesheet, dayOfWeek);
     // Close the edit boxes when nothing can be saved, instead of leaving empty boxes open
@@ -1355,6 +1498,11 @@ export function TimesheetView() {
       delete next[timesheet.id][dayOfWeek];
       return next;
     });
+    if (sheetLocked(timesheet)) {
+      closeEdit();
+      toast.error('This payroll period is locked.');
+      return;
+    }
     if (!entry?.id) {
       closeEdit();
       toast.error(`No ${dayOfWeek} row on this timesheet yet. Use the edit (pencil) button for this person to add it.`);
@@ -1385,13 +1533,19 @@ export function TimesheetView() {
 
     const actualHours = calculateShiftHours(startTime, endTime, entry.break_duration_minutes || 0);
 
-    const { error: inlineErr } = await supabase.from('timesheet_entries').update({
+    const { data: savedRows, error: inlineErr } = await supabase.from('timesheet_entries').update({
       shift_start_time: startTime,
       shift_end_time: endTime,
       actual_hours: actualHours
-    }).eq('id', entry.id);
+    }).eq('id', entry.id).select('id');
     if (inlineErr) {
       toast.error(`Could not save ${dayOfWeek}: ${inlineErr.message}`);
+      return;
+    }
+    // The database answers a refused change with no rows instead of an error: put the saved time back on screen
+    if (!savedRows || savedRows.length === 0) {
+      closeEdit();
+      toast.error(`${dayOfWeek}: ${NOT_SAVED_LOCKED}`, { duration: 8000 });
       return;
     }
 
@@ -1437,7 +1591,7 @@ export function TimesheetView() {
     if (!opts?.keepEditing) closeEdit();
 
     if (opts?.clear) toast.success('Shift cleared');
-  }, [inlineEditing, editingDisabled, currentMonth, entryForColumn]);
+  }, [inlineEditing, sheetLocked, currentMonth, entryForColumn]);
 
   const resetInlineTime = useCallback(async (timesheet: Timesheet, dayOfWeek: string) => {
     // Clear local edit state first (copy the person's map: deleting from the old one changed earlier state)
@@ -1888,8 +2042,18 @@ export function TimesheetView() {
   // Times are only shown after the same passcode check as the table
   const openPrint = (weekIndex: number) => { checkStoreVerification(() => setPrintWeekIndex(weekIndex)); };
 
+  // With no single branch picked, temporary staff of every branch in view are listed (HR: only their branches)
+  const tempBranchesInView = useMemo(() => {
+    if (canViewFilters && filterMode === 'organization' && selectedOrg) {
+      return branches
+        .filter(b => b.organization_id === selectedOrg && (scopedBranchIds.length === 0 || scopedBranchIds.includes(b.id)))
+        .map(b => b.id);
+    }
+    return user?.role === 'hr' ? scopedBranchIds : [];
+  }, [canViewFilters, filterMode, selectedOrg, branches, scopedBranchIds, user?.role]);
+
   const canEditEntryDate = (entryDate: string | null | undefined) =>
-    isDateStringInPayrollPeriod(entryDate, currentMonth) && !editingDisabled;
+    isDateStringInPayrollPeriod(entryDate, currentMonth) && !sheetLocked(selectedTimesheet);
 
   return (
     <div className="space-y-6">
@@ -2325,6 +2489,9 @@ export function TimesheetView() {
                           <TableRow key={ts.id} className={idx % 2 === 0 ? 'bg-background' : 'bg-muted/20'}>
                             <TableCell className="sticky left-0 bg-inherit z-10 font-medium">
                               {ts.employee?.first_name?.toUpperCase()}
+                              {!editingDisabled && sheetLocked(ts) && (
+                                <span title="This branch's payroll month is locked: read-only"><Lock className="inline h-3 w-3 ml-1 text-amber-600" /></span>
+                              )}
                             </TableCell>
                             {DAYS_OF_WEEK.map((day, dayIdx) => {
                               const entry = entryForColumn(ts, day);
@@ -2379,6 +2546,10 @@ export function TimesheetView() {
                                              toast.error('This date is outside the selected 21st-20th payroll period.');
                                              return;
                                            }
+                                           if (sheetLocked(ts)) {
+                                             toast.error('This payroll period is locked for this branch. Contact a Super Admin to unlock.');
+                                             return;
+                                           }
                                            checkStoreVerification(() => {
                                              handleInlineTimeChange(ts.id, day, 'start', entry?.shift_start_time || '', { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' });
                                            });
@@ -2431,6 +2602,10 @@ export function TimesheetView() {
                                              toast.error('This date is outside the selected 21st-20th payroll period.');
                                              return;
                                            }
+                                           if (sheetLocked(ts)) {
+                                             toast.error('This payroll period is locked for this branch. Contact a Super Admin to unlock.');
+                                             return;
+                                           }
                                            checkStoreVerification(() => {
                                              handleInlineTimeChange(ts.id, day, 'end', entry?.shift_end_time || '', { start: entry?.shift_start_time || '', end: entry?.shift_end_time || '' });
                                            });
@@ -2480,7 +2655,7 @@ export function TimesheetView() {
                                   </Button>
                                 )}
                                 {/* A sheet with recorded time is payroll history: only a Super Admin may remove it. */}
-                                {ts.status !== 'approved' && !editingDisabled && (user?.role === 'super_admin' || !timesheetHasRecordedTime(ts)) && (
+                                {ts.status !== 'approved' && !sheetLocked(ts) && (user?.role === 'super_admin' || !timesheetHasRecordedTime(ts)) && (
                                   <ConfirmDeleteButton
                                     className="h-6 w-6"
                                     label="Delete timesheet"
@@ -2532,6 +2707,8 @@ export function TimesheetView() {
           isDateInPayroll={(d) => isDateInPayrollPeriod(d, currentMonth)}
           searchQuery={searchQuery}
           onChanged={() => setTempVersion(v => v + 1)}
+          branchIds={tempBranchesInView}
+          isBranchLocked={branchLocked}
         />
         </>
       ) : (
@@ -2927,7 +3104,7 @@ export function TimesheetView() {
 
           <SheetFooter className="flex gap-2">
             <Button variant="outline" onClick={() => setShowEditPanel(false)}>Cancel</Button>
-            <Button onClick={saveTimesheet} disabled={saving}>
+            <Button onClick={saveTimesheet} disabled={saving || sheetLocked(selectedTimesheet)}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
               Save Changes
             </Button>

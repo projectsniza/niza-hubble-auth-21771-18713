@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { useAuth } from '@/contexts/AuthContext';
 import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -41,6 +42,9 @@ interface ShopRow {
 }
 
 export function ShopTargetHoursReport() {
+  // HR / custom roles limited to some branches see only those (the same as Weekly Timesheets)
+  const { user } = useAuth();
+  const branchIdsKey = (user?.branchIds || []).join(',');
   const [month, setMonth] = useState<Date>(() => {
     const t = new Date();
     return t.getDate() < 21 ? subMonths(t, 1) : t;
@@ -58,25 +62,28 @@ export function ShopTargetHoursReport() {
     (async () => {
       setLoading(true);
       setFailed(false);
+      const scope = branchIdsKey ? branchIdsKey.split(',') : [];
+      const inScope = <Q extends { in: (column: string, values: string[]) => Q }>(query: Q, column: string): Q =>
+        scope.length ? query.in(column, scope) : query;
       try {
         const { start, end } = getPayrollPeriod(month);
         const startStr = format(start, 'yyyy-MM-dd');
         const endStr = format(end, 'yyyy-MM-dd');
         const rangeStart = format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd');
 
-        const branchesRequest = fetchAllPages<any>((from, to) => supabase.from('branches')
-          .select('id, name, organization_id, organization:organizations(name)')
+        const branchesRequest = fetchAllPages<any>((from, to) => inScope(supabase.from('branches')
+          .select('id, name, organization_id, organization:organizations(name)') as any, 'id')
           .order('id').range(from, to));
 
         const targetsRequest = fetchAllPages<any>((from, to) => supabase.from('branch_weekly_hour_targets')
           .select('branch_id, target_hours').order('id').range(from, to));
-        const timesheetsRequest = fetchAllPages<any>((from, to) => supabase.from('timesheets')
-          .select('id, branch_id, week_start_date').gte('week_start_date', rangeStart)
+        const timesheetsRequest = fetchAllPages<any>((from, to) => inScope(supabase.from('timesheets')
+          .select('id, branch_id, week_start_date') as any, 'branch_id').gte('week_start_date', rangeStart)
           .lte('week_start_date', endStr).order('id').range(from, to));
 
         // Optional: temporary staff
-        const tempRequest = fetchAllPages<any>((from, to) => supabase.from('temporary_timesheet_entries')
-          .select('branch_id, entry_date, actual_hours').gte('entry_date', startStr)
+        const tempRequest = fetchAllPages<any>((from, to) => inScope(supabase.from('temporary_timesheet_entries')
+          .select('branch_id, entry_date, actual_hours') as any, 'branch_id').gte('entry_date', startStr)
           .lte('entry_date', endStr).order('id').range(from, to));
 
         const [branches, targets, ts, tempEnts] = await Promise.all([branchesRequest, targetsRequest, timesheetsRequest, tempRequest]);
@@ -141,7 +148,7 @@ export function ShopTargetHoursReport() {
       }
     })();
     return () => { cancelled = true; };
-  }, [month, weeks, attempt]);
+  }, [month, weeks, attempt, branchIdsKey]);
 
   const { start, end } = getPayrollPeriod(month);
 
