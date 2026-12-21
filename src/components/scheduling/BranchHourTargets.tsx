@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -38,13 +39,19 @@ export function BranchHourTargets() {
     if (user?.role === 'super_admin') fetchData();
   }, [user]);
 
-  const fetchData = async () => {
-    setLoading(true);
+  const [failed, setFailed] = useState(false);
+
+  /** `savedBranchId`: refresh after saving one branch, keeping what is typed but not saved for the others. */
+  const fetchData = async (savedBranchId?: string) => {
+    if (!savedBranchId) setLoading(true);
+    setFailed(false);
     try {
       const [branchesRes, targetsRes] = await Promise.all([
         supabase.from('branches').select('id, name, organization_id, organization:organizations(name)').order('name'),
         supabase.from('branch_weekly_hour_targets').select('*'),
       ]);
+      if (branchesRes.error) throw branchesRes.error;
+      if (targetsRes.error) throw targetsRes.error;
 
       const flat: BranchRow[] = (branchesRes.data || []).map((b: any) => ({
         id: b.id,
@@ -65,7 +72,11 @@ export function BranchHourTargets() {
         };
       });
       setTargets(map);
-      setDrafts(initialDrafts);
+      setDrafts(prev => savedBranchId ? { ...prev, [savedBranchId]: initialDrafts[savedBranchId] } : initialDrafts);
+    } catch (error) {
+      // Empty boxes would look like "no target", and saving them would overwrite the real one
+      console.error('Hour targets could not be loaded:', error);
+      setFailed(true);
     } finally {
       setLoading(false);
     }
@@ -132,7 +143,7 @@ export function BranchHourTargets() {
         if (error) throw error;
       }
       toast.success(`Targets saved for ${branch.name}`);
-      fetchData();
+      await fetchData(branch.id);
     } catch (err: any) {
       toast.error(err.message || 'Failed to save targets');
     } finally {
@@ -186,7 +197,9 @@ export function BranchHourTargets() {
           </div>
         </div>
 
-        {loading ? (
+        {failed && !loading ? (
+          <LoadError what="the hour targets" onRetry={() => fetchData()} />
+        ) : loading ? (
           <div className="py-12 text-center text-muted-foreground text-sm">Loading…</div>
         ) : filtered.length === 0 ? (
           <div className="py-12 text-center text-muted-foreground text-sm">No branches found.</div>

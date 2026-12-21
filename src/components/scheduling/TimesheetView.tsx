@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
-import { deleteRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { logActivity } from '@/hooks/useActivityLogs';
 import { formatHours } from '@/lib/formatHours';
 import { useAuth } from '@/contexts/AuthContext';
@@ -43,7 +44,7 @@ import {
   ChevronLeft, ChevronRight, Save, Check, 
   Download, Loader2, Users, Plus, Search, Calendar, Clock,
   FileSpreadsheet, Edit3, CheckCircle2, XCircle, X, Shield,
-  KeyRound, Lock, ShieldCheck, Trash2 } from 'lucide-react';
+  KeyRound, Lock, ShieldCheck, Trash2, Printer } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { format, startOfWeek, endOfWeek, eachDayOfInterval, eachWeekOfInterval, addMonths, subMonths } from 'date-fns';
 import { toast } from 'sonner';
@@ -53,7 +54,8 @@ import { MonthCloseReminder } from './MonthCloseReminder';
 import { TempStaffSection } from './TempStaffSection';
 import { snapToHalfHour, HALF_HOUR_TIME_STEP } from '@/lib/timeSnap';
 import { FullMonthEntryView } from './FullMonthEntryView';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { chunkValues, fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
+import { PrintScheduleDialog } from './PrintScheduleDialog';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateShiftHours, calculateTemporaryEntryHours, sumDatedTimesheetEntries } from '@/lib/timesheetCalculations';
 import { exportTimesheetWorkbook, includeTemporaryEmployeesInMonthlyExport, type ExcelShiftEntry, type ExcelEmployeeWeek, type ExcelMonthlySection, type ExcelWeekSection } from '@/lib/timesheetExcelExport';
 import { matchesNameSearch } from '@/lib/nameSearch';
@@ -221,6 +223,13 @@ export function TimesheetView() {
   const [loading, setLoading] = useState(true);
   // Month-wide data loads after the week is shown; the Monthly tab waits for it
   const [monthLoading, setMonthLoading] = useState(true);
+  const [weekFailed, setWeekFailed] = useState(false);
+  const [monthFailed, setMonthFailed] = useState(false);
+  const [tempMonth, setTempMonth] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [tempVersion, setTempVersion] = useState(0); // goes up when temporary staff or their hours change
+  const [lockVersion, setLockVersion] = useState(0); // goes up when the month is locked or unlocked
+  const [fullViewVersion, setFullViewVersion] = useState(0);
+  const [printWeekIndex, setPrintWeekIndex] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
   const [viewTab, setViewTab] = useState<'weekly' | 'monthly'>('weekly');
   const [entryView, setEntryView] = useState<'full' | 'single'>(() => (localStorage.getItem('scheduling.entryView') as any) || 'full');
@@ -483,12 +492,17 @@ export function TimesheetView() {
   }, []);
 
   const canViewFilters = user?.role === 'super_admin' || user?.role === 'hr';
-  const scopedBranchIds = useMemo(() => user?.branchIds?.length ? user.branchIds : [], [user?.branchIds]);
+  // Keyed on the ids: the login is refreshed in the background with a new list object, which must not reload everything
+  const branchIdsKey = (user?.branchIds || []).join(',');
+  const scopedBranchIds = useMemo(() => branchIdsKey ? branchIdsKey.split(',') : [], [branchIdsKey]);
   
   const monthWeeks = useMemo(() => getPayrollWeeks(currentMonth), [currentMonth]);
   const currentWeekStart = monthWeeks[selectedWeekIndex] || monthWeeks[0];
   const weekEnd = currentWeekStart ? endOfWeek(currentWeekStart, { weekStartsOn: 1 }) : new Date();
   const weekDays = currentWeekStart ? eachDayOfInterval({ start: currentWeekStart, end: weekEnd }) : [];
+  // What is on screen now. A refresh after a slow save must load this week, not the week that was open when saving began.
+  const onScreen = useRef({ weekStart: currentWeekStart, month: currentMonth });
+  onScreen.current = { weekStart: currentWeekStart, month: currentMonth };
 
   // A new month reloads everything. Moving between weeks of the same month only
   // reloads that week: the month-wide data does not depend on the week, and
@@ -510,9 +524,10 @@ export function TimesheetView() {
   // Fetch weekly hour targets (one row per branch) - accessible to all roles via RLS
   useEffect(() => {
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('branch_weekly_hour_targets')
         .select('branch_id, target_hours, low_threshold_hours, high_threshold_hours');
+      if (error) { console.error('Hour targets could not be loaded:', error); return; }
       const map: Record<string, { target: number; low: number; high: number }> = {};
       (data || []).forEach((t: any) => {
         map[t.branch_id] = {
@@ -528,6 +543,8 @@ export function TimesheetView() {
   // Fetch temp-staff actual hours per branch for the currently-viewed week
   useEffect(() => {
     if (!currentWeekStart) return;
+    let cancelled = false;
+    setTempHoursByBranch({});
     (async () => {
       const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
       const data = await fetchAllPages((from, to) => supabase
@@ -550,13 +567,19 @@ export function TimesheetView() {
       bestByEmpDate.forEach(({ branchId, hours }) => {
         if (branchId) map[branchId] = (map[branchId] || 0) + hours;
       });
-      setTempHoursByBranch(map);
-    })();
-  }, [currentWeekStart && format(currentWeekStart, 'yyyy-MM-dd')]);
+      if (!cancelled) setTempHoursByBranch(map);
+    })().catch(error => {
+      console.error('Temporary staff hours could not be loaded:', error);
+      if (!cancelled) toast.error('Temporary staff hours could not be loaded, so the branch totals leave them out.', { id: 'temp-hours-failed' });
+    });
+    return () => { cancelled = true; };
+  }, [currentWeekStart && format(currentWeekStart, 'yyyy-MM-dd'), format(currentMonth, 'yyyy-MM'), tempVersion]);
 
   // Monthly temporary-staff consolidation - sums temp entries strictly within
   // the 21st-20th payroll period, bucketed per (branch -> temp -> week).
   useEffect(() => {
+    let cancelled = false;
+    setTempMonth('loading');
     (async () => {
       try {
         const payroll = getPayrollPeriod(currentMonth);
@@ -574,18 +597,16 @@ export function TimesheetView() {
 
 
         const tempIds = Array.from(new Set((entries || []).map((e: any) => e.temporary_employee_id)));
-        if (tempIds.length === 0) { setMonthlyTempByBranch({}); return; }
+        if (cancelled) return;
+        if (tempIds.length === 0) { setMonthlyTempByBranch({}); setTempMonth('ready'); return; }
 
-        const temps: any[] = [];
-        for (const ids of chunkValues(tempIds)) {
-          const part = await fetchAllPages((from, to) => supabase
+        const temps: any[] = await fetchInBatches(tempIds, ids => fetchAllPages((from, to) => supabase
             .from('temporary_employees')
             .select('id, first_name, last_name, start_date, end_date, branch_id, organization_id, source_name, source_branch_id, branch:branches!temporary_employees_branch_id_fkey(name), source_branch:branches!temporary_employees_source_branch_id_fkey(name)')
             .in('id', ids)
             .order('id')
-            .range(from, to));
-          temps.push(...part);
-        }
+            .range(from, to)));
+        if (cancelled) return;
 
         const tempById: Record<string, any> = {};
         (temps || []).forEach((t: any) => { tempById[t.id] = t; });
@@ -643,11 +664,14 @@ export function TimesheetView() {
           });
         });
         setMonthlyTempByBranch(grouped);
+        setTempMonth('ready');
       } catch (err) {
         console.error('Monthly temp consolidation failed', err);
+        if (!cancelled) setTempMonth('failed');
       }
     })();
-  }, [currentMonth, monthWeeks, canViewFilters, filterMode, selectedOrg, selectedBranch, scopedBranchIds]);
+    return () => { cancelled = true; };
+  }, [currentMonth, monthWeeks, canViewFilters, filterMode, selectedOrg, selectedBranch, scopedBranchIds, tempVersion]);
 
 
   // Determine the branch in scope for the lock check
@@ -660,24 +684,28 @@ export function TimesheetView() {
     (async () => {
       if (!lockBranchId) { setIsMonthLocked(false); return; }
       const monthStartStr = format(getPayrollPeriod(currentMonth).start, 'yyyy-MM-dd');
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('timesheet_month_locks')
         .select('id')
         .eq('branch_id', lockBranchId)
         .eq('month_start', monthStartStr)
         .maybeSingle();
-      if (!cancelled) setIsMonthLocked(!!data);
+      if (cancelled) return;
+      // The database refuses changes to a locked month either way; this only decides what the screen offers
+      if (error) toast.error('Could not check whether this month is locked.', { id: 'lock-check-failed' });
+      setIsMonthLocked(!!data);
     })();
     return () => { cancelled = true; };
-  }, [lockBranchId, currentMonth]);
+  }, [lockBranchId, currentMonth, lockVersion]);
 
   const fetchOrganizationsAndBranches = async () => {
     const [orgsRes, branchesRes] = await Promise.all([
       supabase.from('organizations').select('id, name').order('name'),
       supabase.from('branches').select('id, name, organization_id').order('name')
     ]);
-    setOrganizations(orgsRes.data || []);
-    setBranches(branchesRes.data || []);
+    if (orgsRes.error || branchesRes.error) toast.error('The organization and branch lists could not be loaded. Please refresh the page.', { id: 'branch-list-failed' });
+    if (!orgsRes.error) setOrganizations(orgsRes.data || []);
+    if (!branchesRes.error) setBranches(branchesRes.data || []);
   };
 
   // Each load gets a number; a reply from an older load (e.g. the user clicked
@@ -686,10 +714,13 @@ export function TimesheetView() {
   const monthLoadSeq = useRef(0);
 
   const fetchData = async (opts?: { weekOnly?: boolean }) => {
+    const { weekStart: currentWeekStart, month: currentMonth } = onScreen.current;
+    let weekDone = false;
     setLoading(true);
+    setWeekFailed(false);
     const weekSeq = ++weekLoadSeq.current;
     const monthSeq = opts?.weekOnly ? monthLoadSeq.current : ++monthLoadSeq.current;
-    if (!opts?.weekOnly) setMonthLoading(true);
+    if (!opts?.weekOnly) { setMonthLoading(true); setMonthFailed(false); }
     try {
       const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
       const payroll = getPayrollPeriod(currentMonth);
@@ -747,6 +778,7 @@ export function TimesheetView() {
         ...ts,
         entries: weekEntriesByTs.get(ts.id) || [],
       }));
+      weekDone = true;
       if (weekIsCurrent()) {
         setTimesheets(timesheetsWithEntries);
         // The week is ready: show it now, the month-wide data below can follow.
@@ -765,7 +797,7 @@ export function TimesheetView() {
 
 
 
-      const monthTimesheetsData = await fetchAllPages((from, to) => {
+      const monthTimesheetsRequest = fetchAllPages((from, to) => {
         let query = supabase
           .from('timesheets')
           .select('*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))')
@@ -776,6 +808,18 @@ export function TimesheetView() {
         if (user?.role === 'hr' && scopedBranchIds.length > 0) query = query.in('branch_id', scopedBranchIds);
         return query.range(from, to);
       });
+      // Only the ids: the rows themselves come with their timesheets below. Asking for every entry together with
+      // its timesheet, employee and branch was the slowest request on this page and the one that timed out.
+      const datedIdsRequest = fetchAllPages<{ id: string; timesheet_id: string }>((from, to) =>
+        supabase
+          .from('timesheet_entries')
+          .select('id, timesheet_id')
+          .gte('entry_date', format(payroll.start, 'yyyy-MM-dd'))
+          .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'))
+          .order('id')
+          .range(from, to)
+      );
+      const [monthTimesheetsData, datedIds] = await Promise.all([monthTimesheetsRequest, datedIdsRequest]);
 
       // Fetch entries for ALL month timesheets so partial weeks (week 1 starting
       // before 21st, week 6 extending past 20th) can be summed by date.
@@ -800,8 +844,8 @@ export function TimesheetView() {
       };
 
       if (monthTsIds.length) {
-        // Batches in parallel; Promise.all keeps batch order, so entries are added in the same order as before
-        const monthEntryBatches = await Promise.all(chunkValues(monthTsIds).map(idChunk =>
+        // Batches in parallel; they come back in order, so entries are added in the same order as before
+        const monthEntries = await fetchInBatches(monthTsIds, idChunk =>
           fetchAllPages((from, to) =>
             supabase
               .from('timesheet_entries')
@@ -810,27 +854,37 @@ export function TimesheetView() {
               .order('id')
               .range(from, to)
           )
-        ));
-        monthEntryBatches.forEach(allEntries => allEntries.forEach((e: any) => {
-          addEntryToMonthTimesheet(e.timesheet_id, e);
-        }));
+        );
+        monthEntries.forEach((e: any) => addEntryToMonthTimesheet(e.timesheet_id, e));
       }
 
-      const datedEntries = await fetchAllPages((from, to) =>
-        (supabase as any)
-          .from('timesheet_entries')
-          .select('*, timesheet:timesheets(*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name)))')
-          .gte('entry_date', format(payroll.start, 'yyyy-MM-dd'))
-          .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'))
-          .order('id')
-          .range(from, to)
-      );
-
-      datedEntries.forEach((row: any) => {
-        const { timesheet, ...entry } = row;
-        if (!timesheet?.id) return;
-        addEntryToMonthTimesheet(timesheet.id, entry, timesheet);
-      });
+      // Entries dated in this month whose timesheet is not in the list above
+      const otherSheetIds = Array.from(new Set(datedIds.map(e => e.timesheet_id).filter(id => id && !monthTsMap.has(id))));
+      if (otherSheetIds.length) {
+        const [otherSheets, otherEntries] = await Promise.all([
+          fetchInBatches(otherSheetIds, ids => fetchAllPages((from, to) => supabase
+            .from('timesheets')
+            .select('*, branch:branches(name), employee:employees(id, status, first_name, last_name, organization_id, branch_id, branch:branches(name))')
+            .in('id', ids)
+            .order('id')
+            .range(from, to))),
+          fetchInBatches(otherSheetIds, ids => fetchAllPages((from, to) => supabase
+            .from('timesheet_entries')
+            .select('*')
+            .in('timesheet_id', ids)
+            .gte('entry_date', format(payroll.start, 'yyyy-MM-dd'))
+            .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'))
+            .order('id')
+            .range(from, to))),
+        ]);
+        const sheetById = new Map(otherSheets.map((sheet: any) => [sheet.id, sheet]));
+        // Same order as the list of dated entries
+        otherEntries.sort((a: any, b: any) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+        otherEntries.forEach((entry: any) => {
+          const sheet = sheetById.get(entry.timesheet_id);
+          if (sheet) addEntryToMonthTimesheet(entry.timesheet_id, entry, sheet);
+        });
+      }
 
 
       const monthTsWithEntries = Array.from(monthTsMap.values()).map((t: any) => ({
@@ -848,7 +902,15 @@ export function TimesheetView() {
 
     } catch (error) {
       console.error('Error fetching data:', error);
-      if (weekSeq === weekLoadSeq.current) toast.error('Failed to fetch timesheet data');
+      // Say so in the table itself: the rows of the previous week must not stay on screen under this week's dates
+      if (!weekDone && weekSeq === weekLoadSeq.current) {
+        setTimesheets([]);
+        setWeekFailed(true);
+      }
+      if (!opts?.weekOnly && monthSeq === monthLoadSeq.current) {
+        setAllMonthTimesheets([]);
+        setMonthFailed(true);
+      }
     } finally {
       if (weekSeq === weekLoadSeq.current) setLoading(false);
       if (!opts?.weekOnly && monthSeq === monthLoadSeq.current) setMonthLoading(false);
@@ -885,7 +947,8 @@ export function TimesheetView() {
         break_duration_minutes: 0
       }));
 
-      await supabase.from('timesheet_entries').insert(entryInserts);
+      const { error: daysError } = await supabase.from('timesheet_entries').insert(entryInserts);
+      if (daysError) throw new Error(`The timesheet for ${employee.first_name} was created without its days. Open it with the pencil button to add them.`);
       return true;
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to create timesheet';
@@ -912,19 +975,61 @@ export function TimesheetView() {
     }
     toast.success(`Created ${count} timesheets`);
     setCreatingAll(false);
+    setFullViewVersion(v => v + 1);
     fetchData();
   };
 
-  const openTimesheetEditor = async (timesheet: Timesheet) => {
-    checkStore2FA(async () => {
-      const { data: entriesData } = await supabase
+  // The seven days of one sheet. Days that were never created (the connection dropped while the sheet was being
+  // made) are added empty, otherwise those days could not be filled in at all.
+  const loadEditorEntries = async (timesheet: Timesheet): Promise<TimesheetEntry[]> => {
+    const read = async () => {
+      const { data, error } = await supabase
         .from('timesheet_entries')
         .select('*')
         .eq('timesheet_id', timesheet.id)
         .order('entry_date');
+      if (error) throw error;
+      return (data || []) as TimesheetEntry[];
+    };
+    const rows = await read();
+    const start = parseLocalDate(timesheet.week_start_date);
+    if (editingDisabled || timesheet.status === 'approved' || start.getDay() !== 1) return rows;
+    const present = new Set(rows.map(r => r.entry_date));
+    const missing = eachDayOfInterval({ start, end: endOfWeek(start, { weekStartsOn: 1 }) })
+      .map((day, idx) => ({
+        timesheet_id: timesheet.id,
+        entry_date: format(day, 'yyyy-MM-dd'),
+        day_of_week: DAYS_OF_WEEK[idx],
+        entry_type: 'work',
+        actual_hours: 0,
+        holiday_hours: 0,
+        sick_hours: 0,
+        adjustment_hours: 0,
+        break_duration_minutes: 0
+      }))
+      .filter(day => !present.has(day.entry_date));
+    if (missing.length === 0) return rows;
+    const { error } = await supabase.from('timesheet_entries').insert(missing);
+    if (error) { console.warn('Missing days could not be added:', error); return rows; }
+    return read();
+  };
 
+  const editorLoadFailed = (error: unknown) => {
+    console.error('Timesheet could not be opened:', error);
+    toast.error('The timesheet could not be loaded. Check the connection and try again.');
+  };
+
+  const openTimesheetEditor = async (timesheet: Timesheet) => {
+    checkStore2FA(async () => {
+      let rows: TimesheetEntry[];
+      try {
+        rows = await loadEditorEntries(timesheet);
+      } catch (error) {
+        editorLoadFailed(error);
+        return;
+      }
       setSelectedTimesheet(timesheet);
-      setEntries(entriesData || []);
+      setEntries(rows);
       setInlineEditing({}); // an open grid edit would be drawn over the saved times
       setShowEditPanel(true);
     });
@@ -963,14 +1068,15 @@ export function TimesheetView() {
 
       if (existingTimesheet) {
         // Open existing timesheet
-        const { data: entriesData } = await supabase
-          .from('timesheet_entries')
-          .select('*')
-          .eq('timesheet_id', existingTimesheet.id)
-          .order('entry_date');
-
+        let rows: TimesheetEntry[];
+        try {
+          rows = await loadEditorEntries(existingTimesheet);
+        } catch (error) {
+          editorLoadFailed(error);
+          return;
+        }
         setSelectedTimesheet(existingTimesheet);
-        setEntries(entriesData || []);
+        setEntries(rows);
         setInlineEditing({});
         setShowEditPanel(true);
       } else {
@@ -1011,17 +1117,15 @@ export function TimesheetView() {
             break_duration_minutes: 0
           }));
 
-          await supabase.from('timesheet_entries').insert(entryInserts);
+          // If this fails, loading the sheet below adds the days
+          const { error: daysError } = await supabase.from('timesheet_entries').insert(entryInserts);
+          if (daysError) console.warn('Timesheet days could not be created:', daysError);
 
-          // Fetch and open the new timesheet
-          const { data: newEntriesData } = await supabase
-            .from('timesheet_entries')
-            .select('*')
-            .eq('timesheet_id', timesheet.id)
-            .order('entry_date');
+          const newSheet = { ...timesheet, employee } as Timesheet;
+          const newEntries = await loadEditorEntries(newSheet);
 
-          setSelectedTimesheet({ ...timesheet, employee });
-          setEntries(newEntriesData || []);
+          setSelectedTimesheet(newSheet);
+          setEntries(newEntries);
           setShowEditPanel(true);
           fetchData(); // Refresh data
         } catch (error: unknown) {
@@ -1154,11 +1258,11 @@ export function TimesheetView() {
   const approveTimesheet = async (timesheetId: string) => {
     if (editingDisabled) { toast.error('This payroll period is locked.'); return; }
     try {
-      await supabase.from('timesheets').update({
+      await updateRecord('timesheets', timesheetId, {
         status: 'approved',
         approved_at: new Date().toISOString(),
         approved_by: user?.id
-      }).eq('id', timesheetId);
+      });
 
       const timesheet = timesheets.find(t => t.id === timesheetId);
       if (timesheet) {
@@ -1169,7 +1273,7 @@ export function TimesheetView() {
       toast.success('Timesheet approved');
       fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to approve timesheet';
+      const message = changeErrorMessage(error, 'Failed to approve timesheet');
       toast.error(message);
     }
   };
@@ -1306,12 +1410,11 @@ export function TimesheetView() {
       .eq('id', timesheet.id)
       .maybeSingle();
 
-    const totalWorked = Number(refreshed?.total_worked_hours) || 0;
-
     // Optimistically update local timesheets state - no full refetch (prevents refresh that interrupts editing)
     const patchTs = (ts: Timesheet): Timesheet => ({
       ...ts,
-      total_worked_hours: totalWorked,
+      // The time is saved. If only reading the new totals failed, keep the shown ones instead of 0.
+      total_worked_hours: Number(refreshed?.total_worked_hours ?? ts.total_worked_hours) || 0,
       total_holiday_hours: Number(refreshed?.total_holiday_hours ?? ts.total_holiday_hours) || 0,
       total_sick_hours: Number(refreshed?.total_sick_hours ?? ts.total_sick_hours) || 0,
       total_adjustment_hours: Number(refreshed?.total_adjustment_hours ?? ts.total_adjustment_hours) || 0,
@@ -1558,6 +1661,15 @@ export function TimesheetView() {
       toast.error('Only Super Admin, Admin, and HR can export timesheets.');
       return;
     }
+    // The file is built from the month on screen: never export it half loaded
+    if (monthFailed || tempMonth === 'failed') {
+      toast.error('The month could not be loaded completely, so it cannot be exported. Open the Monthly tab and press Retry.');
+      return;
+    }
+    if (monthLoading || tempMonth === 'loading') {
+      toast.info('The month is still loading. Try the export again in a few seconds.');
+      return;
+    }
     try {
       const payroll = getPayrollPeriod(currentMonth);
       const firstWeek = monthWeeks[0];
@@ -1773,6 +1885,9 @@ export function TimesheetView() {
     }
   };
 
+  // Times are only shown after the same passcode check as the table
+  const openPrint = (weekIndex: number) => { checkStoreVerification(() => setPrintWeekIndex(weekIndex)); };
+
   const canEditEntryDate = (entryDate: string | null | undefined) =>
     isDateStringInPayrollPeriod(entryDate, currentMonth) && !editingDisabled;
 
@@ -1832,6 +1947,17 @@ export function TimesheetView() {
                 </Select>
               )}
               
+              {viewTab === 'weekly' && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="shadow-sm"
+                  onClick={() => openPrint(entryView === 'single' ? selectedWeekIndex : getCurrentPayrollWeekIndex(monthWeeks))}
+                >
+                  <Printer className="h-4 w-4 mr-2" />Print Schedule
+                </Button>
+              )}
+
               {canExport && (
                 <Button variant="outline" size="sm" onClick={exportToExcel} className="shadow-sm">
                   <Download className="h-4 w-4 mr-2" />Export
@@ -1843,13 +1969,26 @@ export function TimesheetView() {
                 branchId={user?.role === 'manager' ? user?.branchId || null : (selectedBranch || null)}
                 organizationId={user?.role === 'manager' ? user?.organizationId : selectedOrg || null}
                 monthStart={getPayrollPeriod(currentMonth).start}
+                onChanged={() => setLockVersion(v => v + 1)}
               />
             </div>
           </div>
         </CardContent>
       </Card>
 
-      <MonthCloseReminder branchId={lockBranchId} />
+      <MonthCloseReminder key={lockVersion} branchId={lockBranchId} />
+
+      {printWeekIndex !== null && (
+        <PrintScheduleDialog
+          onClose={() => setPrintWeekIndex(null)}
+          weeks={monthWeeks}
+          initialWeekIndex={printWeekIndex}
+          initialBranchId={user?.role === 'manager' ? user?.branchId || '' : selectedBranch}
+          branches={user?.role === 'manager' && user?.branchId
+            ? []
+            : branches.filter(b => scopedBranchIds.length === 0 || scopedBranchIds.includes(b.id))}
+        />
+      )}
 
       {canViewFilters && (
         <OrgBranchFilter 
@@ -2058,7 +2197,7 @@ export function TimesheetView() {
             className="pl-10 bg-background shadow-sm" 
           />
         </div>
-        {viewTab === 'weekly' && employeesWithoutTimesheet.length > 0 && (
+        {viewTab === 'weekly' && !loading && !weekFailed && employeesWithoutTimesheet.length > 0 && (
           <Button onClick={() => checkStoreVerification(createAllTimesheets)} disabled={creatingAll} className="shadow-sm">
             {creatingAll ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Plus className="h-4 w-4 mr-2" />}
             {creatingAll ? 'Creating...' : `Create All (${employeesWithoutTimesheet.length})`}
@@ -2066,18 +2205,28 @@ export function TimesheetView() {
         )}
       </div>
 
-      {loading || (viewTab === 'monthly' && monthLoading) ? (
-        <div className="flex items-center justify-center h-40">
-          <NizaLoaderInline />
-        </div>
-      ) : viewTab === 'weekly' && entryView === 'full' ? (
+      {viewTab === 'weekly' && entryView === 'full' ? (
+        /* Loads its own data, so it does not wait for the single-week table */
         <FullMonthEntryView
+          reloadToken={fullViewVersion}
+          onPrintWeek={openPrint}
           currentMonth={currentMonth}
           filterMode={filterMode}
           selectedOrg={selectedOrg}
           selectedBranch={selectedBranch}
           searchQuery={searchQuery}
           onJumpToWeek={(wi) => { setEntryView('single'); setSelectedWeekIndex(wi); }}
+        />
+      ) : (viewTab === 'weekly' ? loading : monthLoading || tempMonth === 'loading') ? (
+        <div className="flex items-center justify-center h-40">
+          <NizaLoaderInline />
+        </div>
+      ) : viewTab === 'weekly' && weekFailed ? (
+        <LoadError what="this week's timesheets" onRetry={() => fetchData({ weekOnly: !monthFailed })} />
+      ) : viewTab === 'monthly' && (monthFailed || tempMonth === 'failed') ? (
+        <LoadError
+          what="this month's timesheets"
+          onRetry={() => { if (monthFailed) fetchData(); if (tempMonth === 'failed') setTempVersion(v => v + 1); }}
         />
       ) : viewTab === 'weekly' ? (
         <>
@@ -2382,6 +2531,7 @@ export function TimesheetView() {
           isLocked={editingDisabled}
           isDateInPayroll={(d) => isDateInPayrollPeriod(d, currentMonth)}
           searchQuery={searchQuery}
+          onChanged={() => setTempVersion(v => v + 1)}
         />
         </>
       ) : (

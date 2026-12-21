@@ -36,18 +36,22 @@ export function MonthCloseReminder({ branchId }: Props) {
 
   useEffect(() => {
     if (!eligible || !branchId || !inReminderWindow) return;
+    let cancelled = false;
+    setIsLocked(null);
     (async () => {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('timesheet_month_locks')
         .select('id')
         .eq('branch_id', branchId)
         .eq('month_start', format(periodStart, 'yyyy-MM-dd'))
         .maybeSingle();
-      setIsLocked(!!data);
+      if (error) console.error('Month lock could not be checked:', error);
+      if (!cancelled && !error) setIsLocked(!!data);
     })();
+    return () => { cancelled = true; };
   }, [branchId, eligible, inReminderWindow, periodStart.getTime()]);
 
-  if (!eligible || !branchId || !inReminderWindow || isLocked) return null;
+  if (!eligible || !branchId || !inReminderWindow || isLocked !== false) return null; // unknown is not "overdue"
 
   const isFinalWarning = day === 22;
   const isOverdue = day === 21 || day === 22;

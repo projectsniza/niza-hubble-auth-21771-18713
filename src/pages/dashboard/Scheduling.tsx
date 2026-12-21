@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { useAuth } from '@/contexts/AuthContext';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { TimesheetView } from '@/components/scheduling/TimesheetView';
@@ -35,21 +36,26 @@ export default function Scheduling() {
   const [activeTab, setActiveTab] = useState('timesheets');
   const [employeeShifts, setEmployeeShifts] = useState<Shift[]>([]);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     if (user?.role === 'employee') {
       fetchEmployeeShifts();
     }
-  }, [user]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, user?.role]);
 
   const fetchEmployeeShifts = async () => {
     setLoading(true);
+    setFailed(false);
     try {
-      let { data: empRecord } = await supabase
+      const first = await supabase
         .from('employees')
         .select('id')
         .eq('user_id', user?.id)
         .maybeSingle();
+      if (first.error) throw first.error;
+      let empRecord = first.data;
 
       if (!empRecord) {
         // Attempt to auto-link the employee record (server-side) then retry
@@ -59,6 +65,7 @@ export default function Scheduling() {
           .select('id')
           .eq('user_id', user?.id)
           .maybeSingle();
+        if (retry.error) throw retry.error;
         empRecord = retry.data || null;
       }
 
@@ -70,13 +77,15 @@ export default function Scheduling() {
       const today = getTodayLocal();
 
       // Primary source: rota_shifts (when using rota scheduling)
-      const { data: rotaShifts } = await supabase
+      const { data: rotaShifts, error: rotaError } = await supabase
         .from('rota_shifts')
         .select('id, shift_date, start_time, end_time, status, rota:rotas(name)')
         .eq('employee_id', empRecord.id)
         .gte('shift_date', today)
         .order('shift_date', { ascending: true })
         .limit(20);
+
+      if (rotaError) throw rotaError;
 
       if (rotaShifts && rotaShifts.length > 0) {
         setEmployeeShifts(rotaShifts as any);
@@ -123,6 +132,7 @@ export default function Scheduling() {
       setEmployeeShifts(mapped);
     } catch (error) {
       console.error('Error fetching shifts:', error);
+      setFailed(true); // "No shifts" would tell someone they are not working
     } finally {
       setLoading(false);
     }
@@ -145,6 +155,8 @@ export default function Scheduling() {
           <div className="flex items-center justify-center h-64">
             <NizaLoaderInline />
           </div>
+        ) : failed ? (
+          <LoadError what="your shifts" onRetry={fetchEmployeeShifts} />
         ) : (
           <div className="space-y-6">
             <Card className="p-4 md:p-6">

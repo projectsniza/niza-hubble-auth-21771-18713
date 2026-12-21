@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
@@ -14,6 +14,8 @@ interface TimesheetMonthLockProps {
   branchId: string | null;
   organizationId?: string | null;
   monthStart: Date;
+  /** The month was locked or unlocked here */
+  onChanged?: () => void;
 }
 
 interface LockRecord {
@@ -26,12 +28,14 @@ interface LockRecord {
   locker_name?: string;
 }
 
-export function TimesheetMonthLock({ branchId, organizationId, monthStart }: TimesheetMonthLockProps) {
+export function TimesheetMonthLock({ branchId, organizationId, monthStart, onChanged }: TimesheetMonthLockProps) {
   const { user } = useAuth();
   const [lockRecord, setLockRecord] = useState<LockRecord | null>(null);
   const [showLockDialog, setShowLockDialog] = useState(false);
   const [lockMessage, setLockMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [checked, setChecked] = useState(false); // false until we know whether the month is locked
+  const checkSeq = useRef(0);
 
   const [step, setStep] = useState<'form' | 'preview'>('form');
 
@@ -48,18 +52,26 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart }: Tim
   const payrollMonthLabel = format(monthEndDate, 'MMMM yyyy').toUpperCase();
 
   useEffect(() => {
+    setLockRecord(null);
+    setChecked(false);
     if (!branchId) return;
     fetchLock();
   }, [branchId, monthStartStr]);
 
   const fetchLock = async () => {
     if (!branchId) return;
-    const { data } = await supabase
+    const seq = ++checkSeq.current;
+    const { data, error } = await supabase
       .from('timesheet_month_locks')
       .select('*')
       .eq('branch_id', branchId)
       .eq('month_start', monthStartStr)
       .maybeSingle();
+    if (seq !== checkSeq.current) return; // another branch or month is open now
+    if (error) {
+      console.error('Month lock could not be checked:', error);
+      return;
+    }
 
     if (data) {
       // Fetch locker name
@@ -67,11 +79,13 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart }: Tim
         .from('profiles')
         .select('name')
         .eq('id', data.locked_by)
-        .single();
+        .maybeSingle();
+      if (seq !== checkSeq.current) return;
       setLockRecord({ ...data, locker_name: profile?.name || 'Unknown' });
     } else {
       setLockRecord(null);
     }
+    setChecked(true);
   };
 
   const handleLock = async () => {
@@ -95,6 +109,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart }: Tim
       setLockMessage('');
       setStep('form');
       fetchLock();
+      onChanged?.();
     } catch (err: any) {
       toast.error(err.message || 'Failed to lock');
     } finally {
@@ -124,6 +139,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart }: Tim
       if (error) throw error;
       toast.success('Monthly schedule unlocked');
       setLockRecord(null);
+      onChanged?.();
     } catch (err: any) {
       toast.error(err.message || 'Failed to unlock');
     } finally {
@@ -131,7 +147,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart }: Tim
     }
   };
 
-  if (!branchId) return null;
+  if (!branchId || !checked) return null;
 
   return (
     <>

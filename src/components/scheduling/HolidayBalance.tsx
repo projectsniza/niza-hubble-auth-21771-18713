@@ -1,4 +1,6 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { currentHolidayYearStart, holidayYearOptions } from '@/lib/holidayYear';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
@@ -22,7 +24,7 @@ import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { format, parseISO, addMonths, startOfMonth, endOfMonth, subMonths } from 'date-fns';
 import { toast } from 'sonner';
 import { OrgBranchFilter } from '@/components/filters/OrgBranchFilter';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { calculateEntryWorkedHours } from '@/lib/timesheetCalculations';
 import { buildReportWorkbook, buildTrackerWorkbook, downloadWorkbook, reportFileName, trackerFileName } from '@/lib/holidayExport';
 import HolidayKpis from './holiday/HolidayKpis';
@@ -142,26 +144,44 @@ export function HolidayBalance() {
       supabase.from('organizations').select('id, name').order('name'),
       supabase.from('branches').select('id, name, organization_id').order('name')
     ]);
-    setOrganizations(orgsRes.data || []);
-    setBranches(branchesRes.data || []);
+    if (orgsRes.error || branchesRes.error) toast.error('The organization and branch lists could not be loaded. Please refresh the page.', { id: 'branch-list-failed' });
+    if (!orgsRes.error) setOrganizations(orgsRes.data || []);
+    if (!branchesRes.error) setBranches(branchesRes.data || []);
   };
 
+  const notesSeq = useRef(0);
+  const [notesReady, setNotesReady] = useState(false);
   const fetchPayrollNotes = async () => {
     const monthDate = format(startOfMonth(currentRefMonth), 'yyyy-MM-dd');
-    const { data } = await supabase
-      .from('employee_payroll_notes')
-      .select('*')
-      .eq('month_date', monthDate);
-
-    const notesMap: Record<string, PayrollNote> = {};
-    data?.forEach(note => {
-      notesMap[note.employee_id] = note;
-    });
-    setPayrollNotes(notesMap);
+    const seq = ++notesSeq.current;
+    setNotesReady(false);
+    try {
+      const data = await fetchAllPages<any>((from, to) => supabase
+        .from('employee_payroll_notes')
+        .select('*')
+        .eq('month_date', monthDate)
+        .order('id').range(from, to));
+      if (seq !== notesSeq.current) return; // another month is open now
+      const notesMap: Record<string, PayrollNote> = {};
+      data.forEach(note => {
+        notesMap[note.employee_id] = note;
+      });
+      setPayrollNotes(notesMap);
+      setNotesReady(true);
+    } catch (error) {
+      console.error('Payroll notes could not be loaded:', error);
+      if (seq !== notesSeq.current) return;
+      setPayrollNotes({});
+      toast.error('The payroll notes could not be loaded. Change the month or refresh to try again.', { id: 'payroll-notes-failed' });
+    }
   };
 
-  const fetchData = async () => {
+  const loadSeq = useRef(0);
+  const [failed, setFailed] = useState(false);
+  const fetchData = async (): Promise<boolean> => {
+    const seq = ++loadSeq.current;
     setLoading(true);
+    setFailed(false);
     try {
       const employees = await fetchAllPages<any>((from, to) => {
         let query = supabase.from('employees')
@@ -171,10 +191,10 @@ export function HolidayBalance() {
         if (user?.branchIds?.length) query = query.in('branch_id', user.branchIds);
         return query.order('id').range(from, to);
       });
+      if (seq !== loadSeq.current) return false; // another year is open now
       if (!employees || employees.length === 0) {
         setBalances([]);
-        setLoading(false);
-        return;
+        return true;
       }
 
       const yearStart = parseISO(selectedYear);
@@ -198,14 +218,10 @@ export function HolidayBalance() {
       const tsToEmp = new Map<string, string>();
       (timesheets || []).forEach(t => tsToEmp.set(t.id, t.employee_id));
 
-      let entries: any[] = [];
-      if (tsIds.length) {
-        for (const slice of chunkValues(tsIds)) {
-          entries = entries.concat(await fetchAllPages((from, to) => supabase.from('timesheet_entries')
-            .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
-            .in('timesheet_id', slice).order('id').range(from, to)) as any);
-        }
-      }
+      // A few requests at a time: a whole year one after another took minutes for All Company
+      const entries: any[] = await fetchInBatches(tsIds, slice => fetchAllPages((from, to) => supabase.from('timesheet_entries')
+        .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
+        .in('timesheet_id', slice).order('id').range(from, to)));
 
       // Same rules as Weekly Timesheets / Monthly Hours (read-only reuse, no change to them):
       //  - worked hours per day come from calculateEntryWorkedHours (shift times minus break,
@@ -233,16 +249,15 @@ export function HolidayBalance() {
       });
 
       const employeeIds = employees.map(employee => employee.id);
-      const contracts: any[] = [];
-      const holidayBalances: any[] = [];
-      for (const employeeIdChunk of chunkValues(employeeIds)) {
-        contracts.push(...await fetchAllPages((from, to) => supabase.from('employee_contracts')
+      const [contracts, holidayBalances] = await Promise.all([
+        fetchInBatches<string, any>(employeeIds, ids => fetchAllPages((from, to) => supabase.from('employee_contracts')
           .select('employee_id, weekly_contracted_hours, holiday_entitlement_days, contract_type')
-          .in('employee_id', employeeIdChunk).is('effective_to', null).order('id').range(from, to)));
-        holidayBalances.push(...await fetchAllPages((from, to) => supabase.from('holiday_balances')
-          .select('employee_id, carry_forward_hours').in('employee_id', employeeIdChunk)
-          .order('id').range(from, to)));
-      }
+          .in('employee_id', ids).is('effective_to', null).order('id').range(from, to))),
+        fetchInBatches<string, any>(employeeIds, ids => fetchAllPages((from, to) => supabase.from('holiday_balances')
+          .select('employee_id, carry_forward_hours').in('employee_id', ids)
+          .order('id').range(from, to))),
+      ]);
+      if (seq !== loadSeq.current) return false;
 
       const contractMap = new Map(contracts?.map(c => [c.employee_id, c]) || []);
       const carryForwardMap = new Map(holidayBalances?.map(h => [h.employee_id, h.carry_forward_hours || 0]) || []);
@@ -318,22 +333,30 @@ export function HolidayBalance() {
       });
 
       setBalances(calculatedBalances);
+      return true;
     } catch (error) {
       console.error('Error fetching data:', error);
-      toast.error('Failed to fetch holiday data');
+      if (seq === loadSeq.current) {
+        setBalances([]); // the figures of another year must not stay under this one
+        setFailed(true);
+      }
+      return false;
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
   const recalculateAll = async () => {
     setRecalculating(true);
-    await fetchData();
-    toast.success('All balances recalculated');
+    if (await fetchData()) toast.success('All balances recalculated');
     setRecalculating(false);
   };
 
   const openEditPanel = (balance: EmployeeBalance) => {
+    if (!notesReady) {
+      toast.info('The payroll notes are still loading. Try again in a moment.');
+      return;
+    }
     setEditingEmployee(balance);
     const note = payrollNotes[balance.employee.id];
     setEditAnnum(note?.annum_per_hour || '');
@@ -349,25 +372,26 @@ export function HolidayBalance() {
       const existingNote = payrollNotes[editingEmployee.employee.id];
 
       if (existingNote?.id) {
-        await supabase.from('employee_payroll_notes').update({
+        await updateRecord('employee_payroll_notes', existingNote.id, {
           annum_per_hour: editAnnum || null,
           notes: editNotes || null
-        }).eq('id', existingNote.id);
+        });
       } else {
-        await supabase.from('employee_payroll_notes').insert({
+        const { error } = await supabase.from('employee_payroll_notes').insert({
           employee_id: editingEmployee.employee.id,
           month_date: monthDate,
           annum_per_hour: editAnnum || null,
           notes: editNotes || null,
           created_by: user?.id
         });
+        if (error) throw error;
       }
 
       toast.success('Saved successfully');
       setShowEditPanel(false);
       fetchPayrollNotes();
     } catch (error) {
-      toast.error('Failed to save');
+      toast.error(changeErrorMessage(error, 'Failed to save'));
     } finally {
       setSaving(false);
     }
@@ -635,7 +659,9 @@ export function HolidayBalance() {
         </div>
       </div>
 
-      {loading ? (
+      {failed && !loading ? (
+        <LoadError what="the holiday balances" onRetry={fetchData} />
+      ) : loading ? (
         <div className="flex h-40 items-center justify-center"><NizaLoaderInline /></div>
       ) : view === 'balances' ? (
         <BalancesView groupedByBranch={groupedByBranch} yearStart={selectedYear} />

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
@@ -7,7 +8,7 @@ import { ChevronLeft, ChevronRight, Download, FileSpreadsheet } from 'lucide-rea
 import { addMonths, addWeeks, eachDayOfInterval, endOfWeek, format, startOfWeek, subMonths } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { toast } from 'sonner';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 
 const getPayrollPeriod = (m: Date) => ({
   start: new Date(m.getFullYear(), m.getMonth(), 21),
@@ -49,56 +50,71 @@ export function ShopTargetHoursReport() {
 
   const weeks = useMemo(() => getPayrollWeeks(month), [month]);
 
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       setLoading(true);
+      setFailed(false);
       try {
         const { start, end } = getPayrollPeriod(month);
         const startStr = format(start, 'yyyy-MM-dd');
         const endStr = format(end, 'yyyy-MM-dd');
         const rangeStart = format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd');
 
-        const branches = await fetchAllPages<any>((from, to) => supabase.from('branches')
+        const branchesRequest = fetchAllPages<any>((from, to) => supabase.from('branches')
           .select('id, name, organization_id, organization:organizations(name)')
           .order('id').range(from, to));
 
-        const targets = await fetchAllPages<any>((from, to) => supabase.from('branch_weekly_hour_targets')
+        const targetsRequest = fetchAllPages<any>((from, to) => supabase.from('branch_weekly_hour_targets')
           .select('branch_id, target_hours').order('id').range(from, to));
-        const targetMap: Record<string, number> = {};
-        (targets || []).forEach((t: any) => { targetMap[t.branch_id] = Number(t.target_hours) || 0; });
-
-        const ts = await fetchAllPages<any>((from, to) => supabase.from('timesheets')
+        const timesheetsRequest = fetchAllPages<any>((from, to) => supabase.from('timesheets')
           .select('id, branch_id, week_start_date').gte('week_start_date', rangeStart)
           .lte('week_start_date', endStr).order('id').range(from, to));
+
+        // Optional: temporary staff
+        const tempRequest = fetchAllPages<any>((from, to) => supabase.from('temporary_timesheet_entries')
+          .select('branch_id, entry_date, actual_hours').gte('entry_date', startStr)
+          .lte('entry_date', endStr).order('id').range(from, to));
+
+        const [branches, targets, ts, tempEnts] = await Promise.all([branchesRequest, targetsRequest, timesheetsRequest, tempRequest]);
+        if (cancelled) return;
+        const targetMap: Record<string, number> = {};
+        (targets || []).forEach((t: any) => { targetMap[t.branch_id] = Number(t.target_hours) || 0; });
         const tsIds = ts.map(t => t.id);
         const tsMeta: Record<string, { branch_id: string }> = {};
         (ts || []).forEach(t => { tsMeta[t.id] = { branch_id: t.branch_id }; });
 
-        let entries: any[] = [];
-        if (tsIds.length) {
-          for (const idChunk of chunkValues(tsIds)) entries.push(...await fetchAllPages((from, to) => supabase
-            .from('timesheet_entries').select('timesheet_id, entry_date, actual_hours')
-            .in('timesheet_id', idChunk).gte('entry_date', startStr).lte('entry_date', endStr)
-            .order('id').range(from, to)));
-        }
+        const entries: any[] = await fetchInBatches(tsIds, idChunk => fetchAllPages((from, to) => supabase
+          .from('timesheet_entries').select('timesheet_id, entry_date, actual_hours')
+          .in('timesheet_id', idChunk).gte('entry_date', startStr).lte('entry_date', endStr)
+          .order('id').range(from, to)));
 
-        // Optional: temporary staff
-        const tempEnts = await fetchAllPages<any>((from, to) => supabase.from('temporary_timesheet_entries')
-          .select('branch_id, entry_date, actual_hours').gte('entry_date', startStr)
-          .lte('entry_date', endStr).order('id').range(from, to));
+        // Sort the rows by branch once. Going through every row again for every branch froze the page.
+        const byBranch = (rows: any[], branchOf: (row: any) => string | undefined) => {
+          const map = new Map<string, any[]>();
+          rows.forEach(row => {
+            const id = branchOf(row);
+            if (!id) return;
+            const list = map.get(id);
+            if (list) list.push(row); else map.set(id, [row]);
+          });
+          return map;
+        };
+        const entriesByBranch = byBranch(entries, e => tsMeta[e.timesheet_id]?.branch_id);
+        const tempByBranch = byBranch(tempEnts, e => e.branch_id);
 
         const built: ShopRow[] = (branches || []).map((b: any) => {
           const weekly = weeks.map(() => 0);
-          entries.forEach((e: any) => {
-            const meta = tsMeta[e.timesheet_id];
-            if (!meta || meta.branch_id !== b.id) return;
+          (entriesByBranch.get(b.id) || []).forEach((e: any) => {
             const [year, monthNumber, day] = String(e.entry_date).split('-').map(Number);
             const d = new Date(year, monthNumber - 1, day);
             const wi = weeks.findIndex(w => d >= w.start && d <= w.end);
             if (wi >= 0) weekly[wi] += Number(e.actual_hours) || 0;
           });
-          (tempEnts || []).forEach((e: any) => {
-            if (e.branch_id !== b.id) return;
+          (tempByBranch.get(b.id) || []).forEach((e: any) => {
             const [year, monthNumber, day] = String(e.entry_date).split('-').map(Number);
             const d = new Date(year, monthNumber - 1, day);
             const wi = weeks.findIndex(w => d >= w.start && d <= w.end);
@@ -116,12 +132,16 @@ export function ShopTargetHoursReport() {
         const filtered = built.filter(r => r.weeklyTarget > 0 || r.weekly.some(v => v > 0));
         // Group by org
         filtered.sort((a, b) => a.orgName.localeCompare(b.orgName) || a.branchName.localeCompare(b.branchName));
-        setRows(filtered);
+        if (!cancelled) setRows(filtered);
+      } catch (error) {
+        console.error('Shop target hours could not be loaded:', error);
+        if (!cancelled) { setRows([]); setFailed(true); }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [month, weeks]);
+    return () => { cancelled = true; };
+  }, [month, weeks, attempt]);
 
   const { start, end } = getPayrollPeriod(month);
 
@@ -204,7 +224,9 @@ export function ShopTargetHoursReport() {
         </div>
       </CardHeader>
       <CardContent className="p-0 overflow-x-auto">
-        {loading ? (
+        {failed && !loading ? (
+          <LoadError what="this report" onRetry={() => setAttempt(a => a + 1)} />
+        ) : loading ? (
           <div className="flex items-center justify-center h-32"><NizaLoaderInline /></div>
         ) : (
           <Table className="text-xs min-w-[1000px]">

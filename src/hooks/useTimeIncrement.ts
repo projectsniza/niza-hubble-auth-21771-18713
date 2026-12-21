@@ -14,17 +14,19 @@ async function loadOnce() {
   if (inflight) return inflight;
   inflight = (async () => {
     try {
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('rota_settings')
         .select('time_increment_minutes')
         .limit(1)
         .maybeSingle();
+      if (error) throw error;
       const mins = (data as any)?.time_increment_minutes;
       if (mins) setGlobalTimeIncrement(mins);
+      loaded = true;
     } catch (e) {
       console.warn('useTimeIncrement: failed to load', e);
     } finally {
-      loaded = true;
+      inflight = null; // after a failure the next screen tries again
     }
   })();
   return inflight;

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -16,7 +17,7 @@ import { format, parseISO } from 'date-fns';
 import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 import { snapToHalfHour, isHalfHourAligned, HALF_HOUR_TIME_STEP } from '@/lib/timeSnap';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { matchesNameSearch } from '@/lib/nameSearch';
 
 interface TempEmployee {
@@ -31,6 +32,7 @@ interface TempEmployee {
   organization_id: string;
   source_branch_id: string | null;
   source_name: string | null;
+  source_branch?: { name: string } | null;
 }
 
 interface TempEntry {
@@ -61,12 +63,16 @@ interface Props {
   isLocked: boolean;
   isDateInPayroll: (d: Date) => boolean;
   searchQuery?: string;
+  /** Temporary staff or their hours were changed here */
+  onChanged?: () => void;
 }
 
-export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll, searchQuery = '' }: Props) {
+export function TempStaffSection({ branchId, organizationId, weekStart, weekDays, isLocked, isDateInPayroll, searchQuery = '', onChanged }: Props) {
   const { user } = useAuth();
   const [temps, setTemps] = useState<TempEmployee[]>([]);
   const [entries, setEntries] = useState<TempEntry[]>([]);
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const loadSeq = useRef(0);
   const [branches, setBranches] = useState<BranchOption[]>([]);
   const [showAdd, setShowAdd] = useState(false);
   const [newTemp, setNewTemp] = useState({
@@ -83,12 +89,14 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   const weekStartStr = format(weekStart, 'yyyy-MM-dd');
   const weekEndStr = format(weekDays[weekDays.length - 1], 'yyyy-MM-dd');
 
-  const fetchData = useCallback(async () => {
+  const loadWeek = useCallback(async () => {
+    const seq = ++loadSeq.current; // a slow answer for another week or branch must not replace this one
+    const isCurrent = () => seq === loadSeq.current;
     if (!branchId) { setTemps([]); setEntries([]); return; }
 
     const tempsData = await fetchAllPages<TempEmployee>((from, to) => supabase
       .from('temporary_employees')
-      .select('*')
+      .select('*, source_branch:branches!temporary_employees_source_branch_id_fkey(name)')
       .eq('branch_id', branchId)
       .lte('start_date', weekEndStr)
       .or(`end_date.is.null,end_date.gte.${weekStartStr}`)
@@ -96,20 +104,16 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
       .range(from, to));
 
     const list = tempsData;
-    setTemps(list);
 
     if (list.length > 0) {
-      const entriesData: TempEntry[] = [];
-      for (const ids of chunkValues(list.map(t => t.id))) {
-        const part = await fetchAllPages<TempEntry>((from, to) => supabase
-          .from('temporary_timesheet_entries')
-          .select('*')
-          .in('temporary_employee_id', ids)
-          .eq('week_start_date', weekStartStr)
-          .order('id')
-          .range(from, to));
-        entriesData.push(...part);
-      }
+      const entriesData = await fetchInBatches(list.map(t => t.id), ids => fetchAllPages<TempEntry>((from, to) => supabase
+        .from('temporary_timesheet_entries')
+        .select('*')
+        .in('temporary_employee_id', ids)
+        .eq('week_start_date', weekStartStr)
+        .order('id')
+        .range(from, to)));
+      if (!isCurrent()) return;
       const bestByEmpDate = new Map<string, TempEntry>();
       entriesData.forEach(entry => {
         const key = `${entry.temporary_employee_id}|${entry.entry_date}`;
@@ -118,11 +122,25 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
           bestByEmpDate.set(key, entry);
         }
       });
+      setTemps(list);
       setEntries(Array.from(bestByEmpDate.values()));
-    } else {
+    } else if (isCurrent()) {
+      setTemps([]);
       setEntries([]);
     }
+    if (isCurrent()) setLoadState('ready');
   }, [branchId, weekStartStr, weekEndStr]);
+
+  const refresh = useCallback(() => {
+    const started = loadSeq.current + 1;
+    return loadWeek().catch(error => {
+      console.error('Temporary staff could not be loaded:', error);
+      if (started === loadSeq.current) setLoadState('failed');
+    });
+  }, [loadWeek]);
+
+  // After a change made here
+  const fetchData = () => { void refresh(); onChanged?.(); };
 
   // Fetch branches for the source-branch dropdown
   const fetchBranches = useCallback(async () => {
@@ -130,11 +148,15 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
       let query = supabase.from('branches').select('id, name').order('name');
       if (organizationId) query = query.eq('organization_id', organizationId);
       return query.order('id').range(from, to);
+    }).catch(error => {
+      console.error('Branches could not be loaded:', error);
+      toast.error('The branch list could not be loaded. Close this window and open it again.');
+      return null;
     });
-    setBranches(data);
+    if (data) setBranches(data);
   }, [organizationId]);
 
-  useEffect(() => { fetchData(); }, [fetchData]);
+  useEffect(() => { setLoadState('loading'); void refresh(); }, [refresh]);
   useEffect(() => {
     if (showAdd) {
       fetchBranches();
@@ -332,6 +354,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   };
 
   const sourceLabel = (t: TempEmployee) => {
+    if (t.source_branch?.name) return `from ${t.source_branch.name}`;
     if (t.source_branch_id && branchNameById[t.source_branch_id]) return `from ${branchNameById[t.source_branch_id]}`;
     if (t.source_name) return `from ${t.source_name}`;
     return null;
@@ -381,7 +404,11 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
         </div>
       </CardHeader>
       <CardContent className="p-0">
-        {temps.length === 0 ? (
+        {loadState === 'failed' ? (
+          <LoadError what="the temporary staff" onRetry={() => { setLoadState('loading'); void refresh(); }} />
+        ) : loadState === 'loading' ? (
+          <div className="p-6 text-center text-sm text-muted-foreground">Loading temporary staff...</div>
+        ) : temps.length === 0 ? (
           <div className="p-6 text-center text-sm text-muted-foreground">
             No temporary employees this week. Use “Add Temporary Employee” to add ad-hoc staff.
           </div>

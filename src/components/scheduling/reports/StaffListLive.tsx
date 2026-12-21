@@ -1,4 +1,5 @@
-import React, { useEffect, useState, useCallback } from 'react';
+import React, { useEffect, useState, useCallback, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
 import EditRecordButton from '@/components/shared/EditRecordButton';
 import { updateRecord } from '@/lib/recordChanges';
@@ -45,8 +46,13 @@ export function StaffListLive() {
 
   const isPrivileged = user?.role === 'super_admin' || user?.role === 'hr';
 
-  const load = useCallback(async () => {
-    setLoading(true);
+  const [failed, setFailed] = useState(false);
+  const loadSeq = useRef(0);
+
+  /** `quiet` = the 30 second refresh: the list stays on screen while it loads, and stays as it is if that fails. */
+  const load = useCallback(async (quiet = false) => {
+    const seq = ++loadSeq.current;
+    if (!quiet) { setLoading(true); setFailed(false); }
     try {
       // Currently clocked-in
       const cis = await fetchAllPages<any>((from, to) => {
@@ -61,7 +67,7 @@ export function StaffListLive() {
 
       // Resolve names from profiles
       const userIds = Array.from(new Set((cis || []).map(c => c.user_id)));
-      let profilesByUser: Record<string, string> = {};
+      const profilesByUser: Record<string, string> = {};
       if (userIds.length) {
         for (const ids of chunkValues(userIds)) {
           const profs = await fetchAllPages<any>((from, to) => supabase
@@ -88,7 +94,6 @@ export function StaffListLive() {
           branch: c.branch?.name || 'Unassigned',
         });
       });
-      setGroups(Object.values(byBranch).sort((a, b) => a.branch.localeCompare(b.branch)));
 
       // All employees + separations
       const emps = await fetchAllPages<any>((from, to) => {
@@ -107,7 +112,6 @@ export function StaffListLive() {
         .range(from, to));
       const sepMap: Record<string, { id: string; left_on: string; reason: string | null }> = {};
       seps.forEach((s: any) => { sepMap[s.employee_id] = { id: s.id, left_on: s.left_on, reason: s.reason }; });
-      setSeparated(sepMap);
 
       // People who left are inactive, so the list above does not have them: add them for Edit and Undo.
       const listed = new Set(emps.map((e: any) => e.id));
@@ -122,15 +126,22 @@ export function StaffListLive() {
         if (error) throw error;
         emps.push(...(left || []));
       }
+      if (seq !== loadSeq.current) return;
+      setGroups(Object.values(byBranch).sort((a, b) => a.branch.localeCompare(b.branch)));
+      setSeparated(sepMap);
       setAllEmployees(emps);
+      setFailed(false);
+    } catch (error) {
+      console.error('Staff list could not be loaded:', error);
+      if (!quiet && seq === loadSeq.current) setFailed(true);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   }, [user?.role, user?.branchId]);
 
   useEffect(() => {
     load();
-    const t = setInterval(load, 30000);
+    const t = setInterval(() => { if (!document.hidden) load(true); }, 30000);
     return () => clearInterval(t);
   }, [load]);
 
@@ -165,13 +176,15 @@ export function StaffListLive() {
               Live Staff in Store
               <Badge variant="outline" className="text-[10px]">auto-refresh 30s</Badge>
             </CardTitle>
-            <Button size="sm" variant="outline" onClick={load}>
+            <Button size="sm" variant="outline" onClick={() => load()}>
               <RefreshCw className="h-3.5 w-3.5 mr-1" /> Refresh
             </Button>
           </div>
         </CardHeader>
         <CardContent className="p-4">
-          {loading ? (
+          {failed && !loading ? (
+            <LoadError what="the staff list" onRetry={() => load()} />
+          ) : loading ? (
             <div className="flex items-center justify-center h-24"><NizaLoaderInline /></div>
           ) : groups.length === 0 ? (
             <p className="text-center text-muted-foreground text-sm py-6">No staff currently clocked in</p>

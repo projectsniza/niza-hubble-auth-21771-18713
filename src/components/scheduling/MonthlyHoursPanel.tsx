@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -8,7 +9,7 @@ import { Input } from '@/components/ui/input';
 import { ChevronLeft, ChevronRight, CalendarDays, Search } from 'lucide-react';
 import { addMonths, format, startOfWeek, subMonths } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { calculateEntryWorkedHours } from '@/lib/timesheetCalculations';
 import { matchesNameSearch } from '@/lib/nameSearch';
 
@@ -40,9 +41,15 @@ export function MonthlyHoursPanel() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
 
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const branchIdsKey = (user?.branchIds || []).join(',');
+
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       setLoading(true);
+      setFailed(false);
       try {
         const { start, end } = getPayrollPeriod(month);
         const startStr = format(start, 'yyyy-MM-dd');
@@ -64,24 +71,21 @@ export function MonthlyHoursPanel() {
         }
         const empList = await fetchAllPages((from, to) => empQ.order('id').range(from, to));
         const ids = empList.map(e => e.id);
-        if (!ids.length) { setRows([]); setLoading(false); return; }
+        if (cancelled) return;
+        if (!ids.length) { setRows([]); return; }
 
         // Include the Monday containing payroll start so all dated entries can be matched.
-        const ts: any[] = [];
-        for (const idChunk of chunkValues(ids)) {
-          ts.push(...await fetchAllPages((from, to) => supabase.from('timesheets')
-            .select('id, employee_id').in('employee_id', idChunk)
-            .gte('week_start_date', format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd'))
-            .lte('week_start_date', endStr).order('id').range(from, to)));
-        }
+        const ts: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase.from('timesheets')
+          .select('id, employee_id').in('employee_id', idChunk)
+          .gte('week_start_date', format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd'))
+          .lte('week_start_date', endStr).order('id').range(from, to)));
         const tsIds = ts.map(t => t.id);
         const tsByEmp: Record<string, string[]> = {};
         (ts || []).forEach(t => { (tsByEmp[t.employee_id] ||= []).push(t.id); });
 
         let entriesByEmp: Record<string, { w: number; h: number; s: number }> = {};
         if (tsIds.length) {
-          const ents: any[] = [];
-          for (const tsChunk of chunkValues(tsIds)) ents.push(...await fetchAllPages((from, to) => supabase
+          const ents: any[] = await fetchInBatches(tsIds, tsChunk => fetchAllPages((from, to) => supabase
             .from('timesheet_entries').select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
             .in('timesheet_id', tsChunk).gte('entry_date', startStr).lte('entry_date', endStr)
             .order('id').range(from, to)));
@@ -110,8 +114,8 @@ export function MonthlyHoursPanel() {
         const hyStart = end < yearStart ? new Date(end.getFullYear() - 1, 3, 1) : yearStart;
         const hyStartStr = format(hyStart, 'yyyy-MM-dd');
 
-        const allTs: any[] = [];
-        for (const idChunk of chunkValues(ids)) allTs.push(...await fetchAllPages((from, to) => supabase
+        if (cancelled) return;
+        const allTs: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase
           .from('timesheets').select('id, employee_id')
           .in('employee_id', idChunk)
           .gte('week_start_date', format(startOfWeek(hyStart, { weekStartsOn: 1 }), 'yyyy-MM-dd'))
@@ -120,23 +124,21 @@ export function MonthlyHoursPanel() {
         const ytdEntriesByEmp: Record<string, { worked: number; holiday: number }> = {};
         const bestYtdEntryByEmployeeDate = new Map<string, { employeeId: string; entry: any; activity: number }>();
         const employeeByTimesheet = new Map(allTs.map(t => [t.id, t.employee_id]));
-        for (const idChunk of chunkValues(allTs.map(t => t.id))) {
-          const ytdEntries = await fetchAllPages((from, to) => supabase
-            .from('timesheet_entries')
-            .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours')
-            .in('timesheet_id', idChunk).gte('entry_date', hyStartStr).lte('entry_date', endStr)
-            .order('id').range(from, to));
-          ytdEntries.forEach((entry: any) => {
-            const employeeId = employeeByTimesheet.get(entry.timesheet_id);
-            if (!employeeId) return;
-            const activity = calculateEntryWorkedHours(entry) + (Number(entry.holiday_hours) || 0);
-            const key = `${employeeId}|${entry.entry_date}`;
-            const existing = bestYtdEntryByEmployeeDate.get(key);
-            if (!existing || activity > existing.activity) {
-              bestYtdEntryByEmployeeDate.set(key, { employeeId, entry, activity });
-            }
-          });
-        }
+        const ytdEntries = await fetchInBatches(allTs.map(t => t.id), idChunk => fetchAllPages((from, to) => supabase
+          .from('timesheet_entries')
+          .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours')
+          .in('timesheet_id', idChunk).gte('entry_date', hyStartStr).lte('entry_date', endStr)
+          .order('id').range(from, to)));
+        ytdEntries.forEach((entry: any) => {
+          const employeeId = employeeByTimesheet.get(entry.timesheet_id);
+          if (!employeeId) return;
+          const activity = calculateEntryWorkedHours(entry) + (Number(entry.holiday_hours) || 0);
+          const key = `${employeeId}|${entry.entry_date}`;
+          const existing = bestYtdEntryByEmployeeDate.get(key);
+          if (!existing || activity > existing.activity) {
+            bestYtdEntryByEmployeeDate.set(key, { employeeId, entry, activity });
+          }
+        });
         bestYtdEntryByEmployeeDate.forEach(({ employeeId, entry }) => {
           const totals = ytdEntriesByEmp[employeeId] ||= { worked: 0, holiday: 0 };
           totals.worked += calculateEntryWorkedHours(entry);
@@ -163,12 +165,17 @@ export function MonthlyHoursPanel() {
           };
         });
 
-        setRows(built);
+        if (!cancelled) setRows(built);
+      } catch (error) {
+        console.error('Monthly hours could not be loaded:', error);
+        if (!cancelled) setFailed(true);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [month, user?.id, user?.role, user?.branchId, user?.branchIds]);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month, user?.id, user?.role, user?.branchId, branchIdsKey, attempt]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -211,7 +218,9 @@ export function MonthlyHoursPanel() {
         </div>
       </CardHeader>
       <CardContent className="p-0">
-        {loading ? (
+        {failed && !loading ? (
+          <LoadError what="the monthly hours" onRetry={() => setAttempt(a => a + 1)} />
+        ) : loading ? (
           <div className="flex items-center justify-center h-32"><NizaLoaderInline /></div>
         ) : (
           <Table className="text-xs">

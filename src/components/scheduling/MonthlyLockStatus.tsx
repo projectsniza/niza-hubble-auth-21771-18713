@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -44,13 +45,21 @@ export function MonthlyLockStatus() {
     fetchData();
   }, [monthStartStr]);
 
+  const [failed, setFailed] = useState(false);
+  const loadSeq = useRef(0);
+
   const fetchData = async () => {
+    const seq = ++loadSeq.current;
     setLoading(true);
+    setFailed(false);
     try {
       const [branchesRes, locksRes] = await Promise.all([
         supabase.from('branches').select('id, name, organization_id, organization:organizations(name)').order('name'),
         supabase.from('timesheet_month_locks').select('*').eq('month_start', monthStartStr),
       ]);
+      if (branchesRes.error) throw branchesRes.error;
+      if (locksRes.error) throw locksRes.error;
+      if (seq !== loadSeq.current) return; // another month is open now
       const flat: BranchRow[] = (branchesRes.data || []).map((b: any) => ({
         id: b.id, name: b.name, organization_id: b.organization_id, organization_name: b.organization?.name,
       }));
@@ -61,10 +70,15 @@ export function MonthlyLockStatus() {
       const profiles = lockerIds.length
         ? (await supabase.from('profiles').select('id, name').in('id', lockerIds)).data || []
         : [];
+      if (seq !== loadSeq.current) return;
       const nameMap = new Map(profiles.map((p: any) => [p.id, p.name]));
       setLocks(lockRows.map((l: any) => ({ ...l, locker_name: nameMap.get(l.locked_by) || 'Unknown' })));
+    } catch (error) {
+      // Never list locked branches as unlocked because the request failed
+      console.error('Lock status could not be loaded:', error);
+      if (seq === loadSeq.current) setFailed(true);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
@@ -149,7 +163,9 @@ export function MonthlyLockStatus() {
         </div>
 
         <div className="rounded-lg border divide-y">
-          {loading ? (
+          {failed && !loading ? (
+            <LoadError what="the lock status" onRetry={fetchData} />
+          ) : loading ? (
             <div className="p-6 text-center text-sm text-muted-foreground">Loading...</div>
           ) : filtered.length === 0 ? (
             <div className="p-6 text-center text-sm text-muted-foreground">No branches found</div>

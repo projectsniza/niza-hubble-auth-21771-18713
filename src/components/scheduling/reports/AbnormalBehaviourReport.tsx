@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -8,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { AlertTriangle, ChevronLeft, ChevronRight, Download } from 'lucide-react';
 import { addMonths, format, subMonths } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
-import { chunkValues, fetchAllPages } from '@/lib/supabasePagination';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 
 const ABNORMAL_HOUR_THRESHOLD = 16;
 
@@ -34,9 +35,15 @@ export function AbnormalBehaviourReport() {
   const [rows, setRows] = useState<FlagRow[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const branchIdsKey = (user?.branchIds || []).join(',');
+
   useEffect(() => {
+    let cancelled = false;
     (async () => {
       setLoading(true);
+      setFailed(false);
       try {
         const { start, end } = getPayrollPeriod(month);
         const startStr = format(start, 'yyyy-MM-dd');
@@ -56,20 +63,20 @@ export function AbnormalBehaviourReport() {
           empMap[e.id] = { name: `${e.first_name} ${e.last_name}`, branch: e.branch?.name || '—' };
         });
         const ids = (emps || []).map((e: any) => e.id);
-        if (!ids.length) { setRows([]); setLoading(false); return; }
+        if (cancelled) return;
+        if (!ids.length) { setRows([]); return; }
 
-        const ts: any[] = [];
-        for (const idChunk of chunkValues(ids)) ts.push(...await fetchAllPages((from, to) => supabase
+        const ts: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase
           .from('timesheets').select('id, employee_id').in('employee_id', idChunk)
           .gte('week_start_date', format(new Date(start.getFullYear(), start.getMonth(), 1), 'yyyy-MM-dd'))
           .lte('week_start_date', endStr).order('id').range(from, to)));
         const tsIds = (ts || []).map(t => t.id);
         const empByTs: Record<string, string> = {};
         (ts || []).forEach(t => { empByTs[t.id] = t.employee_id; });
-        if (!tsIds.length) { setRows([]); setLoading(false); return; }
+        if (cancelled) return;
+        if (!tsIds.length) { setRows([]); return; }
 
-        const ents: any[] = [];
-        for (const tsChunk of chunkValues(tsIds)) ents.push(...await fetchAllPages((from, to) => supabase
+        const ents: any[] = await fetchInBatches(tsIds, tsChunk => fetchAllPages((from, to) => supabase
           .from('timesheet_entries').select('timesheet_id, entry_date, actual_hours')
           .in('timesheet_id', tsChunk).gte('entry_date', startStr).lte('entry_date', endStr)
           .gt('actual_hours', ABNORMAL_HOUR_THRESHOLD).order('id').range(from, to)));
@@ -86,12 +93,17 @@ export function AbnormalBehaviourReport() {
           };
         }).sort((a, b) => b.hours - a.hours);
 
-        setRows(built);
+        if (!cancelled) setRows(built);
+      } catch (error) {
+        console.error('Abnormal behaviour report could not be loaded:', error);
+        if (!cancelled) { setRows([]); setFailed(true); }
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     })();
-  }, [month, user?.role, user?.branchId, user?.branchIds]);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [month, user?.role, user?.branchId, branchIdsKey, attempt]);
 
   const { start, end } = getPayrollPeriod(month);
 
@@ -135,7 +147,9 @@ export function AbnormalBehaviourReport() {
         </div>
       </CardHeader>
       <CardContent className="p-0">
-        {loading ? (
+        {failed && !loading ? (
+          <LoadError what="this report" onRetry={() => setAttempt(a => a + 1)} />
+        ) : loading ? (
           <div className="flex items-center justify-center h-32"><NizaLoaderInline /></div>
         ) : (
           <Table className="text-xs">

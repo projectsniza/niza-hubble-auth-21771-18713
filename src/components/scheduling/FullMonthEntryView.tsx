@@ -6,7 +6,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { ScrollArea, ScrollBar } from '@/components/ui/scroll-area';
-import { Calendar, Edit3, Lock } from 'lucide-react';
+import { Calendar, Edit3, Lock, Printer } from 'lucide-react';
 import { addWeeks, eachDayOfInterval, endOfWeek, format, startOfWeek } from 'date-fns';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { calculateEntryWorkedHours, calculatePayableWeekTotal, calculateTemporaryEntryHours } from '@/lib/timesheetCalculations';
@@ -39,6 +39,9 @@ interface Props {
   selectedBranch?: string;
   onJumpToWeek?: (weekIndex: number) => void;
   searchQuery?: string;
+  /** Changes when timesheets were created elsewhere on the page */
+  reloadToken?: number;
+  onPrintWeek?: (weekIndex: number) => void;
 }
 
 interface EmpRow {
@@ -54,7 +57,7 @@ interface EmpRow {
   timesheet_id?: string;
 }
 
-export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, selectedBranch, onJumpToWeek, searchQuery = '' }: Props) {
+export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, selectedBranch, onJumpToWeek, searchQuery = '', reloadToken = 0, onPrintWeek }: Props) {
   const weeks = useMemo(() => getPayrollWeeks(currentMonth), [currentMonth]);
   const { start: payStart, end: payEnd } = useMemo(() => getPayrollPeriod(currentMonth), [currentMonth]);
   const [loading, setLoading] = useState(true);
@@ -93,7 +96,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
         };
 
         // Active employees (scoped)
-        const emps = await fetchAllPages((from, to) => {
+        const activeRequest = fetchAllPages((from, to) => {
           let empQ = supabase
             .from('employees')
             .select('id, first_name, last_name, branch_id, organization_id, branch:branches(name)')
@@ -102,8 +105,32 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
           if (filterMode === 'branch' && selectedBranch) empQ = empQ.eq('branch_id', selectedBranch);
           return empQ.order('id').range(from, to);
         });
+        // People who have left since: the weeks they worked stay listed, as in the single-week table
+        const leaverRequest = fetchAllPages((from, to) => {
+          let query = supabase
+            .from('timesheets')
+            .select('id, employee:employees!inner(id, first_name, last_name, branch_id, organization_id, branch:branches(name))')
+            .in('employee.status', ['inactive', 'terminated', 'deleted'])
+            .gte('week_start_date', rangeStart)
+            .lte('week_start_date', rangeEnd);
+          if (filterMode === 'organization' && selectedOrg) query = query.eq('employee.organization_id', selectedOrg);
+          if (filterMode === 'branch' && selectedBranch) query = query.eq('employee.branch_id', selectedBranch);
+          return query.order('id').range(from, to);
+        });
+        const tempEntriesRequest = fetchAllPages((from, to) =>
+          supabase
+            .from('temporary_timesheet_entries')
+            .select('temporary_employee_id, branch_id, entry_date, actual_hours, shift_start_time, shift_end_time')
+            .gte('entry_date', format(payStart, 'yyyy-MM-dd'))
+            .lte('entry_date', format(payEnd, 'yyyy-MM-dd'))
+            .order('id')
+            .range(from, to)
+        );
+        const [activeEmps, leaverSheets, tempEntries] = await Promise.all([activeRequest, leaverRequest, tempEntriesRequest]);
         if (cancelled) return;
-        const empIds = (emps || []).map((e: any) => e.id);
+        const leavers = new Map<string, any>(leaverSheets.map((t: any) => [t.employee.id, t.employee]));
+        const emps = [...activeEmps, ...leavers.values()];
+        const empIds = emps.map((e: any) => e.id);
         // Timesheets restricted to these employees + date range
         // Batches are fetched in parallel (one after another took 30s+ for All Company);
         // Promise.all keeps batch order, so the rows come out exactly as before.
@@ -157,15 +184,6 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
         }
 
 
-        const tempEntries = await fetchAllPages((from, to) =>
-          supabase
-            .from('temporary_timesheet_entries')
-            .select('temporary_employee_id, branch_id, entry_date, actual_hours, shift_start_time, shift_end_time')
-            .gte('entry_date', format(payStart, 'yyyy-MM-dd'))
-            .lte('entry_date', format(payEnd, 'yyyy-MM-dd'))
-            .order('id')
-            .range(from, to)
-        );
         const tempIds = Array.from(new Set((tempEntries || []).map((entry: any) => entry.temporary_employee_id)));
         const tempEmployees: any[] = (await Promise.all(chunksOf(tempIds, empChunk).map(ids =>
           fetchAllPages((from, to) =>
@@ -240,7 +258,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                 sick += Number(e.sick_hours) || 0;
                 adj += Number(e.adjustment_hours) || 0;
             });
-            if (employeeWeekSheets.length || worked || holiday || sick || adj) {
+            if ((employeeWeekSheets.length && !leavers.has(emp.id)) || worked || holiday || sick || adj) {
               rows.push({
                 employee_id: emp.id,
                 name: `${emp.first_name} ${emp.last_name}`,
@@ -293,7 +311,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
     })();
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [monthKey, filterMode, selectedOrg, selectedBranch, reloadKey]);
+  }, [monthKey, filterMode, selectedOrg, selectedBranch, reloadKey, reloadToken]);
 
 
   if (loading) {
@@ -324,11 +342,18 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                   <Calendar className="h-4 w-4 text-primary" />
                   WEEK {wi + 1} • {format(weekStart, 'dd MMM')} – {format(weekEnd, 'dd MMM yyyy')}
                 </CardTitle>
-                {onJumpToWeek && (
-                  <Button size="sm" variant="outline" onClick={() => onJumpToWeek(wi)}>
-                    <Edit3 className="h-3.5 w-3.5 mr-1" /> Edit in Weekly View
-                  </Button>
-                )}
+                <div className="flex items-center gap-2 flex-wrap">
+                  {onPrintWeek && (
+                    <Button size="sm" variant="outline" onClick={() => onPrintWeek(wi)}>
+                      <Printer className="h-3.5 w-3.5 mr-1" /> Print
+                    </Button>
+                  )}
+                  {onJumpToWeek && (
+                    <Button size="sm" variant="outline" onClick={() => onJumpToWeek(wi)}>
+                      <Edit3 className="h-3.5 w-3.5 mr-1" /> Edit in Weekly View
+                    </Button>
+                  )}
+                </div>
               </div>
             </CardHeader>
             <ScrollArea className="w-full">

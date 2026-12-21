@@ -1,4 +1,5 @@
 import { useState, useEffect } from 'react';
+import LoadError from '@/components/shared/LoadError';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -41,8 +42,11 @@ export function RotaSettings() {
     fetchSettings();
   }, []);
 
+  const [failed, setFailed] = useState(false);
+
   const fetchSettings = async () => {
     setLoading(true);
+    setFailed(false);
     try {
       const { data, error } = await supabase
         .from('rota_settings')
@@ -56,6 +60,7 @@ export function RotaSettings() {
       }
     } catch (error) {
       console.error('Error fetching rota settings:', error);
+      setFailed(true); // saving the defaults shown would replace the real settings
     } finally {
       setLoading(false);
     }
@@ -92,6 +97,8 @@ export function RotaSettings() {
       setSaving(false);
     }
   };
+
+  if (failed && !loading) return <LoadError what="the rota settings" onRetry={fetchSettings} />;
 
   if (loading) {
     return (
