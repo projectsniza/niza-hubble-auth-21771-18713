@@ -14,7 +14,7 @@ import { Badge } from '@/components/ui/badge';
 import { Calendar, Clock, CalendarDays } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
-import { format } from 'date-fns';
+import { format, parseISO } from 'date-fns';
 import { useTimeIncrement } from '@/hooks/useTimeIncrement';
 
 
@@ -98,6 +98,7 @@ export default function Scheduling() {
         .select('id')
         .eq('employee_id', empRecord.id)
         .gte('week_end_date', today)
+        .order('week_start_date')
         .limit(12);
 
       if (tsIdsError) throw tsIdsError;
@@ -148,7 +149,7 @@ export default function Scheduling() {
       <div className="p-4 md:p-8">
         <div className="mb-6">
           <h1 className="text-2xl md:text-3xl font-bold text-foreground mb-2">My Schedule</h1>
-          <p className="text-sm md:text-base text-muted-foreground">View your shifts and holiday balance</p>
+          <p className="text-sm md:text-base text-muted-foreground">View your shifts for today and the coming days</p>
         </div>
 
         {loading ? (
@@ -201,7 +202,7 @@ export default function Scheduling() {
                   {upcomingShifts.map(shift => (
                     <div key={shift.id} className="flex items-center justify-between p-3 bg-muted/50 rounded-lg">
                       <div>
-                        <p className="font-medium">{format(new Date(shift.shift_date), 'EEE, dd MMM yyyy')}</p>
+                        <p className="font-medium">{format(parseISO(shift.shift_date), 'EEE, dd MMM yyyy')}</p>
                         <p className="text-sm text-muted-foreground">
                           {shift.start_time?.slice(0,5)} - {shift.end_time?.slice(0,5)}
                           {shift.rota?.name && ` • ${shift.rota.name}`}

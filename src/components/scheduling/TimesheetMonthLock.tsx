@@ -9,6 +9,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
+import { deleteRecord } from '@/lib/recordChanges';
 
 interface TimesheetMonthLockProps {
   branchId: string | null;
@@ -34,6 +35,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart, onCha
   const [showLockDialog, setShowLockDialog] = useState(false);
   const [lockMessage, setLockMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [checkFailed, setCheckFailed] = useState(false);
   const [checked, setChecked] = useState(false); // false until we know whether the month is locked
   const checkSeq = useRef(0);
 
@@ -61,6 +63,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart, onCha
   const fetchLock = async () => {
     if (!branchId) return;
     const seq = ++checkSeq.current;
+    setCheckFailed(false);
     const { data, error } = await supabase
       .from('timesheet_month_locks')
       .select('*')
@@ -70,6 +73,7 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart, onCha
     if (seq !== checkSeq.current) return; // another branch or month is open now
     if (error) {
       console.error('Month lock could not be checked:', error);
+      setCheckFailed(true);
       return;
     }
 
@@ -133,10 +137,10 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart, onCha
 
   const handleUnlock = async () => {
     if (!lockRecord || !isSuperAdmin) return;
+    if (!window.confirm(`Unlock ${payrollMonthLabel} for this branch? The store will be able to change its timesheets again.`)) return;
     setSubmitting(true);
     try {
-      const { error } = await supabase.from('timesheet_month_locks').delete().eq('id', lockRecord.id);
-      if (error) throw error;
+      await deleteRecord('timesheet_month_locks', lockRecord.id);
       toast.success('Monthly schedule unlocked');
       setLockRecord(null);
       onChanged?.();
@@ -147,6 +151,9 @@ export function TimesheetMonthLock({ branchId, organizationId, monthStart, onCha
     }
   };
 
+  if (branchId && checkFailed) {
+    return <Button size="sm" variant="outline" onClick={fetchLock}>Could not check the month lock - try again</Button>;
+  }
   if (!branchId || !checked) return null;
 
   return (

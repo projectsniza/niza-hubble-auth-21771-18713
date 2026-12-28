@@ -33,6 +33,16 @@ interface BranchGroup {
   staff: ActiveStaff[];
 }
 
+const STATUS_LABELS: Record<string, string> = {
+  onboarding: 'Onboarding', on_leave: 'On Leave', awaiting_approval: 'Awaiting Approval', awaiting_signature: 'Awaiting Signature',
+};
+
+// Someone who forgot to clock out days ago must not look like they came in this morning
+const since = (time: string) => {
+  const d = new Date(time);
+  return format(d, d.toDateString() === new Date().toDateString() ? 'HH:mm' : 'dd MMM, HH:mm');
+};
+
 export function StaffListLive() {
   const { user } = useAuth();
   const [groups, setGroups] = useState<BranchGroup[]>([]);
@@ -208,7 +218,7 @@ export function StaffListLive() {
                     {g.staff.map(s => (
                       <div key={s.user_id} className="flex items-center justify-between text-xs">
                         <span>{s.name}</span>
-                        <span className="text-muted-foreground">since {format(new Date(s.clock_in_time), 'HH:mm')}</span>
+                        <span className="text-muted-foreground">since {since(s.clock_in_time)}</span>
                       </div>
                     ))}
                   </CardContent>
@@ -238,6 +248,9 @@ export function StaffListLive() {
               </TableRow>
             </TableHeader>
             <TableBody>
+              {!loading && filteredEmps.length === 0 && (
+                <TableRow><TableCell colSpan={4} className="py-6 text-center text-muted-foreground">{failed ? 'The staff list could not be loaded.' : search.trim() ? 'Nobody matches this search' : 'No staff to show'}</TableCell></TableRow>
+              )}
               {filteredEmps.map(e => {
                 const sep = separated[e.id];
                 return (
@@ -251,12 +264,12 @@ export function StaffListLive() {
                           {sep.reason ? ` · ${sep.reason}` : ''}
                         </Badge>
                       ) : (
-                        <Badge variant="outline" className="bg-emerald-50 border-emerald-300 text-emerald-800 text-[10px]">Active</Badge>
+                        <Badge variant="outline" className="bg-emerald-50 border-emerald-300 text-emerald-800 text-[10px]">{STATUS_LABELS[e.status] || 'Active'}</Badge>
                       )}
                     </TableCell>
                     <TableCell className="text-right">
                       {!sep && (
-                        <Button size="sm" variant="outline" onClick={() => setMarkDialog({ open: true, emp: e })}>
+                        <Button size="sm" variant="outline" onClick={() => { setReason(''); setMarkDialog({ open: true, emp: e }); }}>
                           <UserMinus className="h-3.5 w-3.5 mr-1" /> Mark as Left
                         </Button>
                       )}
@@ -326,7 +339,7 @@ export function StaffListLive() {
               <p className="text-sm">{markDialog.emp.first_name} {markDialog.emp.last_name} — {markDialog.emp.branch?.name}</p>
               <p className="text-xs text-muted-foreground">
                 They become inactive and can no longer sign in. Enter their last hours first: past timesheets keep
-                everything recorded, but they no longer appear for new hours or in the Monthly Hours tab.
+                everything recorded and stay in the reports for the months they worked, but no new timesheets can be started for them.
               </p>
               <div>
                 <Label className="text-xs">Reason (optional)</Label>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { formatHours } from '@/lib/formatHours';
 import { supabase } from '@/integrations/supabase/client';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { Badge } from '@/components/ui/badge';
@@ -87,45 +88,24 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
           'yyyy-MM-dd'
         );
 
-        // PostgREST caps responses at 1000 rows regardless of .limit(), so all
-        // month-wide reads are paginated with .range().
-        const PAGE = 1000;
-        const fetchAllPages = async (build: (from: number, to: number) => any): Promise<any[]> => {
-          const out: any[] = [];
-          for (let from = 0; ; from += PAGE) {
-            const { data, error } = await build(from, from + PAGE - 1);
-            if (error) throw error;
-            const rows = data || [];
-            out.push(...rows);
-            if (rows.length < PAGE) break;
-          }
-          return out;
-        };
-
-        // Active employees (scoped)
-        const activeRequest = fetchAllPages((from, to) => {
-          let empQ = supabase
-            .from('employees')
-            .select('id, first_name, last_name, branch_id, organization_id, branch:branches(name)')
-            .in('status', ['active', 'onboarding', 'on_leave', 'awaiting_approval', 'awaiting_signature']);
-          if (filterMode === 'organization' && selectedOrg) empQ = empQ.eq('organization_id', selectedOrg);
-          if (filterMode === 'branch' && selectedBranch) empQ = empQ.eq('branch_id', selectedBranch);
-          if (scope.length) empQ = empQ.in('branch_id', scope);
-          return empQ.order('id').range(from, to);
-        });
-        // People who have left since: the weeks they worked stay listed, as in the single-week table
-        const leaverRequest = fetchAllPages((from, to) => {
-          let query = supabase
+        // The same sheets as the single-week table, listed under the branch the hours were worked at. (Rows used to be
+        // built from each person's current branch, so a store no longer saw the hours of someone who moved away.)
+        // `byStaff` adds the weeks that current staff of the chosen branch worked at a branch they moved from.
+        const loadSheets = (byStaff: boolean) => fetchAllPages((from, to) => {
+          let query: any = supabase
             .from('timesheets')
-            .select('id, employee:employees!inner(id, first_name, last_name, branch_id, organization_id, branch:branches(name))')
-            .in('employee.status', ['inactive', 'terminated', 'deleted'])
+            .select('id, employee_id, branch_id, week_start_date, branch:branches(name), employee:employees!inner(id, status, first_name, last_name, branch_id, branch:branches(name))')
             .gte('week_start_date', rangeStart)
             .lte('week_start_date', rangeEnd);
-          if (filterMode === 'organization' && selectedOrg) query = query.eq('employee.organization_id', selectedOrg);
-          if (filterMode === 'branch' && selectedBranch) query = query.eq('employee.branch_id', selectedBranch);
-          if (scope.length) query = query.in('employee.branch_id', scope);
+          if (filterMode === 'organization' && selectedOrg) query = query.eq('organization_id', selectedOrg);
+          if (filterMode === 'branch' && selectedBranch) query = query.eq(byStaff ? 'employee.branch_id' : 'branch_id', selectedBranch);
+          if (scope.length) query = query.in('branch_id', scope);
           return query.order('id').range(from, to);
         });
+        const sheetsRequest = Promise.all([
+          loadSheets(false),
+          filterMode === 'branch' && selectedBranch ? loadSheets(true) : Promise.resolve([] as any[]),
+        ]).then(lists => Array.from(new Map(lists.flat().map((t: any) => [t.id, t])).values()));
         const tempEntriesRequest = fetchAllPages((from, to) =>
           supabase
             .from('temporary_timesheet_entries')
@@ -135,47 +115,25 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
             .order('id')
             .range(from, to)
         );
-        const [activeEmps, leaverSheets, tempEntries] = await Promise.all([activeRequest, leaverRequest, tempEntriesRequest]);
+        const [allSheets, tempEntries] = await Promise.all([sheetsRequest, tempEntriesRequest]);
         if (cancelled) return;
-        const leavers = new Map<string, any>(leaverSheets.map((t: any) => [t.employee.id, t.employee]));
-        const emps = [...activeEmps, ...leavers.values()];
-        const empIds = emps.map((e: any) => e.id);
-        // Timesheets restricted to these employees + date range
-        // Batches are fetched in parallel (one after another took 30s+ for All Company);
-        // Promise.all keeps batch order, so the rows come out exactly as before.
-        const chunksOf = <T,>(arr: T[], size: number): T[][] => {
-          const out: T[][] = [];
-          for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
-          return out;
-        };
-        const empChunk = 100;
-        const tsList: any[] = (await Promise.all(chunksOf(empIds, empChunk).map(ids =>
-          fetchAllPages((from, to) =>
-            supabase
-              .from('timesheets')
-              .select('id, employee_id, week_start_date, total_adjustment_hours')
-              .in('employee_id', ids)
-              .gte('week_start_date', rangeStart)
-              .lte('week_start_date', rangeEnd)
-              .order('id')
-              .range(from, to)
-          )
-        ))).flat();
-        if (cancelled) return;
-
+        const tsList: any[] = allSheets.filter((t: any) => t.employee);
         const tsIds = tsList.map(t => t.id);
 
-        // Index timesheet by employee+week, entries by timesheet id (O(1) lookups)
-        const tsByEmpWeek = new Map<string, any[]>();
+        // One row per person and branch in each week, entries by timesheet id (O(1) lookups)
+        const sheetsByWeek = new Map<string, Map<string, any[]>>();
         tsList.forEach(t => {
-          const key = `${t.employee_id}|${t.week_start_date}`;
-          tsByEmpWeek.set(key, [...(tsByEmpWeek.get(key) || []), t]);
+          const week = sheetsByWeek.get(t.week_start_date) || new Map<string, any[]>();
+          const key = `${t.employee_id}|${t.branch_id}`;
+          week.set(key, [...(week.get(key) || []), t]);
+          sheetsByWeek.set(t.week_start_date, week);
         });
 
         const entriesByTs = new Map<string, any[]>();
         if (tsIds.length) {
-          const entBatches = await Promise.all(chunksOf(tsIds, 100).map(chunk =>
-            fetchAllPages((from, to) =>
+          // A few requests at a time: sending them all at once for All Company made some of them time out
+          const ents = await fetchInBatches(tsIds, chunk =>
+            fetchAllPages<any>((from, to) =>
               supabase
                 .from('timesheet_entries')
                 .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours, adjustment_hours')
@@ -183,19 +141,19 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                 .order('id')
                 .range(from, to)
             )
-          ));
+          );
           if (cancelled) return;
-          entBatches.forEach(ents => ents.forEach((e: any) => {
+          ents.forEach((e: any) => {
             const arr = entriesByTs.get(e.timesheet_id) || [];
             arr.push(e);
             entriesByTs.set(e.timesheet_id, arr);
-          }));
+          });
         }
 
 
         const tempIds = Array.from(new Set((tempEntries || []).map((entry: any) => entry.temporary_employee_id)));
-        const tempEmployees: any[] = (await Promise.all(chunksOf(tempIds, empChunk).map(ids =>
-          fetchAllPages((from, to) =>
+        const tempEmployees: any[] = await fetchInBatches(tempIds, ids =>
+          fetchAllPages<any>((from, to) =>
             supabase
               .from('temporary_employees')
               .select('id, first_name, last_name, branch_id, organization_id, start_date, end_date, source_name, source_branch_id, branch:branches!temporary_employees_branch_id_fkey(name)')
@@ -203,7 +161,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
               .order('id')
               .range(from, to)
           )
-        ))).flat();
+        );
         const tempBranchIds = Array.from(new Set([
           ...tempEmployees.map((temp: any) => temp.branch_id),
           ...tempEntries.map((entry: any) => entry.branch_id),
@@ -243,8 +201,11 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
           days.forEach((d, i) => dayIndex.set(format(d, 'yyyy-MM-dd'), i));
           const rows: EmpRow[] = [];
 
-          (emps || []).forEach((emp: any) => {
-            const employeeWeekSheets = tsByEmpWeek.get(`${emp.id}|${wsStr}`) || [];
+          (sheetsByWeek.get(wsStr) || new Map<string, any[]>()).forEach(employeeWeekSheets => {
+            const { employee: emp, branch_id: sheetBranchId, branch: sheetBranch } = employeeWeekSheets[0];
+            // Listed without hours only at their own branch and while they work here
+            const listEmpty = !['inactive', 'terminated', 'deleted'].includes(emp.status)
+              && (!sheetBranchId || !emp.branch_id || sheetBranchId === emp.branch_id);
             const daily = new Array(7).fill(0);
             let worked = 0, holiday = 0, sick = 0, adj = 0;
             const bestByDate = new Map<string, any>();
@@ -268,12 +229,12 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                 sick += Number(e.sick_hours) || 0;
                 adj += Number(e.adjustment_hours) || 0;
             });
-            if ((employeeWeekSheets.length && !leavers.has(emp.id)) || worked || holiday || sick || adj) {
+            if (listEmpty || worked || holiday || sick || adj) {
               rows.push({
                 employee_id: emp.id,
                 name: `${emp.first_name} ${emp.last_name}`,
-                branch: emp.branch?.name || '—',
-                branch_id: emp.branch_id,
+                branch: sheetBranch?.name || emp.branch?.name || '—',
+                branch_id: sheetBranchId || emp.branch_id,
                 daily,
                 worked,
                 holiday,
@@ -414,7 +375,7 @@ export function FullMonthEntryView({ currentMonth, filterMode, selectedOrg, sele
                                   {list.map(r => {
                                     const total = calculatePayableWeekTotal({ worked: r.worked, holiday: r.holiday, sick: r.sick, adjustment: r.adj });
                                     return (
-                                      <TableRow key={r.employee_id} className="hover:bg-muted/40">
+                                      <TableRow key={`${r.employee_id}|${r.branch_id}`} className="hover:bg-muted/40">
                                         <TableCell className="font-medium sticky left-0 bg-background z-10">{r.name}</TableCell>
                                         {r.daily.map((h, di) => {
                                           const inP = days[di] >= payStart && days[di] <= payEnd;

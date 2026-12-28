@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import LoadError from '@/components/shared/LoadError';
 import { supabase } from '@/integrations/supabase/client';
 import { Button } from '@/components/ui/button';
@@ -95,6 +95,9 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   const weekStartStr = format(weekStart, 'yyyy-MM-dd');
   const weekEndStr = format(weekDays[weekDays.length - 1], 'yyyy-MM-dd');
 
+  // An open box belongs to the week it was opened in: left open, it would be saved on the same weekday of the next week
+  useEffect(() => { setEditingCell({}); }, [weekStartStr, branchId]);
+
   const branchIdsKey = (branchIds || []).join(',');
   const loadWeek = useCallback(async () => {
     const seq = ++loadSeq.current; // a slow answer for another week or branch must not replace this one
@@ -182,11 +185,37 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
     return m;
   }, [branches]);
 
+  /** Shifts recorded outside the given dates. Those days stop counting in the totals, so the dates may not cut them off. */
+  const shiftsOutside = async (tempId: string, start: string, end: string | null) => {
+    const outside = [`entry_date.lt.${start}`, ...(end ? [`entry_date.gt.${end}`] : [])].join(',');
+    const { data, error } = await supabase
+      .from('temporary_timesheet_entries')
+      .select('entry_date, actual_hours')
+      .eq('temporary_employee_id', tempId)
+      .gt('actual_hours', 0)
+      .or(outside)
+      .order('entry_date')
+      .limit(50);
+    if (error) throw error;
+    return (data || []).map(e => format(parseISO(e.entry_date), 'dd MMM yyyy'));
+  };
+  const cutsOff = (name: string, dates: string[]) =>
+    `${name} has hours recorded on ${dates.slice(0, 3).join(', ')}${dates.length > 3 ? ` and ${dates.length - 3} more` : ''}, outside these dates. They would drop out of the totals. Clear those shifts first, or choose dates that cover them.`;
+
+  const [busy, setBusy] = useState(false);
+  const once = (action: () => Promise<void>) => async () => {
+    if (busy) return;
+    setBusy(true);
+    try { await action(); } finally { setBusy(false); }
+  };
+
   const handleAddTemp = async () => {
     if (!newTemp.first_name.trim() || !branchId || !organizationId) {
       toast.error('First name, branch and organization are required');
       return;
     }
+    if (!newTemp.start_date) { toast.error('Choose a start date'); return; }
+    if (newTemp.end_date && newTemp.end_date < newTemp.start_date) { toast.error('The end date is before the start date'); return; }
     const isOther = newTemp.source_branch_id === '__OTHER__';
     const sourceBranchId = isOther || !newTemp.source_branch_id ? null : newTemp.source_branch_id;
     const sourceName = isOther ? newTemp.source_name.trim() || null : null;
@@ -237,8 +266,13 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   };
 
   const endTemp = async (temp: TempEmployee) => {
+    const today = format(new Date(), 'yyyy-MM-dd');
+    if (temp.end_date && temp.end_date <= today) { toast.info(`${temp.first_name} already finished on ${format(parseISO(temp.end_date), 'dd MMM yyyy')}. Use Edit to change the date.`); return; }
+    if (temp.start_date > today) { toast.error(`${temp.first_name} has not started yet. Use Edit to change the dates, or the bin to remove them.`); return; }
     try {
-      await updateRecord('temporary_employees', temp.id, { end_date: format(new Date(), 'yyyy-MM-dd'), is_active: false });
+      const later = await shiftsOutside(temp.id, temp.start_date, today);
+      if (later.length) { toast.error(cutsOff(temp.first_name, later), { duration: 10000 }); return; }
+      await updateRecord('temporary_employees', temp.id, { end_date: today, is_active: false });
     } catch (error) { toast.error(changeErrorMessage(error, 'Could not end the engagement')); return; }
     toast.success(`Ended ${temp.first_name}'s temp engagement`);
     fetchData();
@@ -269,13 +303,21 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   const saveEditTemp = async () => {
     if (!editingTemp) return;
     if (!editForm.first_name.trim()) { toast.error('First name is required'); return; }
+    if (!editForm.start_date) { toast.error('Choose a start date'); return; }
+    if (editForm.end_date && editForm.end_date < editForm.start_date) { toast.error('The end date is before the start date'); return; }
     const isOther = editForm.source_branch_id === '__OTHER__';
     const sourceBranchId = isOther || !editForm.source_branch_id ? null : editForm.source_branch_id;
     const sourceName = isOther ? (editForm.source_name.trim() || null) : null;
     if (isOther && !sourceName) { toast.error('Please enter the source name for "Other"'); return; }
 
+    const datesChanged = editForm.start_date !== editingTemp.start_date || editForm.end_date !== (editingTemp.end_date || '');
     try {
+      if (datesChanged) {
+        const outside = await shiftsOutside(editingTemp.id, editForm.start_date, editForm.end_date || null);
+        if (outside.length) { toast.error(cutsOff(editingTemp.first_name, outside), { duration: 10000 }); return; }
+      }
       await updateRecord('temporary_employees', editingTemp.id, {
+        ...(datesChanged ? { is_active: !editForm.end_date || editForm.end_date >= format(new Date(), 'yyyy-MM-dd') } : {}),
         first_name: editForm.first_name.trim(),
         last_name: editForm.last_name.trim(),
         role: editForm.role.trim() || null,
@@ -293,11 +335,30 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
   // Archive (preserve history). Historical shift/timing data must NEVER be
   // removed when a temp employee is "deleted" — Super Admin can soft-archive
   // instead so monthly/weekly timesheet history remains intact.
+  // Someone added by mistake, with no hours at all, is removed completely.
   const deleteTemp = async (temp: TempEmployee) => {
+    const today = format(new Date(), 'yyyy-MM-dd');
     try {
-      await updateRecord('temporary_employees', temp.id, { is_active: false, end_date: format(new Date(), 'yyyy-MM-dd') });
-    } catch (error) { toast.error(`Could not archive: ${changeErrorMessage(error, 'not allowed')}`); return; }
-    toast.success(`${temp.first_name} archived. Past timesheet entries preserved.`);
+      const { data: worked, error } = await supabase
+        .from('temporary_timesheet_entries')
+        .select('id')
+        .eq('temporary_employee_id', temp.id)
+        .or('actual_hours.gt.0,shift_start_time.not.is.null,shift_end_time.not.is.null')
+        .limit(1);
+      if (error) throw error;
+      if (!worked || worked.length === 0) {
+        await deleteRecord('temporary_employees', temp.id);
+        toast.success(`${temp.first_name} removed. They had no hours recorded.`);
+        fetchData();
+        return;
+      }
+      // Never later than the date they already finished on, or they would come back into the weeks since
+      const end = temp.end_date && temp.end_date < today ? temp.end_date : today;
+      const later = await shiftsOutside(temp.id, temp.start_date, end);
+      if (later.length) { toast.error(cutsOff(temp.first_name, later), { duration: 10000 }); return; }
+      await updateRecord('temporary_employees', temp.id, { is_active: false, end_date: end });
+    } catch (error) { toast.error(`Could not remove: ${changeErrorMessage(error, 'not allowed')}`); return; }
+    toast.success(`${temp.first_name} marked as finished. Their recorded hours are kept.`);
     fetchData();
   };
 
@@ -322,11 +383,17 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
       return;
     }
     const existing = entries.find(e => e.temporary_employee_id === temp.id && e.entry_date === dateStr);
+    if (!edit && !opts?.clear) return;
 
-    let startTime: string | null = opts?.clear ? null : (edit?.start || existing?.shift_start_time || null);
-    let endTime: string | null = opts?.clear ? null : (edit?.end || existing?.shift_end_time || null);
-    if (startTime === '') startTime = null;
-    if (endTime === '') endTime = null;
+    // Both boxes are filled with the saved times when opened, so an empty box means the time was removed
+    const startTime: string | null = opts?.clear ? null : (edit?.start || null);
+    const endTime: string | null = opts?.clear ? null : (edit?.end || null);
+    const hhmm = (time: string | null | undefined) => String(time || '').slice(0, 5);
+    if (!opts?.clear && hhmm(startTime) === hhmm(existing?.shift_start_time) && hhmm(endTime) === hhmm(existing?.shift_end_time)) {
+      // Opened and left without a change: nothing to save
+      setEditingCell(prev => { const c = { ...prev }; delete c[key]; return c; });
+      return;
+    }
     const hours = computeHours(startTime, endTime);
 
     if (existing?.id) {
@@ -595,31 +662,31 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
                       <td className="text-center font-bold bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-700">{empTotal.toFixed(1)}</td>
                       <td className="text-center">
                         <div className="flex items-center justify-center gap-0.5">
-                          <Button variant="ghost" size="icon" className="h-6 w-6 text-blue-600" onClick={() => openEditTemp(temp)} title="Edit">
+                          <Button variant="ghost" size="icon" className="h-6 w-6 text-blue-600" disabled={lockedFor(temp)} onClick={() => openEditTemp(temp)} title="Edit" aria-label="Edit temporary employee">
                             <Edit2 className="h-3 w-3" />
                           </Button>
                           {!temp.end_date && (
-                            <Button variant="ghost" size="icon" className="h-6 w-6 text-amber-600" onClick={() => endTemp(temp)} title="End engagement">
+                            <Button variant="ghost" size="icon" className="h-6 w-6 text-amber-600" disabled={busy || lockedFor(temp)} onClick={once(() => endTemp(temp))} title="End engagement" aria-label="End engagement">
                               <Lock className="h-3 w-3" />
                             </Button>
                           )}
                           <AlertDialog>
                             <AlertDialogTrigger asChild>
-                              <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive" title="Archive (history preserved)">
+                              <Button variant="ghost" size="icon" className="h-6 w-6 text-destructive" disabled={lockedFor(temp)} title="Remove (recorded hours are kept)" aria-label="Remove temporary employee">
                                 <Trash2 className="h-3 w-3" />
                               </Button>
                             </AlertDialogTrigger>
                             <AlertDialogContent>
                               <AlertDialogHeader>
-                                <AlertDialogTitle>Archive temporary employee?</AlertDialogTitle>
+                                <AlertDialogTitle>Remove temporary employee?</AlertDialogTitle>
                                 <AlertDialogDescription>
-                                  {temp.first_name} {temp.last_name} will be marked inactive and removed from the live roster.
-                                  All past timesheet entries (hours, shift times, weekly &amp; monthly totals) are preserved unchanged.
+                                  If {temp.first_name} {temp.last_name} has hours recorded, they are marked as finished and every
+                                  recorded shift and total is kept. If they have no hours at all, they are deleted completely.
                                 </AlertDialogDescription>
                               </AlertDialogHeader>
                               <AlertDialogFooter>
                                 <AlertDialogCancel>Cancel</AlertDialogCancel>
-                                <AlertDialogAction onClick={() => deleteTemp(temp)} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Archive</AlertDialogAction>
+                                <AlertDialogAction onClick={once(() => deleteTemp(temp))} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">Remove</AlertDialogAction>
                               </AlertDialogFooter>
 
                             </AlertDialogContent>
@@ -657,7 +724,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
             </div>
 
             <div>
-              <Label className="flex items-center gap-1"><Building2 className="h-3 w-3" /> Borrowed From *</Label>
+              <Label className="flex items-center gap-1"><Building2 className="h-3 w-3" /> Borrowed From</Label>
               <Select
                 value={newTemp.source_branch_id}
                 onValueChange={(v) => setNewTemp({ ...newTemp, source_branch_id: v, source_name: v === '__OTHER__' ? newTemp.source_name : '' })}
@@ -699,7 +766,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowAdd(false)}>Cancel</Button>
-            <Button onClick={handleAddTemp}>Add Temporary Employee</Button>
+            <Button onClick={once(handleAddTemp)} disabled={busy}>Add Temporary Employee</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -757,7 +824,7 @@ export function TempStaffSection({ branchId, organizationId, weekStart, weekDays
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setEditingTemp(null)}>Cancel</Button>
-            <Button onClick={saveEditTemp}>Save Changes</Button>
+            <Button onClick={once(saveEditTemp)} disabled={busy}>Save Changes</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

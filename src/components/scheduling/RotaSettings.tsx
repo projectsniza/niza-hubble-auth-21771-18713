@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
+import { updateRecord } from '@/lib/recordChanges';
 import { refreshTimeIncrement } from '@/hooks/useTimeIncrement';
 
 type RotaView = 'table' | 'timeline' | 'drag-drop';
@@ -78,11 +79,7 @@ export function RotaSettings() {
         time_increment_minutes: settings.time_increment_minutes,
       };
       if (settings.id) {
-        const { error } = await supabase
-          .from('rota_settings')
-          .update(payload)
-          .eq('id', settings.id);
-        if (error) throw error;
+        await updateRecord('rota_settings', settings.id, payload);
       } else {
         const { error } = await supabase.from('rota_settings').insert(payload);
         if (error) throw error;

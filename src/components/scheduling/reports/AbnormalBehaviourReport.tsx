@@ -119,7 +119,7 @@ export function AbnormalBehaviourReport() {
     const blob = new Blob([lines], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = `abnormal_behaviour_${format(start, 'yyyy-MM')}.csv`;
+    a.href = url; a.download = `abnormal_behaviour_${format(end, 'yyyy-MM')}.csv`;
     document.body.appendChild(a); a.click(); a.remove();
     URL.revokeObjectURL(url);
   };

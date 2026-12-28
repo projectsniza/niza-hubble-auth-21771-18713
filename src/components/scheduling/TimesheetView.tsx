@@ -44,7 +44,7 @@ import {
   ChevronLeft, ChevronRight, Save, Check, 
   Download, Loader2, Users, Plus, Search, Calendar, Clock,
   FileSpreadsheet, Edit3, CheckCircle2, XCircle, X, Shield,
-  KeyRound, Lock, ShieldCheck, Trash2, Printer } from 'lucide-react';
+  KeyRound, Lock, ShieldCheck, Trash2, Printer, RefreshCw, Undo2 } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { format, startOfWeek, endOfWeek, eachDayOfInterval, eachWeekOfInterval, addMonths, subMonths } from 'date-fns';
 import { toast } from 'sonner';
@@ -269,6 +269,7 @@ export function TimesheetView() {
   // "branch|month start" of every locked branch for this payroll month and the next (the last week can belong to the next)
   const [lockedKeys, setLockedKeys] = useState<Set<string>>(() => new Set());
   // Per-branch weekly hour targets (Super Admin configures via the "Hour Targets" tab)
+  const [targetsVersion, setTargetsVersion] = useState(0);
   const [branchTargets, setBranchTargets] = useState<Record<string, { target: number; low: number; high: number }>>({});
   // Per-branch temporary-staff hours for the current week (used in target indicator + summary)
   const [tempHoursByBranch, setTempHoursByBranch] = useState<Record<string, number>>({});
@@ -561,7 +562,7 @@ export function TimesheetView() {
       });
       setBranchTargets(map);
     })();
-  }, []);
+  }, [targetsVersion]);
 
   // Fetch temp-staff actual hours per branch for the currently-viewed week
   useEffect(() => {
@@ -746,14 +747,24 @@ export function TimesheetView() {
     if (!branchesRes.error) setBranches(branchesRes.data || []);
   };
 
+  // Back on the current payroll month, open this week rather than Week 1
+  const goToMonth = (month: Date) => {
+    setCurrentMonth(month);
+    setSelectedWeekIndex(getCurrentPayrollWeekIndex(getPayrollWeeks(month)));
+  };
+
   // Each load gets a number; a reply from an older load (e.g. the user clicked
   // through several weeks quickly) is ignored instead of overwriting the newer week.
   const weekLoadSeq = useRef(0);
   const monthLoadSeq = useRef(0);
+  // Sheets saved while a load was still running: that load may carry their old times, so they are read again after it
+  const loadsRunning = useRef(0);
+  const changedWhileLoading = useRef(new Set<string>());
 
   const fetchData = async (opts?: { weekOnly?: boolean }) => {
     const { weekStart: currentWeekStart, month: currentMonth, filter } = onScreen.current;
     let weekDone = false;
+    loadsRunning.current += 1;
     setLoading(true);
     setWeekFailed(false);
     const weekSeq = ++weekLoadSeq.current;
@@ -867,7 +878,11 @@ export function TimesheetView() {
       // its timesheet, employee and branch was the slowest request on this page and the one that timed out.
       // With a branch or organisation picked, only that part's entries are asked for.
       const datedIdsRequest = fetchAllPages<{ id: string; timesheet_id: string }>((from, to) => {
-        const scoped = filter.branchId || filter.orgId;
+        // A store or a branch-limited HR login asks only for its own branches: without this the database had to check
+        // every branch's days for the month before answering
+        const ownBranches = user?.role === 'manager' && user.branchId ? [user.branchId]
+          : user?.role === 'hr' ? scopedBranchIds : [];
+        const scoped = filter.branchId || filter.orgId || ownBranches.length > 0;
         let query: any = supabase
           .from('timesheet_entries')
           .select(scoped ? 'id, timesheet_id, sheet:timesheets!inner(branch_id, organization_id)' : 'id, timesheet_id')
@@ -875,6 +890,7 @@ export function TimesheetView() {
           .lte('entry_date', format(payroll.end, 'yyyy-MM-dd'));
         if (filter.branchId) query = query.eq('sheet.branch_id', filter.branchId);
         if (filter.orgId) query = query.eq('sheet.organization_id', filter.orgId);
+        if (ownBranches.length > 0) query = query.in('sheet.branch_id', ownBranches);
         return query.order('id').range(from, to);
       });
       const [monthTimesheetsData, datedIds] = await Promise.all([monthTimesheetsRequest, datedIdsRequest]);
@@ -972,13 +988,48 @@ export function TimesheetView() {
     } finally {
       if (weekSeq === weekLoadSeq.current) setLoading(false);
       if (!opts?.weekOnly && monthSeq === monthLoadSeq.current) setMonthLoading(false);
+      loadsRunning.current -= 1;
+      if (loadsRunning.current === 0 && changedWhileLoading.current.size > 0) {
+        const changed = Array.from(changedWhileLoading.current);
+        changedWhileLoading.current.clear();
+        void refreshSheets(changed);
+      }
     }
   };
+
+  // Everything on this tab again: hours, names, targets, locks and temporary staff
+  const refreshAll = () => {
+    void fetchData();
+    void fetchOrganizationsAndBranches();
+    setLockVersion(v => v + 1);
+    setTempVersion(v => v + 1);
+    setFullViewVersion(v => v + 1);
+    setTargetsVersion(v => v + 1);
+  };
+
+  // Back after more than 5 minutes away: others may have changed the hours. Never while something is being edited.
+  const refreshOnReturn = useRef(() => {});
+  refreshOnReturn.current = () => {
+    const editing = showEditPanel || Object.values(inlineEditing).some(days => Object.keys(days || {}).length > 0)
+      || !!document.querySelector('[role="dialog"], [role="alertdialog"], [data-temp-cell]');
+    if (!editing && loadsRunning.current === 0) refreshAll();
+  };
+  useEffect(() => {
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.hidden) { hiddenAt = Date.now(); return; }
+      if (hiddenAt && Date.now() - hiddenAt > 5 * 60 * 1000) refreshOnReturn.current();
+      hiddenAt = 0;
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, []);
 
   // After a save, approval, delete or create: reload only those sheets instead of the whole month for everyone.
   const refreshSheets = async (ids: string[]) => {
     const unique = Array.from(new Set(ids.filter(Boolean)));
     if (unique.length === 0) return;
+    if (loadsRunning.current > 0) unique.forEach(id => changedWhileLoading.current.add(id));
     try {
       const [sheets, sheetEntries] = await Promise.all([
         fetchInBatches(unique, chunk => fetchAllPages((from, to) => supabase
@@ -1086,15 +1137,18 @@ export function TimesheetView() {
   const createAllTimesheets = async () => {
     // Same list as the button's count: people with no sheet here, including those whose only sheet is an empty one
     // left at a branch they moved from (that one is moved over instead of creating a duplicate)
-    const toCreate = employeesWithoutTimesheet;
-    if (toCreate.length === 0) {
+    if (employeesWithoutTimesheet.length === 0) {
       toast.info('All employees already have timesheets for this week');
       return;
     }
-    if (sheetLocked({ branch_id: lockBranchId, week_start_date: format(currentWeekStart, 'yyyy-MM-dd') })) {
+    const weekStartStr = format(currentWeekStart, 'yyyy-MM-dd');
+    const toCreate = employeesWithoutTimesheet.filter(emp => !sheetLocked({ branch_id: emp.branch_id, week_start_date: weekStartStr }));
+    const locked = employeesWithoutTimesheet.length - toCreate.length;
+    if (toCreate.length === 0) {
       toast.error('This payroll period is locked.');
       return;
     }
+    if (locked > 0) toast.info(`${locked} left out: their branch is locked for this payroll month.`);
     setCreatingAll(true);
     const created: string[] = [];
     for (const emp of toCreate) {
@@ -1169,8 +1223,16 @@ export function TimesheetView() {
   };
 
   // Open timesheet editor for a specific employee and week (for monthly view)
+  const openingWeek = useRef(false);
   const openTimesheetEditorForWeek = async (employeeId: string, weekIdx: number, targetBranchName?: string) => {
     checkStore2FA(async () => {
+      if (openingWeek.current) return; // a double click must not start the same timesheet twice
+      openingWeek.current = true;
+      try { await openWeekEditor(employeeId, weekIdx, targetBranchName); } finally { openingWeek.current = false; }
+    });
+  };
+
+  const openWeekEditor = async (employeeId: string, weekIdx: number, targetBranchName?: string) => {
       setSelectedWeekIndex(weekIdx);
       const weekStart = monthWeeks[weekIdx];
       if (!weekStart) return;
@@ -1216,7 +1278,33 @@ export function TimesheetView() {
       } else {
         // Create timesheet for this week
         if (!employee) {
-          toast.error('Employee not found');
+          toast.error('Nothing was recorded for this week, and a new timesheet cannot be started for someone who has left or moved to another branch.');
+          return;
+        }
+        if (sheetLocked({ branch_id: employee.branch_id, week_start_date: weekStartStr })) {
+          toast.error('This payroll period is locked for this branch, so a new timesheet cannot be started.');
+          return;
+        }
+        // One sheet per person per week: they may already have one at another branch
+        const elsewhere = allMonthTimesheets.find(ts => ts.employee_id === employeeId && ts.week_start_date === weekStartStr);
+        if (elsewhere) {
+          if (timesheetHasRecordedTime(elsewhere) || elsewhere.branch_id === employee.branch_id) {
+            toast.error(`${employee.first_name} already has a timesheet this week at ${getTimesheetBranchName(elsewhere)}. Edit that one.`);
+            return;
+          }
+          try {
+            await updateRecord('timesheets', elsewhere.id, { branch_id: employee.branch_id, organization_id: employee.organization_id });
+            const moved: Timesheet = { ...elsewhere, branch_id: employee.branch_id, organization_id: employee.organization_id, branch: employee.branch };
+            const rows = await loadEditorEntries(moved);
+            setSelectedTimesheet(moved);
+            setEntries(rows);
+            editorOriginal.current = new Map(rows.map(r => [r.id as string, editorSignature(r)]));
+            setInlineEditing({});
+            setShowEditPanel(true);
+            void refreshSheets([moved.id]);
+          } catch (error) {
+            toast.error(changeErrorMessage(error, `${employee.first_name}'s empty timesheet at their old branch could not be moved.`));
+          }
           return;
         }
 
@@ -1269,7 +1357,6 @@ export function TimesheetView() {
           toast.error(message);
         }
       }
-    });
   };
 
   const updateEntry = (index: number, field: keyof TimesheetEntry, value: string | number | null) => {
@@ -1318,6 +1405,7 @@ export function TimesheetView() {
     if (!selectedTimesheet) return;
     if (sheetLocked(selectedTimesheet)) { toast.error('This payroll period is locked.'); return; }
     setSaving(true);
+    let savedDays = 0;
     try {
       // Only the days changed in this panel are saved, so a day someone else changed meanwhile (for example in the
       // grid) is not put back to how it was when the panel opened.
@@ -1360,6 +1448,7 @@ export function TimesheetView() {
         if (entryErr) throw new Error(`Could not save ${entry.day_of_week || 'entry'}: ${entryErr.message}`);
         if (!saved || saved.length === 0) throw new Error(NOT_SAVED_LOCKED);
         editorOriginal.current.set(entry.id as string, editorSignature(entry));
+        savedDays += 1;
       }
       // The week's stored totals are kept by the database from all seven days (the same as a grid edit).
 
@@ -1369,10 +1458,20 @@ export function TimesheetView() {
       await refreshSheets([selectedTimesheet.id]);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Failed to save timesheet';
-      toast.error(message);
+      toast.error(savedDays > 0 ? `${message} ${savedDays} day${savedDays === 1 ? ' was' : 's were'} saved before this. Press Save Changes to try the rest again.` : message);
+      if (savedDays > 0) void refreshSheets([selectedTimesheet.id]); // the table must show the days that were saved
     } finally {
       setSaving(false);
     }
+  };
+
+  // Closing the panel (Cancel, the X, or a click beside it) must not throw away typed times without asking
+  const closeEditPanel = () => {
+    if (saving) return;
+    const unsaved = !sheetLocked(selectedTimesheet)
+      && entries.some(e => e.id && editorSignature(e) !== editorOriginal.current.get(e.id));
+    if (unsaved && !window.confirm('Close without saving? The changes made here will be lost.')) return;
+    setShowEditPanel(false);
   };
 
   // Removes one person's whole week. The database removes its daily entries with it.
@@ -1422,6 +1521,18 @@ export function TimesheetView() {
     } catch (error: unknown) {
       const message = changeErrorMessage(error, 'Failed to approve timesheet');
       toast.error(message);
+    }
+  };
+
+  // Back to draft, so it can be corrected and approved again (or deleted). The times are not touched.
+  const undoApproval = async (ts: Timesheet) => {
+    if (sheetLocked(ts)) { toast.error('This payroll period is locked.'); return; }
+    try {
+      await updateRecord('timesheets', ts.id, { status: 'draft', approved_at: null, approved_by: null }, { status: 'approved' });
+      toast.success('Approval removed');
+      await refreshSheets([ts.id]);
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to remove the approval'));
     }
   };
 
@@ -1529,6 +1640,12 @@ export function TimesheetView() {
       endTime = edit.end !== undefined && edit.end !== ''
         ? edit.end
         : (edit.end === '' ? null : entry.shift_end_time || null);
+      // Opened and left without a change: saving would set hours typed by hand (a day with no times) to 0
+      const hhmm = (time: string | null | undefined) => String(time || '').slice(0, 5);
+      if (hhmm(startTime) === hhmm(entry.shift_start_time) && hhmm(endTime) === hhmm(entry.shift_end_time)) {
+        closeEdit();
+        return;
+      }
     }
 
     const actualHours = calculateShiftHours(startTime, endTime, entry.break_duration_minutes || 0);
@@ -1548,6 +1665,8 @@ export function TimesheetView() {
       toast.error(`${dayOfWeek}: ${NOT_SAVED_LOCKED}`, { duration: 8000 });
       return;
     }
+    // A load still running may have read the old time and would put it back
+    if (loadsRunning.current > 0) changedWhileLoading.current.add(timesheet.id);
 
 
     // Do NOT manually update total_worked_hours here - the database trigger
@@ -2020,7 +2139,8 @@ export function TimesheetView() {
 
       const filename = `Timesheet_${format(payroll.end, 'MMM_yyyy')}.xlsx`;
       exportTimesheetWorkbook(weeks, monthlyWithTemporary, filename, `${format(payroll.start, 'dd MMM yyyy')} - ${format(payroll.end, 'dd MMM yyyy')}`);
-      toast.success('Formatted Excel timesheet exported.');
+      if (searchQuery.trim()) toast.warning(`Only staff matching "${searchQuery.trim()}" are in this file. Clear the search box and export again for everyone.`, { duration: 10000 });
+      else toast.success('Formatted Excel timesheet exported.');
     } catch (error) {
       console.error('Timesheet Excel export failed:', error);
       toast.error('Could not create the formatted Excel timesheet.');
@@ -2082,11 +2202,11 @@ export function TimesheetView() {
               </Tabs>
 
               <div className="flex items-center gap-1 bg-background rounded-lg p-1 shadow-sm">
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { setCurrentMonth(subMonths(currentMonth, 1)); setSelectedWeekIndex(0); }}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Previous payroll month" onClick={() => goToMonth(subMonths(currentMonth, 1))}>
                   <ChevronLeft className="h-4 w-4" />
                 </Button>
                 <span className="px-3 text-sm font-medium min-w-[100px] text-center">{format(getPayrollPeriod(currentMonth).end, 'MMM yyyy')}</span>
-                <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => { setCurrentMonth(addMonths(currentMonth, 1)); setSelectedWeekIndex(0); }}>
+                <Button variant="ghost" size="icon" className="h-8 w-8" aria-label="Next payroll month" onClick={() => goToMonth(addMonths(currentMonth, 1))}>
                   <ChevronRight className="h-4 w-4" />
                 </Button>
               </div>
@@ -2131,7 +2251,7 @@ export function TimesheetView() {
               {/* Monthly Lock/Submit */}
               <TimesheetMonthLock
                 branchId={user?.role === 'manager' ? user?.branchId || null : (selectedBranch || null)}
-                organizationId={user?.role === 'manager' ? user?.organizationId : selectedOrg || null}
+                organizationId={user?.role === 'manager' ? user?.organizationId : (selectedOrg || branches.find(b => b.id === selectedBranch)?.organization_id || null)}
                 monthStart={getPayrollPeriod(currentMonth).start}
                 onChanged={() => setLockVersion(v => v + 1)}
               />
@@ -2239,6 +2359,9 @@ export function TimesheetView() {
           </CardContent>
         </Card>
       </div>
+      {viewTab === 'weekly' && entryView === 'full' && (
+        <p className="-mt-2 text-xs text-muted-foreground">The figures above and the Create All button are for Week {selectedWeekIndex + 1} only. Each week's own totals are below.</p>
+      )}
 
       {/* Store Account Security Banner for Weekly Scheduling */}
       {user?.role === 'manager' && (
@@ -2361,12 +2484,17 @@ export function TimesheetView() {
             className="pl-10 bg-background shadow-sm" 
           />
         </div>
+        <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" onClick={refreshAll} disabled={loading || monthLoading} className="shadow-sm">
+          <RefreshCw className={`h-4 w-4 mr-2 ${loading || monthLoading ? 'animate-spin' : ''}`} /> Refresh
+        </Button>
         {viewTab === 'weekly' && !loading && !weekFailed && employeesWithoutTimesheet.length > 0 && (
           <Button onClick={() => checkStoreVerification(createAllTimesheets)} disabled={creatingAll} className="shadow-sm">
             {creatingAll ? <Loader2 className="h-4 w-4 mr-2 animate-spin" /> : <Plus className="h-4 w-4 mr-2" />}
-            {creatingAll ? 'Creating...' : `Create All (${employeesWithoutTimesheet.length})`}
+            {creatingAll ? 'Creating...' : `Create All for Week ${selectedWeekIndex + 1} (${employeesWithoutTimesheet.length})`}
           </Button>
         )}
+        </div>
       </div>
 
       {viewTab === 'weekly' && entryView === 'full' ? (
@@ -2431,6 +2559,17 @@ export function TimesheetView() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
+                  {Object.keys(groupedTimesheets).length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={21} className="py-8 text-center text-sm text-muted-foreground">
+                        {searchQuery.trim()
+                          ? `Nobody matching "${searchQuery.trim()}" has a timesheet this week.`
+                          : employeesWithoutTimesheet.length > 0
+                            ? 'No timesheets for this week yet. Use the Create All button above to start them.'
+                            : 'No timesheets for this week.'}
+                      </TableCell>
+                    </TableRow>
+                  )}
                   {Object.entries(groupedTimesheets).map(([branchName, data]) => (
                     <React.Fragment key={branchName}>
                       {/* Branch Header */}
@@ -2440,7 +2579,8 @@ export function TimesheetView() {
                             <span>📍 {branchName}</span>
                             <Badge variant="secondary" className="text-[10px]">{data.timesheets.length} staff</Badge>
                             {(() => {
-                              const branchId = data.timesheets[0]?.employee?.branch_id;
+                              // The branch the hours were worked at: a person's own branch changes when they move
+                              const branchId = data.timesheets[0]?.branch_id || data.timesheets[0]?.employee?.branch_id;
                               const target = branchId ? branchTargets[branchId] : undefined;
                               const tempHrs = branchId ? (tempHoursByBranch[branchId] || 0) : 0;
                               const scheduled = data.totals.worked + tempHrs;
@@ -2488,7 +2628,10 @@ export function TimesheetView() {
                         return (
                           <TableRow key={ts.id} className={idx % 2 === 0 ? 'bg-background' : 'bg-muted/20'}>
                             <TableCell className="sticky left-0 bg-inherit z-10 font-medium">
-                              {ts.employee?.first_name?.toUpperCase()}
+                              {`${ts.employee?.first_name || ''} ${ts.employee?.last_name || ''}`.trim().toUpperCase()}
+                              {ts.status === 'approved' && (
+                                <Badge variant="outline" className="ml-1 px-1 py-0 text-[9px] border-emerald-300 bg-emerald-50 text-emerald-700">Approved</Badge>
+                              )}
                               {!editingDisabled && sheetLocked(ts) && (
                                 <span title="This branch's payroll month is locked: read-only"><Lock className="inline h-3 w-3 ml-1 text-amber-600" /></span>
                               )}
@@ -2640,14 +2783,30 @@ export function TimesheetView() {
                                   variant="ghost" 
                                   size="icon" 
                                   className="h-6 w-6"
+                                  title="Edit timesheet"
+                                  aria-label="Edit timesheet"
                                   onClick={() => checkStoreVerification(() => openTimesheetEditor(ts))}
                                 >
                                   <Edit3 className="h-3 w-3" />
                                 </Button>
-                                {ts.status !== 'approved' && (
+                                {ts.status === 'approved' && canExport && !sheetLocked(ts) && (
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="h-6 w-6 text-amber-600"
+                                    title="Undo approval"
+                                    aria-label="Undo approval"
+                                    onClick={() => checkStoreVerification(() => undoApproval(ts))}
+                                  >
+                                    <Undo2 className="h-3 w-3" />
+                                  </Button>
+                                )}
+                                {ts.status !== 'approved' && !sheetLocked(ts) && (
                                   <Button 
                                     variant="ghost" 
                                     size="icon" 
+                                    title="Approve timesheet"
+                                    aria-label="Approve timesheet"
                                     className="h-6 w-6 text-emerald-600"
                                     onClick={() => checkStoreVerification(() => approveTimesheet(ts.id))}
                                   >
@@ -2772,7 +2931,7 @@ export function TimesheetView() {
                         {Object.values(branchData).map((emp, idx) => (
                           <TableRow key={emp.employee.id} className={idx % 2 === 0 ? 'bg-background' : 'bg-muted/20'}>
                             <TableCell className="sticky left-0 bg-inherit z-10 font-medium">
-                              {emp.employee.first_name?.toUpperCase()}
+                              {`${emp.employee.first_name || ''} ${emp.employee.last_name || ''}`.trim().toUpperCase()}
                             </TableCell>
                             {emp.weeklyHours.map((h, i) => (
                               <TableCell 
@@ -2874,7 +3033,7 @@ export function TimesheetView() {
       )}
 
       {/* Edit Side Panel */}
-      <Sheet open={showEditPanel} onOpenChange={setShowEditPanel}>
+      <Sheet open={showEditPanel} onOpenChange={open => { if (!open) closeEditPanel(); }}>
         <SheetContent className="w-full sm:max-w-lg overflow-y-auto">
           <SheetHeader>
             <SheetTitle className="flex items-center gap-2">
@@ -2900,7 +3059,7 @@ export function TimesheetView() {
                     <div>
                       <p className="text-sm font-medium">Apply to All Days</p>
                       <p className="text-xs text-muted-foreground">
-                        Copy first in-payroll day's timing to all editable days
+                        Copy first in-payroll day's timing to all editable days (holiday and sick days are left alone)
                       </p>
                     </div>
                     <Button 
@@ -2917,6 +3076,8 @@ export function TimesheetView() {
                         
                         const updated = entries.map((entry) => {
                           if (entry.id === firstEntry.id || !isDateStringInPayrollPeriod(entry.entry_date, currentMonth)) return entry;
+                          // A holiday or sick day must not get a shift on top of it
+                          if (Number(entry.holiday_hours) > 0 || Number(entry.sick_hours) > 0) return entry;
                           
                           const newEntry = { ...entry };
                           newEntry.shift_start_time = firstEntry.shift_start_time;
@@ -2984,7 +3145,7 @@ export function TimesheetView() {
                   <div className="flex items-center gap-2">
                     <span className="text-xs text-muted-foreground">{format(parseLocalDate(entry.entry_date), 'dd MMM yyyy')}</span>
                     {!canEditDate && (
-                      <Badge variant="outline" className="text-[10px] text-muted-foreground">Outside payroll</Badge>
+                      <Badge variant="outline" className="text-[10px] text-muted-foreground">{isDateStringInPayrollPeriod(entry.entry_date, currentMonth) ? 'Locked' : 'Outside payroll'}</Badge>
                     )}
                     {/* Space is always kept so the day does not shift when the first time is typed */}
                     {(
@@ -3103,7 +3264,7 @@ export function TimesheetView() {
           </div>
 
           <SheetFooter className="flex gap-2">
-            <Button variant="outline" onClick={() => setShowEditPanel(false)}>Cancel</Button>
+            <Button variant="outline" onClick={closeEditPanel} disabled={saving}>Cancel</Button>
             <Button onClick={saveTimesheet} disabled={saving || sheetLocked(selectedTimesheet)}>
               {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : <Save className="h-4 w-4 mr-2" />}
               Save Changes

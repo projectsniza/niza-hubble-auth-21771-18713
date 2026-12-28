@@ -73,6 +73,8 @@ export interface EmployeeBalance {
 }
 
 const LEFT_STATUSES = ['inactive', 'terminated', 'deleted'];
+// Always listed. Everyone else (leavers, people still being onboarded) only when they have hours in the year.
+const CURRENT_STATUSES = ['active', 'on_leave'];
 const MONTHS = ['April', 'May', 'June', 'July', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar'];
 const DEFAULT_WEEKLY_HOURS = 40;
 const DEFAULT_HOLIDAY_DAYS = 28;
@@ -191,7 +193,7 @@ export function HolidayBalance() {
         // People who have left are kept for the holiday year they worked in (dropped below when they have no hours in it)
         let query = supabase.from('employees')
           .select('id, first_name, last_name, organization_id, branch_id, status, branch:branches(name)')
-          .in('status', ['active', ...LEFT_STATUSES]);
+          .in('status', [...CURRENT_STATUSES, 'onboarding', 'awaiting_approval', 'awaiting_signature', ...LEFT_STATUSES]);
         if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
         if (user?.branchIds?.length) query = query.in('branch_id', user.branchIds);
         return query.order('id').range(from, to);
@@ -211,12 +213,18 @@ export function HolidayBalance() {
       // straddle into the fiscal year (and the upper bound similarly forward).
       const fetchStart = new Date(yearStart.getFullYear(), yearStart.getMonth(), yearStart.getDate() - 10);
       const fetchEnd = new Date(yearEnd.getFullYear(), yearEnd.getMonth(), yearEnd.getDate() + 10);
-      const timesheets = await fetchAllPages<any>((from, to) => supabase
-        .from('timesheets')
-        .select('id, employee_id, week_start_date')
-        .gte('week_start_date', format(fetchStart, 'yyyy-MM-dd'))
-        .lt('week_start_date', format(fetchEnd, 'yyyy-MM-dd'))
-        .order('id').range(from, to));
+      const loadSheets = (ids?: string[]) => fetchAllPages<any>((from, to) => {
+        let query = supabase
+          .from('timesheets')
+          .select('id, employee_id, week_start_date')
+          .gte('week_start_date', format(fetchStart, 'yyyy-MM-dd'))
+          .lt('week_start_date', format(fetchEnd, 'yyyy-MM-dd'));
+        if (ids) query = query.in('employee_id', ids);
+        return query.order('id').range(from, to);
+      });
+      // A login limited to some branches asks only for its own people, not for the whole company's year
+      const limited = (user?.role === 'manager' && !!user.branchId) || !!user?.branchIds?.length;
+      const timesheets = limited ? await fetchInBatches([...listedIds] as string[], ids => loadSheets(ids)) : await loadSheets();
 
       // Per-day entries — bucket by entry_date so weeks straddling the 21st
       // (payroll cycle boundary) split correctly between cycles.
@@ -262,8 +270,8 @@ export function HolidayBalance() {
         });
       });
 
-      // Leavers stay only when they have hours in this holiday year
-      const shown = employees.filter(emp => !LEFT_STATUSES.includes(emp.status) || entriesByEmpDate.has(emp.id));
+      // Leavers and people still being onboarded are listed only when they have hours in this holiday year
+      const shown = employees.filter(emp => CURRENT_STATUSES.includes(emp.status) || entriesByEmpDate.has(emp.id));
       const employeeIds = shown.map(employee => employee.id);
       const [contracts, holidayBalances] = await Promise.all([
         fetchInBatches<string, any>(employeeIds, ids => fetchAllPages((from, to) => supabase.from('employee_contracts')
@@ -364,6 +372,7 @@ export function HolidayBalance() {
 
   const recalculateAll = async () => {
     setRecalculating(true);
+    if (view === 'ref') void fetchPayrollNotes();
     if (await fetchData()) toast.success('All balances recalculated');
     setRecalculating(false);
   };
@@ -503,6 +512,11 @@ export function HolidayBalance() {
   const exportRefCsv = () => {
     if (!canExport) {
       toast.error('Only Super Admin, Admin, and HR can export holiday balances.');
+      return;
+    }
+    // Without this the file could be saved with every rate and note blank
+    if (!notesReady || loading || failed) {
+      toast.info('The hours and payroll notes are not fully loaded yet. Try again in a moment, or press Refresh.');
       return;
     }
     const csvCell = (v: string) => (/[",\n]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v);

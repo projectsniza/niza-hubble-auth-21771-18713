@@ -162,7 +162,7 @@ export function ShopTargetHoursReport() {
       const aoa: any[] = [
         ['Niza Group of Companies'],
         ['Stores Working Hours Details'],
-        [`For the month of ${format(start, 'MMM yyyy')} (${format(start, 'dd/MM')} – ${format(end, 'dd/MM/yyyy')})`],
+        [`For the month of ${format(end, 'MMM yyyy')} (${format(start, 'dd/MM')} – ${format(end, 'dd/MM/yyyy')})`],
         [],
         header1,
         header2,
@@ -188,8 +188,8 @@ export function ShopTargetHoursReport() {
 
       const ws = XLSX.utils.aoa_to_sheet(aoa);
       const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, format(start, 'MMM yy'));
-      XLSX.writeFile(wb, `Shop_Target_Hours_${format(start, 'MMM_yyyy')}.xlsx`);
+      XLSX.utils.book_append_sheet(wb, ws, format(end, 'MMM yy'));
+      XLSX.writeFile(wb, `Shop_Target_Hours_${format(end, 'MMM_yyyy')}.xlsx`);
     } catch (e: any) {
       toast.error('Failed to export: ' + (e?.message || e));
     }
@@ -210,7 +210,7 @@ export function ShopTargetHoursReport() {
         <div className="flex flex-col md:flex-row md:items-center gap-3 justify-between">
           <CardTitle className="text-sm font-semibold flex items-center gap-2">
             <FileSpreadsheet className="h-4 w-4 text-blue-600" />
-            Shop Target Hours — {format(start, 'MMM yyyy')}
+            Shop Target Hours — {format(end, 'MMM yyyy')}
           </CardTitle>
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-1 rounded-md border bg-background">
@@ -260,6 +260,9 @@ export function ShopTargetHoursReport() {
               </TableRow>
             </TableHeader>
             <TableBody>
+              {rows.length === 0 && (
+                <TableRow><TableCell colSpan={5 + weeks.length} className="text-center text-muted-foreground py-6">No hours or targets for this period</TableCell></TableRow>
+              )}
               {grouped.map((g, gi) => (
                 <React.Fragment key={gi}>
                   {g.items.map((r, i) => (

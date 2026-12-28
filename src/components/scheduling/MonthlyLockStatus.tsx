@@ -9,6 +9,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { format, addMonths, subMonths } from 'date-fns';
 import { toast } from 'sonner';
+import { changeErrorMessage, deleteRecord } from '@/lib/recordChanges';
 
 interface BranchRow {
   id: string;
@@ -31,7 +32,11 @@ const getPayrollMonthStart = (month: Date) => new Date(month.getFullYear(), mont
 
 export function MonthlyLockStatus() {
   const { user } = useAuth();
-  const [currentMonth, setCurrentMonth] = useState<Date>(new Date());
+  const [currentMonth, setCurrentMonth] = useState<Date>(() => {
+    // Before the 21st the running payroll month is the one that began last month
+    const today = new Date();
+    return today.getDate() < 21 ? subMonths(today, 1) : today;
+  });
   const [branches, setBranches] = useState<BranchRow[]>([]);
   const [locks, setLocks] = useState<LockRow[]>([]);
   const [search, setSearch] = useState('');
@@ -84,8 +89,9 @@ export function MonthlyLockStatus() {
 
   const handleUnlock = async (lockId: string, branchName: string) => {
     if (!confirm(`Unlock monthly schedule for ${branchName}?`)) return;
-    const { error } = await supabase.from('timesheet_month_locks').delete().eq('id', lockId);
-    if (error) { toast.error(error.message); return; }
+    try {
+      await deleteRecord('timesheet_month_locks', lockId);
+    } catch (error) { toast.error(changeErrorMessage(error, 'Could not unlock')); return; }
     toast.success(`${branchName} unlocked`);
     fetchData();
   };

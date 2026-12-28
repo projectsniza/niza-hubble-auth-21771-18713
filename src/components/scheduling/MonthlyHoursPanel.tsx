@@ -80,21 +80,35 @@ export function MonthlyHoursPanel() {
         if (cancelled) return;
         if (!ids.length) { setRows([]); return; }
 
-        // Include the Monday containing payroll start so all dated entries can be matched.
-        const ts: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase.from('timesheets')
-          .select('id, employee_id').in('employee_id', idChunk)
-          .gte('week_start_date', format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd'))
+        // The holiday year so far and this month overlap almost completely, so both are read in one go
+        const yearStart = new Date(end.getFullYear(), 3, 1); // April 1 of same year as end
+        const hyStart = end < yearStart ? new Date(end.getFullYear() - 1, 3, 1) : yearStart;
+        const hyStartStr = format(hyStart, 'yyyy-MM-dd');
+        // Monday of the first week of each, so all dated entries can be matched
+        const monthMonday = format(startOfWeek(start, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+        const yearMonday = format(startOfWeek(hyStart, { weekStartsOn: 1 }), 'yyyy-MM-dd');
+        const sheets: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase.from('timesheets')
+          .select('id, employee_id, week_start_date').in('employee_id', idChunk)
+          .gte('week_start_date', monthMonday < yearMonday ? monthMonday : yearMonday)
           .lte('week_start_date', endStr).order('id').range(from, to)));
+        if (cancelled) return;
+        // Blank days add nothing to any figure here; leaving them out roughly halves the download
+        const allEntries: any[] = await fetchInBatches(sheets.map(t => t.id), idChunk => fetchAllPages((from, to) => supabase
+          .from('timesheet_entries')
+          .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
+          .in('timesheet_id', idChunk).gte('entry_date', startStr < hyStartStr ? startStr : hyStartStr).lte('entry_date', endStr)
+          .or('shift_start_time.not.is.null,shift_end_time.not.is.null,actual_hours.neq.0,holiday_hours.neq.0,sick_hours.neq.0')
+          .order('id').range(from, to)));
+        if (cancelled) return;
+
+        const ts = sheets.filter(t => t.week_start_date >= monthMonday);
         const tsIds = ts.map(t => t.id);
         const tsByEmp: Record<string, string[]> = {};
         (ts || []).forEach(t => { (tsByEmp[t.employee_id] ||= []).push(t.id); });
 
         let entriesByEmp: Record<string, { w: number; h: number; s: number }> = {};
         if (tsIds.length) {
-          const ents: any[] = await fetchInBatches(tsIds, tsChunk => fetchAllPages((from, to) => supabase
-            .from('timesheet_entries').select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours, sick_hours')
-            .in('timesheet_id', tsChunk).gte('entry_date', startStr).lte('entry_date', endStr)
-            .order('id').range(from, to)));
+          const ents = allEntries.filter(e => e.entry_date >= startStr);
           const empByTs: Record<string, string> = {};
           (ts || []).forEach(t => { empByTs[t.id] = t.employee_id; });
           const bestByEmployeeDate = new Map<string, { employeeId: string; entry: any; activity: number }>();
@@ -116,25 +130,12 @@ export function MonthlyHoursPanel() {
 
         // Accumulated holiday balance through end of this month
         // Sum approved entries from holiday year start (April 1) up to end-of-month.
-        const yearStart = new Date(end.getFullYear(), 3, 1); // April 1 of same year as end
-        const hyStart = end < yearStart ? new Date(end.getFullYear() - 1, 3, 1) : yearStart;
-        const hyStartStr = format(hyStart, 'yyyy-MM-dd');
-
-        if (cancelled) return;
-        const allTs: any[] = await fetchInBatches(ids, idChunk => fetchAllPages((from, to) => supabase
-          .from('timesheets').select('id, employee_id')
-          .in('employee_id', idChunk)
-          .gte('week_start_date', format(startOfWeek(hyStart, { weekStartsOn: 1 }), 'yyyy-MM-dd'))
-          .lte('week_start_date', endStr).order('id').range(from, to)));
+        const allTs = sheets.filter(t => t.week_start_date >= yearMonday);
 
         const ytdEntriesByEmp: Record<string, { worked: number; holiday: number }> = {};
         const bestYtdEntryByEmployeeDate = new Map<string, { employeeId: string; entry: any; activity: number }>();
         const employeeByTimesheet = new Map(allTs.map(t => [t.id, t.employee_id]));
-        const ytdEntries = await fetchInBatches(allTs.map(t => t.id), idChunk => fetchAllPages((from, to) => supabase
-          .from('timesheet_entries')
-          .select('timesheet_id, entry_date, actual_hours, shift_start_time, shift_end_time, break_duration_minutes, holiday_hours')
-          .in('timesheet_id', idChunk).gte('entry_date', hyStartStr).lte('entry_date', endStr)
-          .order('id').range(from, to)));
+        const ytdEntries = allEntries.filter(e => e.entry_date >= hyStartStr);
         ytdEntries.forEach((entry: any) => {
           const employeeId = employeeByTimesheet.get(entry.timesheet_id);
           if (!employeeId) return;

@@ -9,6 +9,8 @@ import { Badge } from '@/components/ui/badge';
 import { Label } from '@/components/ui/label';
 import { Search, Save, Target, AlertTriangle, CheckCircle2 } from 'lucide-react';
 import { toast } from 'sonner';
+import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 
 interface BranchRow {
   id: string;
@@ -72,7 +74,9 @@ export function BranchHourTargets() {
         };
       });
       setTargets(map);
-      setDrafts(prev => savedBranchId ? { ...prev, [savedBranchId]: initialDrafts[savedBranchId] } : initialDrafts);
+      setDrafts(prev => savedBranchId
+        ? { ...prev, [savedBranchId]: initialDrafts[savedBranchId] || { target: '', low: '', high: '' } }
+        : initialDrafts);
     } catch (error) {
       // Empty boxes would look like "no target", and saving them would overwrite the real one
       console.error('Hour targets could not be loaded:', error);
@@ -105,6 +109,10 @@ export function BranchHourTargets() {
 
   const saveBranch = async (branch: BranchRow) => {
     const draft = drafts[branch.id] || { target: '', low: '', high: '' };
+    if (!draft.target && !draft.low && !draft.high) {
+      toast.error(targets[branch.id]?.id ? 'To take the target away, use the bin button.' : 'Enter the target hours first');
+      return;
+    }
     const target = draft.target === '' ? 0 : Number(draft.target);
     const low = draft.low === '' ? 0 : Number(draft.low);
     const high = draft.high === '' ? 0 : Number(draft.high);
@@ -131,11 +139,7 @@ export function BranchHourTargets() {
       };
 
       if (existing?.id) {
-        const { error } = await supabase
-          .from('branch_weekly_hour_targets')
-          .update(payload)
-          .eq('id', existing.id);
-        if (error) throw error;
+        await updateRecord('branch_weekly_hour_targets', existing.id, payload);
       } else {
         const { error } = await supabase
           .from('branch_weekly_hour_targets')
@@ -276,6 +280,20 @@ export function BranchHourTargets() {
                       <Save className="h-3.5 w-3.5" />
                       {isSaving ? 'Saving…' : 'Save'}
                     </Button>
+                    {targets[branch.id]?.id && (
+                      <ConfirmDeleteButton
+                        className="h-9 w-9"
+                        label="Remove target"
+                        title={`Remove the hour target for ${branch.name}?`}
+                        description="The branch will no longer show LOW, HIGH or ON TARGET. Timesheets are not changed."
+                        confirmText="Remove"
+                        successMessage={`Target removed for ${branch.name}`}
+                        onConfirm={async () => {
+                          await deleteRecord('branch_weekly_hour_targets', targets[branch.id].id as string);
+                          await fetchData(branch.id);
+                        }}
+                      />
+                    )}
                   </div>
                 </div>
               );
