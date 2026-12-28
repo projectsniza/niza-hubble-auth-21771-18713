@@ -39,7 +39,7 @@ export default function DataStatus() {
       const r = await syncFuelPrices();
       setSync(r.sync);
       if (r.result.changed) toast.success(`New prices loaded: ${r.result.rows ?? 0} stations`);
-      else toast.info('Already up to date: nothing new has been published anything new.');
+      else toast.info(r.result.reason || 'Already up to date.');
     } catch (e) {
       toast.error((e as Error).message);
       await load();
@@ -53,7 +53,8 @@ export default function DataStatus() {
     try {
       const r = await refreshFuelPrices();
       setSync(r.sync);
-      toast.success(`Prices loaded: ${r.result.rows ?? 0} stations`);
+      if (r.result.changed) toast.success(`Prices loaded: ${r.result.rows ?? 0} stations`);
+      else toast.info(r.result.reason || 'Nothing was updated.');
     } catch (e) {
       toast.error((e as Error).message);
       await load();
@@ -72,8 +73,8 @@ export default function DataStatus() {
           Data & Refresh
         </h1>
         <p className="text-sm text-muted-foreground mt-1">
-          Searches always answer straight away from the saved copy. The app checks for new prices and updates its saved copy
-          only when something new has been published. No old data is kept.
+          Prices come from Fuel Finder, the UK government's official service. Searches always answer straight away from the
+          saved copy, which is updated in the background. No old data is kept.
         </p>
       </div>
 
@@ -100,11 +101,11 @@ export default function DataStatus() {
                 {sync?.status === 'error' && <Badge variant="destructive">Last update failed</Badge>}
                 {(!sync || sync.status === 'never') && <Badge variant="outline">Not loaded yet</Badge>}
               </dd>
-              <dt className="text-muted-foreground">Prices published</dt>
+              <dt className="text-muted-foreground">Newest station price</dt>
               <dd>{when(sync?.source_published_at)}</dd>
               <dt className="text-muted-foreground">Loaded into the app</dt>
               <dd>{when(sync?.last_fetched_at)}</dd>
-              <dt className="text-muted-foreground">Last checked for new data</dt>
+              <dt className="text-muted-foreground">Last update started</dt>
               <dd>{when(sync?.last_checked_at)}</dd>
               <dt className="text-muted-foreground">Stations saved</dt>
               <dd>{sync?.row_count?.toLocaleString('en-GB') ?? 0}</dd>
@@ -124,7 +125,7 @@ export default function DataStatus() {
           <div className="flex flex-wrap gap-2">
             <Button onClick={check} disabled={busy !== null || loading} className="gap-2">
               {busy === 'check' ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
-              Check for new data
+              Update prices
             </Button>
             <Button onClick={force} disabled={busy !== null || loading} variant="outline" className="gap-2">
               {busy === 'force' ? <Loader2 className="h-4 w-4 animate-spin" /> : <DownloadCloud className="h-4 w-4" />}
@@ -140,12 +141,12 @@ export default function DataStatus() {
         </CardHeader>
         <CardContent className="text-sm space-y-2 text-muted-foreground">
           <p>
-            New prices are published about once a day. Each check only asks "has anything new been published?" and updates nothing
-            unless the answer is yes. When there are new prices, they replace the saved copy: stations that are gone are deleted and no history is kept.
+            Stations must report a price change to Fuel Finder within 30 minutes. Each update takes about a minute and replaces the
+            saved copy: stations that are closed or gone are removed and no history is kept.
           </p>
           <p>
-            A check starts in the background whenever someone searches and the last check was over an hour ago, so a search never waits for it.
-            For checks even when nobody is using the app, an hourly schedule can be switched on in Supabase (Cron).
+            An update starts in the background whenever someone searches and the last one was over 30 minutes ago, so a search never waits for it.
+            For updates even when nobody is using the app, an hourly schedule can be switched on in Supabase (Cron).
           </p>
         </CardContent>
       </Card>

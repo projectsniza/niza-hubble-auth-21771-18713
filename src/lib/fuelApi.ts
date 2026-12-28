@@ -56,8 +56,11 @@ export interface FuelSync {
   error: string | null;
 }
 
+// The government's Fuel Finder service only answers from the UK, so the function must run in London wherever the user is.
+const FUNCTION = 'fuel-prices?forceFunctionRegion=eu-west-2';
+
 async function call<T>(body: Record<string, unknown>): Promise<T & { success: true }> {
-  const { data, error } = await supabase.functions.invoke('fuel-prices', { body });
+  const { data, error } = await supabase.functions.invoke(FUNCTION, { body });
   if (error) throw new Error(error.message || 'The fuel prices service could not be reached');
   if (!data?.success) throw new Error(data?.error || 'The fuel prices service returned an error');
   return data;
@@ -69,13 +72,13 @@ export const searchFuelStations = (params: FuelSearchParams) =>
 export const getFuelStatus = () =>
   call<{ sync: FuelSync | null; source_configured: boolean }>({ action: 'status' });
 
-/** Check whether the source published new data and download it only if so. */
+/** Fetch the official prices again, unless that was done in the last 10 minutes. */
 export const syncFuelPrices = () =>
   call<{ result: { changed: boolean; reason?: string; rows?: number }; sync: FuelSync | null }>({ action: 'sync' });
 
-/** Download now, even if nothing new was published. */
+/** Fetch the official prices now. */
 export const refreshFuelPrices = () =>
-  call<{ result: { rows?: number; skipped?: number | string }; sync: FuelSync | null }>({ action: 'refresh', force: true });
+  call<{ result: { changed: boolean; reason?: string; rows?: number; skipped?: number }; sync: FuelSync | null }>({ action: 'refresh', force: true });
 
 export const KM_PER_MILE = 1.609344;
 
