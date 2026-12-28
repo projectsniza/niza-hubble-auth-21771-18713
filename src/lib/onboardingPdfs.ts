@@ -675,7 +675,8 @@ export async function buildCompleteContractPdf({
     doc.setFont('helvetica', isBold ? 'bold' : 'normal');
     const lines = doc.splitTextToSize(text, contentWidth - indent);
     checkPageBreak(lines.length * lineHeight + 2);
-    doc.text(lines, margin + indent, y, { align: 'left' });
+    // Straight on both edges; the last line of a paragraph stays left-aligned.
+    doc.text(lines, margin + indent, y, { align: 'justify', maxWidth: contentWidth - indent });
     y += lines.length * lineHeight + 2;
   };
 
@@ -758,7 +759,7 @@ export async function buildCompleteContractPdf({
   // 1. Appointment
   addSectionTitle('1. Appointment');
   addText('1.1. The Employer will employ you on the terms and conditions set out in this contract.');
-  addText(`1.2. Your employment with the Employer under this contract will commence on the date hereof ${commencementDate} (The Commencement Date).`);
+  addText(`1.2. Your employment with the Employer under this contract will commence on the date hereof ${formatDateDDMMYYYY(commencementDate)} (The Commencement Date).`);
   addText('1.3. Your period of continuous employment with the Employer commenced on the Commencement Date, and no period of employment with any previous employer counts as part of your period of continuous employment with the Employer.');
   addText('1.4. You warrant to the Employer that you have the unconditional right to work in the U.K. Should this right be withdrawn, or should your status materially change, you agree to notify the Employer immediately. The Employer reserves the right to terminate your employment, with or without notice (as appropriate), should your right to work in the U.K. be withdrawn.');
   addText('1.5. Any misrepresentation of your employment status is a serious disciplinary offence which may result in your dismissal.');
@@ -943,94 +944,82 @@ export async function buildCompleteContractPdf({
   addSectionTitle('18. Collective Agreement');
   addText('There is no collective agreement which directly affects your employment.');
 
-  // 19. Entire agreement
-  addSectionTitle('19. Entire agreement');
-  addText('19.1. This contract is the entire agreement between you and the Employer in relation to its subject matter and replaces all previous agreements and arrangements (whether written or oral, express, or implied) relating to your employment by the Employer. Any such previous agreements and arrangements will be deemed to have been terminated by mutual consent as from the date of this contract.');
-  addText('19.2. The information contained in this contract contains the particulars required for a written statement under Section 1 of the Employment Rights Act 1996.');
-
-  // Signatures — keep the heading with the whole employee block on one page
-  y += 10;
-  checkPageBreak(75);
-  addSectionTitle('AGREED by the parties');
-  
-  doc.setFontSize(10);
-  doc.setFont('helvetica', 'normal');
-
-  // ── Employee Section ──
-  const empSig = contractData.employee_signature_data || contractData.employee_signature;
-  if (empSig && typeof empSig === 'string' && empSig.startsWith('data:image')) {
-    try {
-      doc.addImage(empSig, 'PNG', margin, y, 60, 15);
-      y += 18;
-    } catch {}
-  }
-  doc.text('______________________________', margin, y);
-  y += 5;
-  doc.setFontSize(8);
-  doc.text('(Employee Signature)', margin, y);
-  doc.setFontSize(10);
-  y += 8;
-
-  doc.text('I agree to the above terms', margin, y);
-  y += 10;
-
-  doc.setFont('helvetica', 'normal');
-  doc.text('Signed: ', margin, y);
-  const signedLabelWidth = doc.getTextWidth('Signed: ');
-  doc.setFont('helvetica', 'bold');
-  doc.text(empName?.toUpperCase() || '______________________________', margin + signedLabelWidth, y);
-  doc.setFont('helvetica', 'normal');
-  y += 7;
-  
-  const empSignDate = formatDateDDMMYYYY(contractData.employee_signed_date || contractData.contract_date);
-  doc.text(`Date: ${empSignDate || '______________________________'}`, margin, y);
-  y += 25;
-
-  // ── Employer Section ── keep the whole block together on one page
-  checkPageBreak(60);
-
-  const employerSig = approvalData?.employer_signature || contractData.employer_signature;
-  const employerSigType = approvalData?.employer_signature_type || contractData.employer_signature_type;
-  
-  if (employerSig && (employerSigType === 'drawn' || employerSigType === 'uploaded') && typeof employerSig === 'string' && employerSig.startsWith('data:image')) {
-    try {
-      doc.addImage(employerSig, 'PNG', margin, y, 60, 15);
-      y += 18;
-    } catch {}
-  } else if (employerSig && employerSigType === 'typed') {
-    doc.setFont('helvetica', 'bolditalic');
-    doc.setFontSize(14);
-    doc.text(employerSig, margin, y);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    y += 12;
-  }
-  doc.text('______________________________', margin, y);
-  y += 5;
-  doc.setFontSize(8);
-  doc.text('(Authorized Signature)', margin, y);
-  doc.setFontSize(10);
-  y += 10;
-
-  doc.setFont('helvetica', 'normal');
-  doc.text('Signed on behalf of the Employer', margin, y);
-  y += 10;
-  
+  // 19. Entire agreement, followed by both signatures. They always share a page, so nobody
+  // ever signs a sheet that carries no contract text.
+  const closingClauses = [
+    '19.1. This contract is the entire agreement between you and the Employer in relation to its subject matter and replaces all previous agreements and arrangements (whether written or oral, express, or implied) relating to your employment by the Employer. Any such previous agreements and arrangements will be deemed to have been terminated by mutual consent as from the date of this contract.',
+    '19.2. The information contained in this contract contains the particulars required for a written statement under Section 1 of the Employment Rights Act 1996.',
+  ];
+  const signatureGap = 10;
+  const signatureWidth = (contentWidth - signatureGap) / 2;
   const employerNameVal = approvalData?.employer_name || contractData.employer_name || (approvalData?.contract_content as any)?.employer_name || '';
-  if (employerNameVal) {
-    doc.setFont('helvetica', 'bold');
-    doc.text(employerNameVal.toUpperCase(), margin, y);
-    doc.setFont('helvetica', 'normal');
-    y += 7;
-  }
-
   const employerSignedDate = approvalData?.employer_signed_date || contractData.employer_signed_date || approvalData?.approved_at || '';
-  const formattedEmployerDate = formatDateDDMMYYYY(employerSignedDate);
-  doc.text(`Date: ${formattedEmployerDate || '______________________________'}`, margin, y);
-  y += 8;
+
+  doc.setFontSize(10);
+  doc.setFont('helvetica', 'bold');
+  const employeeNameLines: string[] = doc.splitTextToSize(empName.toUpperCase(), signatureWidth);
+  const employerNameLines: string[] = employerNameVal ? doc.splitTextToSize(employerNameVal.toUpperCase(), signatureWidth) : [];
+  const nameLines = Math.max(employeeNameLines.length, employerNameLines.length, 1);
+
+  doc.setFont('helvetica', 'normal');
+  const clausesHeight = closingClauses.reduce(
+    (sum, clause) => sum + doc.splitTextToSize(clause, contentWidth).length * lineHeight + 2, 0);
+  const signaturesHeight = 52 + nameLines * lineHeight;
+  checkPageBreak(3 + 7 + clausesHeight + 6 + 3 + 7 + signaturesHeight);
+
+  addSectionTitle('19. Entire agreement');
+  closingClauses.forEach(clause => addText(clause));
+
+  y += 6;
+  addSectionTitle('AGREED by the parties');
+
+  // Employee on the left, Employer on the right, line for line at the same height.
+  const drawSignature = (x: number, block: {
+    signature?: unknown; typed?: boolean; caption: string; statement: string; nameLines: string[]; date: string;
+  }) => {
+    const signature = typeof block.signature === 'string' ? block.signature : '';
+    if (signature.startsWith('data:image')) {
+      try {
+        doc.addImage(signature, 'PNG', x, y, 60, 15);
+      } catch { /* an unreadable image leaves the line blank for a pen signature */ }
+    } else if (signature && block.typed) {
+      doc.setFont('helvetica', 'bolditalic');
+      doc.setFontSize(14);
+      doc.setFontSize(Math.min(14, 14 * signatureWidth / doc.getTextWidth(signature)));
+      doc.text(signature, x, y + 14);
+    }
+    doc.setDrawColor(0, 0, 0);
+    doc.setLineWidth(0.3);
+    doc.line(x, y + 17, x + signatureWidth, y + 17);
+
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.text(block.caption, x, y + 21);
+    doc.setFontSize(10);
+    doc.text(block.statement, x, y + 30);
+    doc.text('Signed:', x, y + 38);
+    doc.setFont('helvetica', 'bold');
+    if (block.nameLines.length) doc.text(block.nameLines, x, y + 43);
+    doc.setFont('helvetica', 'normal');
+    doc.text(`Date: ${block.date || '______________________________'}`, x, y + 45 + nameLines * lineHeight);
+  };
+
+  const employerSigType = approvalData?.employer_signature_type || contractData.employer_signature_type;
+  drawSignature(margin, {
+    signature: contractData.employee_signature_data || contractData.employee_signature,
+    caption: '(Employee Signature)',
+    statement: 'I agree to the above terms',
+    nameLines: employeeNameLines,
+    date: formatDateDDMMYYYY(contractData.employee_signed_date || contractData.contract_date),
+  });
+  drawSignature(margin + signatureWidth + signatureGap, {
+    signature: approvalData?.employer_signature || contractData.employer_signature,
+    typed: employerSigType === 'typed',
+    caption: '(Authorized Signature)',
+    statement: 'Signed on behalf of the Employer',
+    nameLines: employerNameLines,
+    date: formatDateDDMMYYYY(employerSignedDate),
+  });
 
   return doc;
 }
-
-
-
