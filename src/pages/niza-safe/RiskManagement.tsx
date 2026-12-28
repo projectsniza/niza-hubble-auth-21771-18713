@@ -1,15 +1,22 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import LoadError from '@/components/shared/LoadError';
+import { NizaLoaderInline } from '@/components/ui/niza-loader';
+import { loadPeopleNames, useSafetyPlaces } from '@/hooks/useSafetyPlaces';
+import { applySafetyScope, RISK_KINDS, RISK_STATUSES, safetyFiles, safetyLabel, type RiskKind, type SafetyFile } from '@/lib/nizaSafe';
+import { buildRiskHtml, openPrintWindow } from '@/lib/safetyPrint';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { FileText, AlertTriangle, AlertCircle, Clipboard, Plus, Search, Eye, Edit, Trash2, X, Paperclip, Printer } from "lucide-react";
+import { FileText, AlertTriangle, AlertCircle, Clipboard, Plus, Search, Eye, Edit, Trash2, Paperclip, Printer } from "lucide-react";
 import { supabase } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -20,49 +27,66 @@ import { OrgBranchFilter } from '@/components/filters/OrgBranchFilter';
 import { isAdminOrHR } from '@/lib/roles';
 import { fetchAllPages } from '@/lib/supabasePagination';
 
-interface FileInfo {
-  name: string;
-  path: string;
-  size?: number;
-  type?: string;
-}
+type RiskForm = {
+  title: string;
+  description: string;
+  hazard_description: string;
+  control_measures: string;
+  risk_level: string;
+  chemical_name: string;
+  storage_requirements: string;
+  exposure_limits: string;
+  sds_expiry_date: string;
+  location_details: string;
+  priority: string;
+  resolution_notes: string;
+  responsibilities: string;
+  review_date: string;
+};
 
-interface OrgOption {
-  id: string;
-  name: string;
-}
+const emptyForm = (): RiskForm => ({
+  title: '',
+  description: '',
+  hazard_description: '',
+  control_measures: '',
+  risk_level: 'medium',
+  chemical_name: '',
+  storage_requirements: '',
+  exposure_limits: '',
+  sds_expiry_date: '',
+  location_details: '',
+  priority: 'medium',
+  resolution_notes: '',
+  responsibilities: '',
+  review_date: '',
+});
 
-interface BranchOption {
-  id: string;
-  name: string;
-  organization_id: string;
-}
+const TAB_KIND: Record<string, RiskKind> = { 'risk-assessments': 'risk', coshh: 'coshh', hazards: 'hazard', methods: 'method' };
+const LEVELS = ['low', 'medium', 'high'];
 
 export default function RiskManagement() {
   const { toast } = useToast();
   const { user } = useAuth();
-  const [activeTab, setActiveTab] = useState('risk-assessments');
+  // The home page links straight to a tab, a search or a new record.
+  const [params, setParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState(TAB_KIND[params.get('tab') || ''] ? params.get('tab')! : 'risk-assessments');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [riskAssessments, setRiskAssessments] = useState<any[]>([]);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [coshhAssessments, setCoshhAssessments] = useState<any[]>([]);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [hazardReports, setHazardReports] = useState<any[]>([]);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const [methodStatements, setMethodStatements] = useState<any[]>([]);
+  const [records, setRecords] = useState<Record<RiskKind, any[]>>({ risk: [], coshh: [], hazard: [], method: [] });
+  const [people, setPeople] = useState<Record<string, string>>({});
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [showViewDialog, setShowViewDialog] = useState(false);
   const [showEditDialog, setShowEditDialog] = useState(false);
-  const [deleteConfirm, setDeleteConfirm] = useState<{ type: string; id: string } | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{ type: RiskKind; id: string; name: string } | null>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [selectedItem, setSelectedItem] = useState<any>(null);
-  const [dialogType, setDialogType] = useState<'risk' | 'coshh' | 'hazard' | 'method'>('risk');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [dialogType, setDialogType] = useState<RiskKind>('risk');
+  const [searchTerm, setSearchTerm] = useState(params.get('search') || '');
   
   // Page-level filter
-  const [organizations, setOrganizations] = useState<OrgOption[]>([]);
-  const [branches, setBranches] = useState<BranchOption[]>([]);
+  const { organizations, branches, organizationName, branchName } = useSafetyPlaces();
   const [viewMode, setViewMode] = useState<'all' | 'organization' | 'branch'>('all');
   const [filterOrg, setFilterOrg] = useState('');
   const [filterBranch, setFilterBranch] = useState('');
@@ -72,30 +96,18 @@ export default function RiskManagement() {
   const [selectedBranch, setSelectedBranch] = useState<string>('');
 
   // Form states
-  const [formData, setFormData] = useState({
-    title: '',
-    description: '',
-    hazard_description: '',
-    control_measures: '',
-    risk_level: 'medium',
-    chemical_name: '',
-    storage_requirements: '',
-    exposure_limits: '',
-    location_details: '',
-    priority: 'medium',
-    responsibilities: '',
-    review_date: '',
-  });
+  const [formData, setFormData] = useState<RiskForm>(emptyForm);
 
-  const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<SafetyFile[]>([]);
 
   const isAdmin = user?.role === 'super_admin' || user?.role === 'hr' || user?.role === 'manager';
   const canFilter = isAdminOrHR(user);
+  // The store is chosen in the form, unless the account belongs to a single one.
+  const picksBranch = user?.role === 'super_admin' || (user?.role === 'hr' && (!user.branchId || (user.branchIds?.length || 0) > 1 || user.hrAccessLevel !== 'branch'));
+  // Staff can report a hazard. The other records are kept by managers.
+  const canCreate = (kind: RiskKind) => isAdmin || kind === 'hazard';
 
   useEffect(() => {
-    if (canFilter) {
-      fetchOrganizations();
-    }
     // Store accounts: auto-scope
     if (user?.role === 'manager') {
       setViewMode('branch');
@@ -109,126 +121,67 @@ export default function RiskManagement() {
   }, [user, filterOrg, filterBranch, viewMode]);
 
   useEffect(() => {
-    if (filterOrg) {
-      fetchFilterBranches(filterOrg);
-    }
-  }, [filterOrg]);
+    if (params.get('new') && canCreate(TAB_KIND[activeTab])) openCreateDialog(TAB_KIND[activeTab]);
+    if (params.size) setParams({}, { replace: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  const fetchOrganizations = async () => {
-    if (user?.role === 'hr' && user.organizationId) {
-      const { data } = await supabase.from('organizations').select('id, name').eq('id', user.organizationId);
-      setOrganizations(data || []);
-    } else {
-      const { data } = await supabase.from('organizations').select('id, name').order('name');
-      setOrganizations(data || []);
-    }
-  };
-
-  const fetchFilterBranches = async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('id, name, organization_id').eq('organization_id', orgId).order('name');
-    setBranches(data || []);
-  };
-
-  const applyFilter = (query: any) => {
-    if (user?.role === 'manager' && user.branchId) {
-      return query.eq('branch_id', user.branchId);
-    }
-    if (viewMode === 'branch' && filterBranch) {
-      return query.eq('branch_id', filterBranch);
-    }
-    if (viewMode === 'organization' && filterOrg) {
-      return query.eq('organization_id', filterOrg);
-    }
-    if (user?.role === 'hr') {
-      if (user.hrAccessLevel === 'branch' && user.branchId) {
-        return query.eq('branch_id', user.branchId);
-      }
-      if (user.organizationId) {
-        return query.eq('organization_id', user.organizationId);
-      }
-    }
-    return query;
-  };
-
+  const latestLoad = useRef(0);
   const fetchData = async () => {
+    if (!user) return;
+    const load = ++latestLoad.current;
     setIsLoading(true);
     try {
-      let riskQuery = supabase.from('risk_assessments').select('*').order('created_at', { ascending: false });
-      let coshhQuery = supabase.from('coshh_assessments').select('*').order('created_at', { ascending: false });
-      let hazardQuery = supabase.from('hazard_reports').select('*').order('created_at', { ascending: false });
-      let methodQuery = supabase.from('method_statements').select('*').order('created_at', { ascending: false });
-
-      riskQuery = applyFilter(riskQuery);
-      coshhQuery = applyFilter(coshhQuery);
-      hazardQuery = applyFilter(hazardQuery);
-      methodQuery = applyFilter(methodQuery);
-
-      const [riskRows, coshhRows, hazardRows, methodRows] = await Promise.all([
-        fetchAllPages<any>((from, to) => riskQuery.order('id').range(from, to)),
-        fetchAllPages<any>((from, to) => coshhQuery.order('id').range(from, to)),
-        fetchAllPages<any>((from, to) => hazardQuery.order('id').range(from, to)),
-        fetchAllPages<any>((from, to) => methodQuery.order('id').range(from, to)),
-      ]);
-
-      setRiskAssessments(riskRows);
-      setCoshhAssessments(coshhRows);
-      setHazardReports(hazardRows);
-      setMethodStatements(methodRows);
+      const kinds = Object.keys(RISK_KINDS) as RiskKind[];
+      const lists = await Promise.all(kinds.map(kind =>
+        fetchAllPages<any>((from, to) =>
+          applySafetyScope(
+            (supabase.from(RISK_KINDS[kind].table as any) as any).select('*').order('created_at', { ascending: false }).order('id'),
+            user,
+            { viewMode, org: filterOrg, branch: filterBranch },
+          ).range(from, to)
+        )
+      ));
+      // A slower answer for an earlier filter must not replace this one.
+      if (load !== latestLoad.current) return;
+      setRecords(Object.fromEntries(kinds.map((kind, i) => [kind, lists[i]])) as Record<RiskKind, any[]>);
+      setLoadFailed(false);
+      const names = await loadPeopleNames(lists.flat().map(r => r.reported_by || r.created_by));
+      if (load === latestLoad.current) setPeople(names);
     } catch (error) {
       console.error('Error fetching data:', error);
+      if (load === latestLoad.current) setLoadFailed(true);
     } finally {
-      setIsLoading(false);
+      if (load === latestLoad.current) setIsLoading(false);
     }
   };
 
-  const getFilesColumn = (item: any, type: 'risk' | 'coshh' | 'hazard' | 'method'): FileInfo[] => {
-    if (type === 'risk') {
-      return Array.isArray(item.evidence_files) ? item.evidence_files : [];
-    }
-    if (type === 'hazard') {
-      return Array.isArray(item.images) ? item.images : [];
-    }
-    if (type === 'coshh') {
-      if (item.sds_file_path) {
-        return [{ name: 'SDS Document', path: item.sds_file_path }];
-      }
-      return [];
-    }
-    if (type === 'method') {
-      return Array.isArray(item.attachments) ? item.attachments : [];
-    }
-    return [];
+  const getFilesColumn = (item: any, type: RiskKind): SafetyFile[] => {
+    if (type === 'risk') return safetyFiles(item.evidence_files);
+    if (type === 'hazard') return safetyFiles(item.images);
+    if (type === 'method') return safetyFiles(item.attachments);
+    if (!item.sds_file_path) return [];
+    // Only the path is stored: keep its ending so the file previews and downloads properly.
+    const ending = /\.\w+$/.exec(item.sds_file_path)?.[0] || '';
+    return [{ name: `SDS Document${ending}`, path: item.sds_file_path }];
   };
 
-  const openCreateDialog = (type: 'risk' | 'coshh' | 'hazard' | 'method') => {
+  const openCreateDialog = (type: RiskKind) => {
     setDialogType(type);
-    setFormData({
-      title: '',
-      description: '',
-      hazard_description: '',
-      control_measures: '',
-      risk_level: 'medium',
-      chemical_name: '',
-      storage_requirements: '',
-      exposure_limits: '',
-      location_details: '',
-      priority: 'medium',
-      responsibilities: '',
-      review_date: '',
-    });
+    setFormData(emptyForm());
     setAttachedFiles([]);
-    setSelectedOrg('');
+    setSelectedOrg(organizations.length === 1 ? organizations[0].id : '');
     setSelectedBranch('');
     setShowCreateDialog(true);
   };
 
-  const openViewDialog = (item: any, type: 'risk' | 'coshh' | 'hazard' | 'method') => {
+  const openViewDialog = (item: any, type: RiskKind) => {
     setDialogType(type);
     setSelectedItem(item);
     setShowViewDialog(true);
   };
 
-  const openEditDialog = (item: any, type: 'risk' | 'coshh' | 'hazard' | 'method') => {
+  const openEditDialog = (item: any, type: RiskKind) => {
     setDialogType(type);
     setSelectedItem(item);
     setFormData({
@@ -240,8 +193,10 @@ export default function RiskManagement() {
       chemical_name: item.chemical_name || '',
       storage_requirements: item.storage_requirements || '',
       exposure_limits: item.exposure_limits || '',
+      sds_expiry_date: item.sds_expiry_date?.slice(0, 10) || '',
       location_details: item.location_details || '',
       priority: item.priority || 'medium',
+      resolution_notes: item.resolution_notes || '',
       responsibilities: item.responsibilities || '',
       review_date: item.review_date?.slice(0, 10) || '',
     });
@@ -249,163 +204,144 @@ export default function RiskManagement() {
     setShowEditDialog(true);
   };
 
+  /** The columns each kind of record keeps from the form. */
+  const formColumns = (kind: RiskKind): Record<string, unknown> => {
+    const title = formData.title.trim();
+    switch (kind) {
+      case 'risk':
+        return {
+          title,
+          description: formData.description,
+          hazard_description: formData.hazard_description,
+          control_measures: formData.control_measures,
+          risk_level: formData.risk_level,
+          review_date: formData.review_date || null,
+          evidence_files: attachedFiles,
+        };
+      case 'coshh':
+        return {
+          chemical_name: formData.chemical_name.trim(),
+          storage_requirements: formData.storage_requirements,
+          exposure_limits: formData.exposure_limits,
+          sds_expiry_date: formData.sds_expiry_date || null,
+          sds_file_path: attachedFiles[0]?.path || null,
+        };
+      case 'hazard':
+        return {
+          title,
+          description: formData.description,
+          location_details: formData.location_details,
+          priority: formData.priority,
+          images: attachedFiles,
+        };
+      case 'method':
+        return { title, responsibilities: formData.responsibilities, attachments: attachedFiles };
+    }
+  };
+
+  const nameIsMissing = () => {
+    if ((dialogType === 'coshh' ? formData.chemical_name : formData.title).trim()) return false;
+    toast({
+      title: dialogType === 'coshh' ? 'Chemical name is needed' : 'Title is needed',
+      description: `Please enter a ${dialogType === 'coshh' ? 'chemical name' : 'title'} before saving.`,
+      variant: 'destructive',
+    });
+    return true;
+  };
+
   const handleUpdate = async () => {
-    if (!selectedItem) return;
+    if (!selectedItem || saving || nameIsMissing()) return;
+    setSaving(true);
     try {
-      let error;
-      switch (dialogType) {
-        case 'risk':
-          ({ error } = await supabase.from('risk_assessments').update({
-            title: formData.title,
-            description: formData.description,
-            hazard_description: formData.hazard_description,
-            control_measures: formData.control_measures,
-            risk_level: formData.risk_level,
-            review_date: formData.review_date || null,
-            evidence_files: attachedFiles as any,
-          }).eq('id', selectedItem.id));
-          break;
-        case 'coshh':
-          ({ error } = await supabase.from('coshh_assessments').update({
-            chemical_name: formData.chemical_name,
-            storage_requirements: formData.storage_requirements,
-            exposure_limits: formData.exposure_limits,
-            sds_file_path: attachedFiles[0]?.path || null,
-          }).eq('id', selectedItem.id));
-          break;
-        case 'hazard':
-          ({ error } = await supabase.from('hazard_reports').update({
-            title: formData.title,
-            description: formData.description,
-            location_details: formData.location_details,
-            priority: formData.priority,
-            images: attachedFiles as any,
-          }).eq('id', selectedItem.id));
-          break;
-        case 'method':
-          ({ error } = await supabase.from('method_statements').update({
-            title: formData.title,
-            responsibilities: formData.responsibilities,
-            attachments: attachedFiles as any,
-          }).eq('id', selectedItem.id));
-          break;
-      }
-      if (error) throw error;
+      const changes = formColumns(dialogType);
+      if (dialogType === 'hazard') changes.resolution_notes = formData.resolution_notes || null;
+      await updateRecord(RISK_KINDS[dialogType].table, selectedItem.id, changes);
+      // The files taken off the record can go now that the change is saved.
+      const kept = new Set(attachedFiles.map(f => f.path));
+      const removed = getFilesColumn(selectedItem, dialogType).map(f => f.path).filter(path => !kept.has(path));
+      if (removed.length) await supabase.storage.from('documents').remove(removed);
       toast({ title: "Success", description: "Updated successfully" });
       setShowEditDialog(false);
       setSelectedItem(null);
       setAttachedFiles([]);
       fetchData();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not save the changes'), variant: "destructive" });
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleDelete = async () => {
     if (!deleteConfirm) return;
     try {
-      const tableName = deleteConfirm.type === 'risk' ? 'risk_assessments' 
-        : deleteConfirm.type === 'coshh' ? 'coshh_assessments'
-        : deleteConfirm.type === 'hazard' ? 'hazard_reports'
-        : 'method_statements';
-      
-      const { error } = await supabase.from(tableName).delete().eq('id', deleteConfirm.id);
-      if (error) throw error;
+      await deleteRecord(RISK_KINDS[deleteConfirm.type].table, deleteConfirm.id);
       toast({ title: "Success", description: "Deleted successfully" });
       setDeleteConfirm(null);
       fetchData();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not delete'), variant: "destructive" });
     }
   };
 
-  const updateStatus = async (id: string, type: string, newStatus: string) => {
+  const updateStatus = async (item: any, kind: RiskKind, status: string) => {
+    if (saving) return;
+    setSaving(true);
     try {
-      const tableName = type === 'risk' ? 'risk_assessments' 
-        : type === 'coshh' ? 'coshh_assessments'
-        : type === 'hazard' ? 'hazard_reports'
-        : 'method_statements';
-      
-      const { error } = await supabase.from(tableName).update({ status: newStatus }).eq('id', id);
-      if (error) throw error;
-      toast({ title: "Success", description: "Status updated" });
+      const changes: Record<string, unknown> = { status };
+      if (kind === 'hazard') {
+        changes.resolved_at = status === 'resolved' || status === 'closed' ? item.resolved_at || new Date().toISOString() : null;
+      }
+      await updateRecord(RISK_KINDS[kind].table, item.id, changes);
+      setSelectedItem((prev: any) => (prev?.id === item.id ? { ...prev, ...changes } : prev));
+      toast({ title: 'Status updated', description: `Now ${safetyLabel(status, RISK_STATUSES[kind])}.` });
       fetchData();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not change the status'), variant: "destructive" });
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleCreate = async () => {
+    if (saving || nameIsMissing()) return;
+    setSaving(true);
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
-      
+
       let orgId: string | null = null;
       let branchId: string | null = null;
-
-      if (user?.role === 'super_admin') {
-        if (!selectedOrg || !selectedBranch) {
-          toast({ title: "Error", description: "Please select organization and branch", variant: "destructive" });
-          return;
-        }
+      if (picksBranch) {
         orgId = selectedOrg;
         branchId = selectedBranch;
       } else if (user?.role === 'hr') {
-        orgId = selectedOrg || user.organizationId || null;
-        branchId = selectedBranch || user.branchId || null;
-        if (!orgId || !branchId) {
-          toast({ title: "Error", description: "Please select organization and branch", variant: "destructive" });
-          return;
-        }
+        orgId = user.organizationId || null;
+        branchId = user.branchId || null;
       } else {
         const { data: profile } = await supabase.from('profiles').select('organization_id, branch_id').eq('id', authUser?.id).single();
-        if (!profile?.organization_id || !profile?.branch_id) {
-          toast({ title: "Error", description: "Organization or branch not configured", variant: "destructive" });
-          return;
-        }
-        orgId = profile.organization_id;
-        branchId = profile.branch_id;
+        orgId = profile?.organization_id || user?.organizationId || null;
+        branchId = profile?.branch_id || user?.branchId || null;
+      }
+      if (!orgId || !branchId) {
+        toast({ title: "Error", description: picksBranch ? "Please select organization and branch" : "Organization or branch not configured", variant: "destructive" });
+        return;
       }
 
-      let error;
-      switch (dialogType) {
-        case 'risk':
-          ({ error } = await supabase.from('risk_assessments').insert({
-            title: formData.title, description: formData.description,
-            hazard_description: formData.hazard_description, control_measures: formData.control_measures,
-            risk_level: formData.risk_level, review_date: formData.review_date || null, organization_id: orgId!, branch_id: branchId!,
-            created_by: authUser?.id, evidence_files: attachedFiles as any,
-          }));
-          break;
-        case 'coshh':
-          ({ error } = await supabase.from('coshh_assessments').insert({
-            chemical_name: formData.chemical_name, storage_requirements: formData.storage_requirements,
-            exposure_limits: formData.exposure_limits, organization_id: orgId!, branch_id: branchId!,
-            created_by: authUser?.id, sds_file_path: attachedFiles[0]?.path || null,
-          }));
-          break;
-        case 'hazard':
-          ({ error } = await supabase.from('hazard_reports').insert({
-            title: formData.title, description: formData.description,
-            location_details: formData.location_details, priority: formData.priority,
-            organization_id: orgId!, branch_id: branchId!, reported_by: authUser?.id!,
-            images: attachedFiles as any,
-          }));
-          break;
-        case 'method':
-          ({ error } = await supabase.from('method_statements').insert({
-            title: formData.title, responsibilities: formData.responsibilities,
-            organization_id: orgId!, branch_id: branchId!, created_by: authUser?.id,
-            attachments: attachedFiles as any,
-          }));
-          break;
-      }
+      const { error } = await (supabase.from(RISK_KINDS[dialogType].table as any) as any).insert({
+        ...formColumns(dialogType),
+        organization_id: orgId,
+        branch_id: branchId,
+        [dialogType === 'hazard' ? 'reported_by' : 'created_by']: authUser?.id,
+      });
       if (error) throw error;
       toast({ title: "Success", description: "Created successfully" });
       setShowCreateDialog(false);
       setAttachedFiles([]);
       fetchData();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message || "Failed to create", variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Failed to create'), variant: "destructive" });
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -420,63 +356,171 @@ export default function RiskManagement() {
 
   const getStatusBadgeColor = (status: string) => {
     switch (status) {
-      case 'approved': return 'bg-green-500 text-white';
-      case 'completed': return 'bg-green-600 text-white';
-      case 'pending': return 'bg-amber-500 text-white';
-      case 'submitted': return 'bg-sky-500 text-white';
-      case 'under_review': return 'bg-amber-500 text-white';
-      case 'draft': return 'bg-muted text-muted-foreground';
-      case 'resolved': return 'bg-green-500 text-white';
+      case 'approved':
+      case 'completed':
+      case 'resolved':
+      case 'active':
+      case 'distributed': return 'bg-green-500 text-white';
+      case 'review':
+      case 'under_review':
+      case 'investigating': return 'bg-amber-500 text-white';
+      case 'actions_assigned': return 'bg-purple-500 text-white';
+      case 'submitted':
       case 'reported': return 'bg-blue-500 text-white';
       default: return 'bg-muted text-muted-foreground';
     }
   };
 
   const riskModules = [
-    { icon: FileText, title: "Risk Assessments", key: 'risk-assessments', count: riskAssessments.length, gradient: "from-primary to-accent" },
-    { icon: AlertTriangle, title: "COSHH Assessments", key: 'coshh', count: coshhAssessments.length, gradient: "from-accent to-primary" },
-    { icon: AlertCircle, title: "Hazard Reports", key: 'hazards', count: hazardReports.length, gradient: "from-primary/80 to-accent/80" },
-    { icon: Clipboard, title: "Method Statements", key: 'methods', count: methodStatements.length, gradient: "from-accent/80 to-primary/80" }
+    { icon: FileText, title: "Risk Assessments", key: 'risk-assessments', count: records.risk.length, gradient: "from-primary to-accent" },
+    { icon: AlertTriangle, title: "COSHH Assessments", key: 'coshh', count: records.coshh.length, gradient: "from-accent to-primary" },
+    { icon: AlertCircle, title: "Hazard Reports", key: 'hazards', count: records.hazard.length, gradient: "from-primary/80 to-accent/80" },
+    { icon: Clipboard, title: "Method Statements", key: 'methods', count: records.method.length, gradient: "from-accent/80 to-primary/80" }
   ];
 
-  const printItem = (item: any, type: string) => {
-    const win = window.open('', '_blank', 'width=900,height=700');
-    if (!win) {
-      toast({ title: 'Pop-up blocked', description: 'Please allow pop-ups to print.', variant: 'destructive' });
-      return;
-    }
-    const esc = (v: any) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const row = (label: string, value: any) => value
-      ? `<tr><td class="lbl"><b>${esc(label)}</b></td><td class="val">${esc(value)}</td></tr>`
-      : '';
-    const titles: Record<string, string> = { risk: 'Risk Assessment', coshh: 'COSHH Assessment', hazard: 'Hazard Report', method: 'Method Statement' };
-    const rows = type === 'risk'
-      ? [row('Title', item.title), row('Description', item.description), row('Hazard', item.hazard_description), row('Control Measures', item.control_measures), row('Risk Level', item.risk_level), row('Status', item.status), row('Review Date', item.review_date ? format(new Date(item.review_date), 'PPP') : '')]
-      : type === 'coshh'
-      ? [row('Chemical Name', item.chemical_name), row('Description', item.description), row('Hazards', item.hazards), row('Storage Requirements', item.storage_requirements), row('Exposure Limits', item.exposure_limits), row('Control Measures', item.control_measures), row('First Aid Measures', item.first_aid_measures), row('Status', item.status)]
-      : type === 'hazard'
-      ? [row('Title', item.title), row('Description', item.description), row('Location', item.location_details), row('Priority', item.priority), row('Status', item.status)]
-      : [row('Title', item.title), row('Description', item.description), row('Method Steps', item.method_steps), row('Responsibilities', item.responsibilities), row('PPE Required', item.ppe_required), row('Status', item.status)];
-    win.document.write(`<!doctype html><html><head><title>${titles[type] || 'Report'} - ${esc(item.title || item.chemical_name || '')}</title>
-      <style>
-        @page{margin:14mm}
-        body{font-family:Arial,sans-serif;color:#222;padding:0;max-width:800px;margin:auto}
-        h1{font-size:20px;margin:0 0 4px}h2{font-size:13px;color:#666;margin:0 0 18px;font-weight:normal}
-        table{width:100%;border-collapse:collapse;font-size:13px;page-break-inside:auto}
-        tr{page-break-inside:auto;page-break-after:auto}
-        td{border:1px solid #ddd;padding:6px 10px;vertical-align:top;white-space:pre-wrap;word-break:break-word;overflow:visible;max-height:none}
-        td.lbl{background:#f7f7f7;width:32%}
-        .sig{margin-top:36px;border-top:1px solid #999;width:240px;padding-top:4px;font-size:11px;color:#666}
-      </style></head><body>
-      <h1>${titles[type] || 'Report'}</h1>
-      <h2>Reference: ${esc(item.id?.slice(0, 8) || '-')} &bull; Generated: ${esc(format(new Date(), 'PPP p'))}</h2>
-      <table>${rows.join('')}</table>
-      <div class="sig">Signature</div>
-      <p style="font-size:11px;color:#888;margin-top:24px">Generated from Niza Safe Risk Management.</p>
-      <script>window.onload=function(){setTimeout(function(){window.print();},250);}</script>
-      </body></html>`);
-    win.document.close();
+  const printItem = (item: any, kind: RiskKind) => {
+    const opened = openPrintWindow(buildRiskHtml(item, kind, {
+      organization: organizationName(item.organization_id),
+      branch: branchName(item.branch_id),
+      person: people[item.reported_by || item.created_by],
+      printedOn: new Date(),
+    }));
+    if (!opened) toast({ title: 'Pop-up blocked', description: 'Please allow pop-ups to print.', variant: 'destructive' });
   };
+
+  const text = (key: keyof RiskForm, label: string, required = false) => (
+    <div className="space-y-2">
+      <Label htmlFor={`risk-${key}`}>{label}{required ? ' *' : ''}</Label>
+      <Input id={`risk-${key}`} value={formData[key]} onChange={(e) => setFormData({ ...formData, [key]: e.target.value })} />
+    </div>
+  );
+  const longText = (key: keyof RiskForm, label: string) => (
+    <div className="space-y-2">
+      <Label htmlFor={`risk-${key}`}>{label}</Label>
+      <Textarea id={`risk-${key}`} rows={6} className="min-h-[120px]" value={formData[key]} onChange={(e) => setFormData({ ...formData, [key]: e.target.value })} />
+    </div>
+  );
+  const dateField = (key: keyof RiskForm, label: string) => (
+    <div className="space-y-2">
+      <Label htmlFor={`risk-${key}`}>{label}</Label>
+      <Input id={`risk-${key}`} type="date" value={formData[key]} onChange={(e) => setFormData({ ...formData, [key]: e.target.value })} />
+    </div>
+  );
+  const levelField = (key: 'risk_level' | 'priority', label: string) => (
+    <div className="space-y-2">
+      <Label>{label}</Label>
+      <Select value={formData[key]} onValueChange={(v) => setFormData({ ...formData, [key]: v })}>
+        <SelectTrigger aria-label={label}><SelectValue /></SelectTrigger>
+        <SelectContent>{LEVELS.map(level => <SelectItem key={level} value={level}>{safetyLabel(level)}</SelectItem>)}</SelectContent>
+      </Select>
+    </div>
+  );
+
+  /** The same questions when creating and when editing. */
+  const renderFields = (isEdit: boolean) => (
+    <>
+      {dialogType === 'risk' && (
+        <>
+          {text('title', 'Title', true)}
+          {longText('description', 'Description')}
+          {longText('hazard_description', 'Hazard Description')}
+          {longText('control_measures', 'Control Measures')}
+          {dateField('review_date', 'Review Date')}
+          {levelField('risk_level', 'Risk Level')}
+        </>
+      )}
+      {dialogType === 'coshh' && (
+        <>
+          {text('chemical_name', 'Chemical Name', true)}
+          {longText('storage_requirements', 'Storage Requirements')}
+          {text('exposure_limits', 'Exposure Limits')}
+          {dateField('sds_expiry_date', 'SDS Expiry Date')}
+        </>
+      )}
+      {dialogType === 'hazard' && (
+        <>
+          {text('title', 'Title', true)}
+          {longText('description', 'Description')}
+          {text('location_details', 'Location')}
+          {levelField('priority', 'Priority')}
+          {isEdit && longText('resolution_notes', 'Resolution Notes')}
+        </>
+      )}
+      {dialogType === 'method' && (
+        <>
+          {text('title', 'Title', true)}
+          {longText('responsibilities', 'Responsibilities')}
+        </>
+      )}
+    </>
+  );
+
+  const q = searchTerm.trim().toLowerCase();
+  const matchesSearch = (item: any, kind: RiskKind) => !q || [
+    item.title, item.chemical_name, item.description, item.hazard_description, item.location_details,
+    safetyLabel(item.risk_level || item.priority), safetyLabel(item.status, RISK_STATUSES[kind]), branchName(item.branch_id),
+  ].some(v => typeof v === 'string' && v.toLowerCase().includes(q));
+
+  const day = (date?: string | null) => (date ? format(new Date(date), 'PPP') : '-');
+
+  const renderRecords = (kind: RiskKind) => {
+    const rows = records[kind].filter(item => matchesSearch(item, kind));
+    const level = kind === 'risk' ? 'Risk Level' : kind === 'hazard' ? 'Priority' : '';
+    const date = kind === 'risk' ? 'Review Date' : kind === 'coshh' ? 'SDS Expiry' : kind === 'hazard' ? 'Reported' : '';
+    const columns = 4 + (canFilter ? 1 : 0) + (level ? 1 : 0) + (date ? 1 : 0);
+    if (loadFailed) return <Card><LoadError what="the risk records" onRetry={fetchData} /></Card>;
+    if (isLoading && rows.length === 0) return <Card className="flex items-center justify-center h-40"><NizaLoaderInline /></Card>;
+    return (
+      <Card className="overflow-x-auto">
+        <Table>
+          <TableHeader><TableRow>
+            <TableHead>{kind === 'coshh' ? 'Chemical Name' : 'Title'}</TableHead>
+            {canFilter && <TableHead>Branch</TableHead>}
+            {level && <TableHead>{level}</TableHead>}
+            <TableHead>Status</TableHead>
+            <TableHead>{kind === 'coshh' ? 'SDS' : 'Files'}</TableHead>
+            {date && <TableHead>{date}</TableHead>}
+            <TableHead>Actions</TableHead>
+          </TableRow></TableHeader>
+          <TableBody>
+            {rows.length === 0 ? (
+              <TableRow><TableCell colSpan={columns} className="text-center py-8 text-muted-foreground">
+                {q ? 'Nothing matches your search' : `No ${RISK_KINDS[kind].noun}s found`}
+              </TableCell></TableRow>
+            ) : rows.map(item => {
+              const name = item.title || item.chemical_name || 'Untitled';
+              const files = getFilesColumn(item, kind).length;
+              return (
+                <TableRow key={item.id}>
+                  <TableCell className="font-medium">{name}</TableCell>
+                  {canFilter && <TableCell>{branchName(item.branch_id) || '-'}</TableCell>}
+                  {level && <TableCell><Badge className={getRiskBadgeColor(item.risk_level || item.priority)}>{safetyLabel(item.risk_level || item.priority)}</Badge></TableCell>}
+                  <TableCell><Badge className={getStatusBadgeColor(item.status)}>{safetyLabel(item.status, RISK_STATUSES[kind])}</Badge></TableCell>
+                  <TableCell>{files > 0 && (<div className="flex items-center gap-1 text-muted-foreground"><Paperclip className="h-4 w-4" /><span className="text-sm">{files}</span></div>)}</TableCell>
+                  {date && <TableCell>{day(kind === 'risk' ? item.review_date : kind === 'coshh' ? item.sds_expiry_date : item.created_at)}</TableCell>}
+                  <TableCell>
+                    <div className="flex gap-1">
+                      <Button variant="ghost" size="icon" title="View" aria-label="View" onClick={() => openViewDialog(item, kind)}><Eye className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" title="Print" aria-label="Print" onClick={() => printItem(item, kind)}><Printer className="h-4 w-4" /></Button>
+                      {isAdmin && <Button variant="ghost" size="icon" title="Edit" aria-label="Edit" onClick={() => openEditDialog(item, kind)}><Edit className="h-4 w-4" /></Button>}
+                      {isAdmin && <Button variant="ghost" size="icon" title="Delete" aria-label="Delete" className="text-destructive hover:text-destructive" onClick={() => setDeleteConfirm({ type: kind, id: item.id, name })}><Trash2 className="h-4 w-4" /></Button>}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      </Card>
+    );
+  };
+
+  const viewText = (label: string, value?: string | null, strong = false) => (
+    <div>
+      <Label className="text-muted-foreground">{label}</Label>
+      <p className={`mt-1 whitespace-pre-wrap break-words ${strong ? 'font-medium' : ''}`}>{value || '-'}</p>
+    </div>
+  );
 
   const renderFileAttachmentForm = () => {
     const labels: Record<string, string> = {
@@ -494,11 +538,12 @@ export default function RiskManagement() {
         maxFiles={dialogType === 'coshh' ? 1 : 10}
         label={labels[dialogType]}
         accept="*/*"
+        savedFiles={showEditDialog && selectedItem ? getFilesColumn(selectedItem, dialogType) : undefined}
       />
     );
   };
 
-  const createDialogBranches = selectedOrg ? branches.filter(b => b.organization_id === selectedOrg) : branches;
+  const createDialogBranches = branches.filter(b => b.organization_id === selectedOrg);
 
   return (
     <div className="p-8 max-w-7xl mx-auto animate-fade-in">
@@ -547,9 +592,11 @@ export default function RiskManagement() {
           <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
           <Input placeholder="Search..." value={searchTerm} onChange={(e) => setSearchTerm(e.target.value)} className="pl-10" />
         </div>
-        <Button onClick={() => openCreateDialog(activeTab === 'risk-assessments' ? 'risk' : activeTab === 'coshh' ? 'coshh' : activeTab === 'hazards' ? 'hazard' : 'method')} className="bg-gradient-to-r from-primary to-accent hover:opacity-90">
-          <Plus className="h-4 w-4 mr-2" />Create New
-        </Button>
+        {canCreate(TAB_KIND[activeTab]) && (
+          <Button onClick={() => openCreateDialog(TAB_KIND[activeTab])} className="bg-gradient-to-r from-primary to-accent hover:opacity-90">
+            <Plus className="h-4 w-4 mr-2" />New {RISK_KINDS[TAB_KIND[activeTab]].label}
+          </Button>
+        )}
       </div>
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
@@ -560,208 +607,46 @@ export default function RiskManagement() {
           <TabsTrigger value="methods">Method Statements</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="risk-assessments">
-          <Card>
-            <Table>
-              <TableHeader><TableRow>
-                <TableHead>Title</TableHead><TableHead>Risk Level</TableHead><TableHead>Status</TableHead><TableHead>Files</TableHead><TableHead>Review Date</TableHead><TableHead>Actions</TableHead>
-              </TableRow></TableHeader>
-              <TableBody>
-                {riskAssessments.filter(item => !searchTerm || item.title.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 ? (
-                  <TableRow><TableCell colSpan={6} className="text-center py-8 text-muted-foreground">No risk assessments found</TableCell></TableRow>
-                ) : (
-                  riskAssessments.filter(item => !searchTerm || item.title.toLowerCase().includes(searchTerm.toLowerCase())).map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.title}</TableCell>
-                      <TableCell><Badge className={getRiskBadgeColor(item.risk_level)}>{item.risk_level}</Badge></TableCell>
-                      <TableCell><Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge></TableCell>
-                      <TableCell>{getFilesColumn(item, 'risk').length > 0 && (<div className="flex items-center gap-1 text-muted-foreground"><Paperclip className="h-4 w-4" /><span className="text-sm">{getFilesColumn(item, 'risk').length}</span></div>)}</TableCell>
-                      <TableCell>{item.review_date ? format(new Date(item.review_date), 'PPP') : '-'}</TableCell>
-                      <TableCell>
-                        <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item, 'risk')}><Eye className="h-4 w-4" /></Button>
-                          {isAdmin && <Button variant="ghost" size="icon" onClick={() => openEditDialog(item, 'risk')}><Edit className="h-4 w-4" /></Button>}
-                          {isAdmin && <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setDeleteConfirm({ type: 'risk', id: item.id })}><Trash2 className="h-4 w-4" /></Button>}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="coshh">
-          <Card>
-            <Table>
-              <TableHeader><TableRow>
-                <TableHead>Chemical Name</TableHead><TableHead>Status</TableHead><TableHead>SDS</TableHead><TableHead>SDS Expiry</TableHead><TableHead>Actions</TableHead>
-              </TableRow></TableHeader>
-              <TableBody>
-                {coshhAssessments.filter(item => !searchTerm || item.chemical_name.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 ? (
-                  <TableRow><TableCell colSpan={5} className="text-center py-8 text-muted-foreground">No COSHH assessments found</TableCell></TableRow>
-                ) : (
-                  coshhAssessments.filter(item => !searchTerm || item.chemical_name.toLowerCase().includes(searchTerm.toLowerCase())).map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.chemical_name}</TableCell>
-                      <TableCell><Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge></TableCell>
-                      <TableCell>{item.sds_file_path && (<div className="flex items-center gap-1 text-muted-foreground"><Paperclip className="h-4 w-4" /><span className="text-sm">1</span></div>)}</TableCell>
-                      <TableCell>{item.sds_expiry_date ? format(new Date(item.sds_expiry_date), 'PPP') : '-'}</TableCell>
-                      <TableCell>
-                        <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item, 'coshh')}><Eye className="h-4 w-4" /></Button>
-                          {isAdmin && <Button variant="ghost" size="icon" onClick={() => openEditDialog(item, 'coshh')}><Edit className="h-4 w-4" /></Button>}
-                          {isAdmin && <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setDeleteConfirm({ type: 'coshh', id: item.id })}><Trash2 className="h-4 w-4" /></Button>}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="hazards">
-          <Card>
-            <Table>
-              <TableHeader><TableRow>
-                <TableHead>Title</TableHead><TableHead>Priority</TableHead><TableHead>Status</TableHead><TableHead>Photos</TableHead><TableHead>Actions</TableHead>
-              </TableRow></TableHeader>
-              <TableBody>
-                {hazardReports.filter(item => !searchTerm || item.title?.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 ? (
-                  <TableRow><TableCell colSpan={5} className="text-center py-8 text-muted-foreground">No hazard reports found</TableCell></TableRow>
-                ) : (
-                  hazardReports.filter(item => !searchTerm || item.title?.toLowerCase().includes(searchTerm.toLowerCase())).map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.title}</TableCell>
-                      <TableCell><Badge className={getRiskBadgeColor(item.priority)}>{item.priority}</Badge></TableCell>
-                      <TableCell><Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge></TableCell>
-                      <TableCell>{getFilesColumn(item, 'hazard').length > 0 && (<div className="flex items-center gap-1 text-muted-foreground"><Paperclip className="h-4 w-4" /><span className="text-sm">{getFilesColumn(item, 'hazard').length}</span></div>)}</TableCell>
-                      <TableCell>
-                        <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item, 'hazard')}><Eye className="h-4 w-4" /></Button>
-                          {isAdmin && <Button variant="ghost" size="icon" onClick={() => openEditDialog(item, 'hazard')}><Edit className="h-4 w-4" /></Button>}
-                          {isAdmin && <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setDeleteConfirm({ type: 'hazard', id: item.id })}><Trash2 className="h-4 w-4" /></Button>}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="methods">
-          <Card>
-            <Table>
-              <TableHeader><TableRow>
-                <TableHead>Title</TableHead><TableHead>Status</TableHead><TableHead>Files</TableHead><TableHead>Actions</TableHead>
-              </TableRow></TableHeader>
-              <TableBody>
-                {methodStatements.filter(item => !searchTerm || item.title?.toLowerCase().includes(searchTerm.toLowerCase())).length === 0 ? (
-                  <TableRow><TableCell colSpan={4} className="text-center py-8 text-muted-foreground">No method statements found</TableCell></TableRow>
-                ) : (
-                  methodStatements.filter(item => !searchTerm || item.title?.toLowerCase().includes(searchTerm.toLowerCase())).map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.title}</TableCell>
-                      <TableCell><Badge className={getStatusBadgeColor(item.status)}>{item.status}</Badge></TableCell>
-                      <TableCell>{getFilesColumn(item, 'method').length > 0 && (<div className="flex items-center gap-1 text-muted-foreground"><Paperclip className="h-4 w-4" /><span className="text-sm">{getFilesColumn(item, 'method').length}</span></div>)}</TableCell>
-                      <TableCell>
-                        <div className="flex gap-1">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item, 'method')}><Eye className="h-4 w-4" /></Button>
-                          {isAdmin && <Button variant="ghost" size="icon" onClick={() => openEditDialog(item, 'method')}><Edit className="h-4 w-4" /></Button>}
-                          {isAdmin && <Button variant="ghost" size="icon" className="text-destructive hover:text-destructive" onClick={() => setDeleteConfirm({ type: 'method', id: item.id })}><Trash2 className="h-4 w-4" /></Button>}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
+        <TabsContent value="risk-assessments">{renderRecords('risk')}</TabsContent>
+        <TabsContent value="coshh">{renderRecords('coshh')}</TabsContent>
+        <TabsContent value="hazards">{renderRecords('hazard')}</TabsContent>
+        <TabsContent value="methods">{renderRecords('method')}</TabsContent>
       </Tabs>
 
       {/* Create Dialog */}
       <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
         <DialogContent className="sm:max-w-[600px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle>Create New {dialogType === 'risk' ? 'Risk Assessment' : dialogType === 'coshh' ? 'COSHH Assessment' : dialogType === 'hazard' ? 'Hazard Report' : 'Method Statement'}</DialogTitle>
+            <DialogTitle>Create New {RISK_KINDS[dialogType].label}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             {/* Org/Branch for super admin and HR */}
-            {(user?.role === 'super_admin' || (user?.role === 'hr' && !user?.branchId)) && (
+            {picksBranch && (
               <>
                 <div className="space-y-2">
-                  <Label>Organization</Label>
-                  <Select value={selectedOrg} onValueChange={(v) => { setSelectedOrg(v); setSelectedBranch(''); fetchFilterBranches(v); }}>
-                    <SelectTrigger><SelectValue placeholder="Select organization" /></SelectTrigger>
+                  <Label>Organization *</Label>
+                  <Select value={selectedOrg} onValueChange={(v) => { setSelectedOrg(v); setSelectedBranch(''); }}>
+                    <SelectTrigger aria-label="Organization"><SelectValue placeholder="Select organization" /></SelectTrigger>
                     <SelectContent>{organizations.map(org => <SelectItem key={org.id} value={org.id}>{org.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
                 <div className="space-y-2">
-                  <Label>Branch</Label>
+                  <Label>Branch *</Label>
                   <Select value={selectedBranch} onValueChange={setSelectedBranch} disabled={!selectedOrg}>
-                    <SelectTrigger><SelectValue placeholder="Select branch" /></SelectTrigger>
+                    <SelectTrigger aria-label="Branch"><SelectValue placeholder="Select branch" /></SelectTrigger>
                     <SelectContent>{createDialogBranches.map(b => <SelectItem key={b.id} value={b.id}>{b.name}</SelectItem>)}</SelectContent>
                   </Select>
                 </div>
               </>
             )}
 
-            {dialogType === 'risk' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} placeholder="Risk assessment title" /></div>
-                <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Hazard Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.hazard_description} onChange={(e) => setFormData({...formData, hazard_description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Control Measures</Label><Textarea rows={6} className="min-h-[120px]" value={formData.control_measures} onChange={(e) => setFormData({...formData, control_measures: e.target.value})} /></div>
-                <div className="space-y-2"><Label htmlFor="risk-review-date">Review Date</Label><Input id="risk-review-date" type="date" value={formData.review_date} onChange={(e) => setFormData({...formData, review_date: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Risk Level</Label>
-                  <Select value={formData.risk_level} onValueChange={(v) => setFormData({...formData, risk_level: v})}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="low">Low</SelectItem><SelectItem value="medium">Medium</SelectItem><SelectItem value="high">High</SelectItem></SelectContent>
-                  </Select>
-                </div>
-              </>
-            )}
-
-            {dialogType === 'coshh' && (
-              <>
-                <div className="space-y-2"><Label>Chemical Name</Label><Input value={formData.chemical_name} onChange={(e) => setFormData({...formData, chemical_name: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Storage Requirements</Label><Textarea rows={6} className="min-h-[120px]" value={formData.storage_requirements} onChange={(e) => setFormData({...formData, storage_requirements: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Exposure Limits</Label><Input value={formData.exposure_limits} onChange={(e) => setFormData({...formData, exposure_limits: e.target.value})} /></div>
-              </>
-            )}
-
-            {dialogType === 'hazard' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Location</Label><Input value={formData.location_details} onChange={(e) => setFormData({...formData, location_details: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Priority</Label>
-                  <Select value={formData.priority} onValueChange={(v) => setFormData({...formData, priority: v})}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="low">Low</SelectItem><SelectItem value="medium">Medium</SelectItem><SelectItem value="high">High</SelectItem></SelectContent>
-                  </Select>
-                </div>
-              </>
-            )}
-
-            {dialogType === 'method' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Responsibilities</Label><Textarea rows={6} className="min-h-[120px]" value={formData.responsibilities} onChange={(e) => setFormData({...formData, responsibilities: e.target.value})} /></div>
-              </>
-            )}
+            {renderFields(false)}
 
             {renderFileAttachmentForm()}
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowCreateDialog(false)}>Cancel</Button>
-            <Button onClick={handleCreate}>Create</Button>
+            <Button onClick={handleCreate} disabled={saving}>{saving ? 'Saving...' : 'Create'}</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -770,8 +655,8 @@ export default function RiskManagement() {
       <Dialog open={showViewDialog} onOpenChange={setShowViewDialog}>
         <DialogContent className="sm:max-w-[600px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
-            <DialogTitle className="flex items-center justify-between gap-2">
-              <span>View Details</span>
+            <DialogTitle className="flex items-center justify-between gap-2 pr-8">
+              <span>{RISK_KINDS[dialogType].label}</span>
               {selectedItem && (
                 <Button variant="outline" size="sm" onClick={() => printItem(selectedItem, dialogType)}>
                   <Printer className="h-4 w-4 mr-1" /> Print
@@ -781,54 +666,52 @@ export default function RiskManagement() {
           </DialogHeader>
           {selectedItem && (
             <div className="space-y-4 py-4">
+              {viewText(dialogType === 'coshh' ? 'Chemical Name' : 'Title', selectedItem.title || selectedItem.chemical_name, true)}
               {dialogType === 'risk' && (
                 <>
-                  <div><Label className="text-muted-foreground">Title</Label><p className="mt-1 font-medium whitespace-pre-wrap break-words">{selectedItem.title}</p></div>
-                  <div><Label className="text-muted-foreground">Description</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.description || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Hazard</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.hazard_description || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Control Measures</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.control_measures || '-'}</p></div>
-                  <div className="flex gap-4">
-                    <div><Label className="text-muted-foreground">Risk Level</Label><Badge className={`mt-1 ${getRiskBadgeColor(selectedItem.risk_level)}`}>{selectedItem.risk_level}</Badge></div>
-                    <div><Label className="text-muted-foreground">Review Date</Label><p className="mt-1">{selectedItem.review_date ? format(new Date(selectedItem.review_date), 'PPP') : 'Not set'}</p></div>
-                    <div><Label className="text-muted-foreground">Status</Label><Badge className={`mt-1 ${getStatusBadgeColor(selectedItem.status)}`}>{selectedItem.status}</Badge></div>
+                  {viewText('Description', selectedItem.description)}
+                  {viewText('Hazard Description', selectedItem.hazard_description)}
+                  {viewText('Control Measures', selectedItem.control_measures)}
+                  <div className="grid grid-cols-2 gap-4">
+                    <div><Label className="text-muted-foreground block">Risk Level</Label><Badge className={`mt-1 ${getRiskBadgeColor(selectedItem.risk_level)}`}>{safetyLabel(selectedItem.risk_level)}</Badge></div>
+                    {viewText('Review Date', selectedItem.review_date ? day(selectedItem.review_date) : 'Not set')}
                   </div>
-                  {isAdmin && (
-                    <div className="space-y-2">
-                      <Label>Update Status</Label>
-                      <Select value={selectedItem.status} onValueChange={(v) => { updateStatus(selectedItem.id, 'risk', v); setShowViewDialog(false); }}>
-                        <SelectTrigger><SelectValue /></SelectTrigger>
-                        <SelectContent><SelectItem value="draft">Draft</SelectItem><SelectItem value="submitted">Submitted</SelectItem><SelectItem value="under_review">Under review</SelectItem><SelectItem value="approved">Approved</SelectItem><SelectItem value="completed">Completed</SelectItem></SelectContent>
-                      </Select>
-                    </div>
-                  )}
                 </>
               )}
               {dialogType === 'coshh' && (
                 <>
-                  <div><Label className="text-muted-foreground">Chemical Name</Label><p className="mt-1 font-medium whitespace-pre-wrap break-words">{selectedItem.chemical_name}</p></div>
-                  <div><Label className="text-muted-foreground">Storage</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.storage_requirements || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Exposure Limits</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.exposure_limits || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Status</Label><Badge className={`mt-1 ${getStatusBadgeColor(selectedItem.status)}`}>{selectedItem.status}</Badge></div>
+                  {viewText('Storage Requirements', selectedItem.storage_requirements)}
+                  {viewText('Exposure Limits', selectedItem.exposure_limits)}
+                  {viewText('SDS Expiry Date', selectedItem.sds_expiry_date ? day(selectedItem.sds_expiry_date) : 'Not set')}
                 </>
               )}
               {dialogType === 'hazard' && (
                 <>
-                  <div><Label className="text-muted-foreground">Title</Label><p className="mt-1 font-medium whitespace-pre-wrap break-words">{selectedItem.title}</p></div>
-                  <div><Label className="text-muted-foreground">Description</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.description || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Location</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.location_details || '-'}</p></div>
-                  <div className="flex gap-4">
-                    <div><Label className="text-muted-foreground">Priority</Label><Badge className={`mt-1 ${getRiskBadgeColor(selectedItem.priority)}`}>{selectedItem.priority}</Badge></div>
-                    <div><Label className="text-muted-foreground">Status</Label><Badge className={`mt-1 ${getStatusBadgeColor(selectedItem.status)}`}>{selectedItem.status}</Badge></div>
-                  </div>
+                  {viewText('Description', selectedItem.description)}
+                  {viewText('Location', selectedItem.location_details)}
+                  <div><Label className="text-muted-foreground block">Priority</Label><Badge className={`mt-1 ${getRiskBadgeColor(selectedItem.priority)}`}>{safetyLabel(selectedItem.priority)}</Badge></div>
+                  {selectedItem.resolution_notes && viewText('Resolution Notes', selectedItem.resolution_notes)}
+                  {selectedItem.resolved_at && viewText('Resolved On', day(selectedItem.resolved_at))}
                 </>
               )}
-              {dialogType === 'method' && (
-                <>
-                  <div><Label className="text-muted-foreground">Title</Label><p className="mt-1 font-medium whitespace-pre-wrap break-words">{selectedItem.title}</p></div>
-                  <div><Label className="text-muted-foreground">Responsibilities</Label><p className="mt-1 whitespace-pre-wrap break-words">{selectedItem.responsibilities || '-'}</p></div>
-                  <div><Label className="text-muted-foreground">Status</Label><Badge className={`mt-1 ${getStatusBadgeColor(selectedItem.status)}`}>{selectedItem.status}</Badge></div>
-                </>
-              )}
+              {dialogType === 'method' && viewText('Responsibilities', selectedItem.responsibilities)}
+              <div className="grid grid-cols-2 gap-4">
+                {viewText('Branch', branchName(selectedItem.branch_id))}
+                {viewText(dialogType === 'hazard' ? 'Reported By' : 'Created By', people[selectedItem.reported_by || selectedItem.created_by])}
+              </div>
+              <div className="space-y-1">
+                <Label className="text-muted-foreground block">Status</Label>
+                {isAdmin ? (
+                  <Select value={selectedItem.status || undefined} onValueChange={(v) => updateStatus(selectedItem, dialogType, v)} disabled={saving}>
+                    <SelectTrigger aria-label="Status"><SelectValue placeholder="Set a status" /></SelectTrigger>
+                    <SelectContent>
+                      {Object.entries(RISK_STATUSES[dialogType]).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Badge className={getStatusBadgeColor(selectedItem.status)}>{safetyLabel(selectedItem.status, RISK_STATUSES[dialogType])}</Badge>
+                )}
+              </div>
               {/* Files */}
               {getFilesColumn(selectedItem, dialogType).length > 0 && (
                 <div>
@@ -846,54 +729,14 @@ export default function RiskManagement() {
       {/* Edit Dialog */}
       <Dialog open={showEditDialog} onOpenChange={setShowEditDialog}>
         <DialogContent className="sm:max-w-[600px] max-h-[85vh] overflow-y-auto">
-          <DialogHeader><DialogTitle>Edit</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle>Edit {RISK_KINDS[dialogType].label}</DialogTitle></DialogHeader>
           <div className="space-y-4 py-4">
-            {dialogType === 'risk' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Hazard Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.hazard_description} onChange={(e) => setFormData({...formData, hazard_description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Control Measures</Label><Textarea rows={6} className="min-h-[120px]" value={formData.control_measures} onChange={(e) => setFormData({...formData, control_measures: e.target.value})} /></div>
-                <div className="space-y-2"><Label htmlFor="risk-review-date">Review Date</Label><Input id="risk-review-date" type="date" value={formData.review_date} onChange={(e) => setFormData({...formData, review_date: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Risk Level</Label>
-                  <Select value={formData.risk_level} onValueChange={(v) => setFormData({...formData, risk_level: v})}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="low">Low</SelectItem><SelectItem value="medium">Medium</SelectItem><SelectItem value="high">High</SelectItem></SelectContent>
-                  </Select>
-                </div>
-              </>
-            )}
-            {dialogType === 'coshh' && (
-              <>
-                <div className="space-y-2"><Label>Chemical Name</Label><Input value={formData.chemical_name} onChange={(e) => setFormData({...formData, chemical_name: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Storage Requirements</Label><Textarea rows={6} className="min-h-[120px]" value={formData.storage_requirements} onChange={(e) => setFormData({...formData, storage_requirements: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Exposure Limits</Label><Input value={formData.exposure_limits} onChange={(e) => setFormData({...formData, exposure_limits: e.target.value})} /></div>
-              </>
-            )}
-            {dialogType === 'hazard' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Description</Label><Textarea rows={6} className="min-h-[120px]" value={formData.description} onChange={(e) => setFormData({...formData, description: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Location</Label><Input value={formData.location_details} onChange={(e) => setFormData({...formData, location_details: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Priority</Label>
-                  <Select value={formData.priority} onValueChange={(v) => setFormData({...formData, priority: v})}>
-                    <SelectTrigger><SelectValue /></SelectTrigger>
-                    <SelectContent><SelectItem value="low">Low</SelectItem><SelectItem value="medium">Medium</SelectItem><SelectItem value="high">High</SelectItem></SelectContent>
-                  </Select>
-                </div>
-              </>
-            )}
-            {dialogType === 'method' && (
-              <>
-                <div className="space-y-2"><Label>Title</Label><Input value={formData.title} onChange={(e) => setFormData({...formData, title: e.target.value})} /></div>
-                <div className="space-y-2"><Label>Responsibilities</Label><Textarea rows={6} className="min-h-[120px]" value={formData.responsibilities} onChange={(e) => setFormData({...formData, responsibilities: e.target.value})} /></div>
-              </>
-            )}
+            {renderFields(true)}
             {renderFileAttachmentForm()}
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowEditDialog(false)}>Cancel</Button>
-            <Button onClick={handleUpdate}>Update</Button>
+            <Button onClick={handleUpdate} disabled={saving}>{saving ? 'Saving...' : 'Save changes'}</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -902,7 +745,7 @@ export default function RiskManagement() {
       <AlertDialog open={!!deleteConfirm} onOpenChange={() => setDeleteConfirm(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete this item?</AlertDialogTitle>
+            <AlertDialogTitle>Delete "{deleteConfirm?.name}"?</AlertDialogTitle>
             <AlertDialogDescription>This action cannot be undone.</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

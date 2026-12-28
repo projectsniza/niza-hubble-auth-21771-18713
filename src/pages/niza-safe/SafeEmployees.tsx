@@ -1,5 +1,9 @@
-import { useState, useEffect } from 'react';
-import { Button } from "@/components/ui/button";
+import { useState, useEffect, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
+import { NizaLoaderInline } from '@/components/ui/niza-loader';
+import { useSafetyPlaces } from '@/hooks/useSafetyPlaces';
+import { applySafetyScope, safetyLabel } from '@/lib/nizaSafe';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -19,9 +23,9 @@ import { isAdminOrHR } from '@/lib/roles';
 
 interface Employee {
   id: string;
-  first_name: string;
-  last_name: string;
-  email: string;
+  first_name: string | null;
+  last_name: string | null;
+  email: string | null;
   job_title: string | null;
   status: string;
   branch_id: string;
@@ -31,6 +35,12 @@ interface Employee {
   user_role?: string;
 }
 
+const ROLE_LABEL: Record<string, string> = { super_admin: 'Super Admin', hr: 'HR', manager: 'Store Account', employee: 'Employee' };
+const STATUS_LABEL: Record<string, string> = {
+  active: 'Active', on_leave: 'On leave', pending: 'Pending', onboarding: 'Onboarding', awaiting_approval: 'Awaiting approval',
+  awaiting_signature: 'Awaiting signature', inactive: 'Inactive', terminated: 'Left',
+};
+
 export default function SafeEmployees() {
   const { user } = useAuth();
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -39,8 +49,8 @@ export default function SafeEmployees() {
   const [statusFilter, setStatusFilter] = useState('active');
 
   // Filter state
-  const [organizations, setOrganizations] = useState<{ id: string; name: string }[]>([]);
-  const [branches, setBranches] = useState<{ id: string; name: string; organization_id: string }[]>([]);
+  const { organizations, branches } = useSafetyPlaces();
+  const [loadFailed, setLoadFailed] = useState(false);
   const [viewMode, setViewMode] = useState<'all' | 'organization' | 'branch'>('all');
   const [filterOrg, setFilterOrg] = useState('');
   const [filterBranch, setFilterBranch] = useState('');
@@ -48,7 +58,6 @@ export default function SafeEmployees() {
   const canFilter = isAdminOrHR(user);
 
   useEffect(() => {
-    if (canFilter) fetchOrganizations();
     if (user?.role === 'manager') {
       setViewMode('branch');
       if (user.organizationId) setFilterOrg(user.organizationId);
@@ -60,79 +69,48 @@ export default function SafeEmployees() {
     fetchEmployees();
   }, [filterOrg, filterBranch, viewMode, user]);
 
-  useEffect(() => {
-    if (filterOrg) fetchBranches(filterOrg);
-  }, [filterOrg]);
-
-  const fetchOrganizations = async () => {
-    if (user?.role === 'hr' && user.organizationId) {
-      const { data } = await supabase.from('organizations').select('id, name').eq('id', user.organizationId);
-      setOrganizations(data || []);
-    } else {
-      const { data } = await supabase.from('organizations').select('id, name').order('name');
-      setOrganizations(data || []);
-    }
-  };
-
-  const fetchBranches = async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('id, name, organization_id').eq('organization_id', orgId).order('name');
-    setBranches(data || []);
-  };
-
+  const latestLoad = useRef(0);
   const fetchEmployees = async () => {
+    if (!user) return;
+    const load = ++latestLoad.current;
     setIsLoading(true);
     try {
-      let query = supabase.from('employees').select('*, branch:branches(name)').order('first_name');
-
-      // Apply scope
-      if (user?.role === 'manager' && user.branchId) {
-        query = query.eq('branch_id', user.branchId);
-      } else if (viewMode === 'branch' && filterBranch) {
-        query = query.eq('branch_id', filterBranch);
-      } else if (viewMode === 'organization' && filterOrg) {
-        query = query.eq('organization_id', filterOrg);
-      } else if (user?.branchIds?.length) {
-        query = query.in('branch_id', user.branchIds);
-      } else if (user?.role === 'hr') {
-        if (user.hrAccessLevel === 'branch' && user.branchId) {
-          query = query.eq('branch_id', user.branchId);
-        } else if (user.organizationId) {
-          query = query.eq('organization_id', user.organizationId);
-        }
-      }
-
-      const { data, error } = await query;
-      if (error) throw error;
-
-      const employeesWithRoles = await Promise.all(
-        (data || []).map(async (emp) => {
-          if (emp.user_id) {
-            const { data: roleData } = await supabase.from('user_roles').select('role').eq('user_id', emp.user_id).single();
-            return { ...emp, user_role: roleData?.role };
-          }
-          return emp;
-        })
+      const data = await fetchAllPages<any>((from, to) =>
+        applySafetyScope(
+          supabase.from('employees').select('*, branch:branches(name)').order('first_name').order('id'),
+          user,
+          { viewMode, org: filterOrg, branch: filterBranch },
+        ).range(from, to)
       );
-
-      setEmployees(employeesWithRoles);
+      const roles = await fetchInBatches(data.map(e => e.user_id).filter(Boolean) as string[], async ids => {
+        const { data: rows, error } = await supabase.from('user_roles').select('user_id, role').in('user_id', ids);
+        if (error) throw error;
+        return rows || [];
+      });
+      // A slower answer for an earlier filter must not replace this one.
+      if (load !== latestLoad.current) return;
+      const roleByUser = new Map(roles.map(r => [r.user_id, r.role]));
+      setEmployees(data.map(emp => ({ ...emp, user_role: emp.user_id ? roleByUser.get(emp.user_id) : undefined })));
+      setLoadFailed(false);
     } catch (error) {
       console.error('Error fetching employees:', error);
+      if (load === latestLoad.current) setLoadFailed(true);
     } finally {
-      setIsLoading(false);
+      if (load === latestLoad.current) setIsLoading(false);
     }
   };
 
+  const nameOf = (emp: Employee) => [emp.first_name, emp.last_name].filter(Boolean).join(' ') || 'No name';
+
   const filteredEmployees = employees.filter(emp => {
-    const fullName = `${emp.first_name} ${emp.last_name}`.toLowerCase();
-    const matchesSearch = fullName.includes(searchTerm.toLowerCase()) ||
-      emp.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emp.job_title?.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      emp.branch?.name?.toLowerCase().includes(searchTerm.toLowerCase());
+    const q = searchTerm.trim().toLowerCase();
+    const matchesSearch = !q || [nameOf(emp), emp.email, emp.job_title, emp.branch?.name, ROLE_LABEL[emp.user_role || ''] || 'Unassigned']
+      .some(v => v?.toLowerCase().includes(q));
     const matchesStatus = statusFilter === 'all' || emp.status === statusFilter;
     return matchesSearch && matchesStatus;
   });
 
-  const activeCount = employees.filter(e => e.status === 'active').length;
+  const countOf = (status: string) => employees.filter(e => e.status === status).length;
 
   const getRoleBadge = (role?: string) => {
     switch (role) {
@@ -148,7 +126,7 @@ export default function SafeEmployees() {
     <div className="p-8 max-w-7xl mx-auto animate-fade-in">
       <div className="mb-6">
         <h1 className="text-3xl font-bold text-foreground mb-2">Employees ({filteredEmployees.length})</h1>
-        <p className="text-muted-foreground">Manage employee safety records and assignments</p>
+        <p className="text-muted-foreground">See who works where. Details are edited in the main Employees page.</p>
       </div>
 
       {canFilter && user?.role !== 'manager' && (
@@ -187,15 +165,21 @@ export default function SafeEmployees() {
           <Select value={statusFilter} onValueChange={setStatusFilter}>
             <SelectTrigger><SelectValue /></SelectTrigger>
             <SelectContent>
-              <SelectItem value="active">Active ({activeCount})</SelectItem>
-              <SelectItem value="pending">Pending</SelectItem>
+              {Object.entries(STATUS_LABEL).filter(([status]) => status === 'active' || status === statusFilter || countOf(status) > 0).map(([status, label]) => (
+                <SelectItem key={status} value={status}>{label} ({countOf(status)})</SelectItem>
+              ))}
               <SelectItem value="all">All ({employees.length})</SelectItem>
             </SelectContent>
           </Select>
         </div>
       </div>
 
-      <Card className="overflow-hidden border-border">
+      <Card className="overflow-x-auto border-border">
+        {loadFailed ? (
+          <LoadError what="the employees" onRetry={fetchEmployees} />
+        ) : isLoading && employees.length === 0 ? (
+          <div className="flex items-center justify-center h-40"><NizaLoaderInline /></div>
+        ) : (
         <Table>
           <TableHeader>
             <TableRow className="bg-muted/50">
@@ -220,10 +204,10 @@ export default function SafeEmployees() {
                   <TableCell>
                     <div className="flex items-center gap-2">
                       <div className="w-8 h-8 rounded-full bg-gradient-to-br from-primary to-accent flex items-center justify-center">
-                        <span className="text-white text-sm font-medium">{emp.first_name.charAt(0)}{emp.last_name.charAt(0)}</span>
+                        <span className="text-white text-sm font-medium">{emp.first_name?.charAt(0)}{emp.last_name?.charAt(0)}</span>
                       </div>
                       <div>
-                        <span className="font-medium text-primary">{emp.first_name} {emp.last_name}</span>
+                        <span className="font-medium text-primary">{nameOf(emp)}</span>
                         <p className="text-xs text-muted-foreground">{emp.email}</p>
                       </div>
                     </div>
@@ -233,7 +217,7 @@ export default function SafeEmployees() {
                   <TableCell>{getRoleBadge(emp.user_role)}</TableCell>
                   <TableCell>
                     <Badge variant={emp.status === 'active' ? 'default' : 'secondary'} className={emp.status === 'active' ? 'bg-green-500 text-white' : ''}>
-                      {emp.status}
+                      {safetyLabel(emp.status, STATUS_LABEL)}
                     </Badge>
                   </TableCell>
                 </TableRow>
@@ -241,6 +225,7 @@ export default function SafeEmployees() {
             )}
           </TableBody>
         </Table>
+        )}
       </Card>
     </div>
   );

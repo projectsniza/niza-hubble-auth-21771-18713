@@ -1,6 +1,12 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import LoadError from '@/components/shared/LoadError';
+import { NizaLoaderInline } from '@/components/ui/niza-loader';
+import { loadPeopleNames, useSafetyPlaces } from '@/hooks/useSafetyPlaces';
+import { applySafetyScope, isTaskDone, isTaskOverdue, safetyFiles, storageSafeName } from '@/lib/nizaSafe';
+import { localDateString } from '@/lib/ukDate';
 import EditRecordButton, { type EditValues } from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -21,7 +27,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
-import { format, isPast, isWithinInterval, addDays } from 'date-fns';
+import { format } from 'date-fns';
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Calendar } from "@/components/ui/calendar";
 import { cn } from '@/lib/utils';
@@ -70,21 +76,22 @@ export default function Tasks() {
   const { toast } = useToast();
   const [tasks, setTasks] = useState<SafetyTask[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
-  const [branches, setBranches] = useState<any[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [showViewDialog, setShowViewDialog] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
   const [taskToDelete, setTaskToDelete] = useState<SafetyTask | null>(null);
   const [selectedTask, setSelectedTask] = useState<SafetyTask | null>(null);
-  const [activeTab, setActiveTab] = useState('assigned');
-  const [searchTerm, setSearchTerm] = useState('');
+  const [params] = useSearchParams();
+  const [searchTerm, setSearchTerm] = useState(params.get('search') || '');
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [people, setPeople] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState(false);
   const [statusFilter, setStatusFilter] = useState('all');
   const [createFiles, setCreateFiles] = useState<File[]>([]);
 
   // Page-level filter
-  const [organizations, setOrganizations] = useState<{ id: string; name: string }[]>([]);
-  const [filterBranches, setFilterBranches] = useState<{ id: string; name: string; organization_id: string }[]>([]);
+  const { organizations, branches, branchName } = useSafetyPlaces();
   const [viewMode, setViewMode] = useState<'all' | 'organization' | 'branch'>('all');
   const [filterOrg, setFilterOrg] = useState('');
   const [filterBranch, setFilterBranch] = useState('');
@@ -105,9 +112,7 @@ export default function Tasks() {
   useEffect(() => {
     if (isAdmin) {
       fetchEmployees();
-      fetchBranches();
     }
-    if (canFilter) fetchFilterOrganizations();
     if (user?.role === 'manager') {
       setViewMode('branch');
       if (user.organizationId) setFilterOrg(user.organizationId);
@@ -119,60 +124,42 @@ export default function Tasks() {
     fetchTasks();
   }, [user, viewMode, filterOrg, filterBranch]);
 
-  useEffect(() => {
-    if (filterOrg) fetchFilterBranchList(filterOrg);
-  }, [filterOrg]);
-
-  const fetchFilterOrganizations = async () => {
-    if (user?.role === 'hr' && user.organizationId) {
-      const { data } = await supabase.from('organizations').select('id, name').eq('id', user.organizationId);
-      setOrganizations(data || []);
-    } else {
-      const { data } = await supabase.from('organizations').select('id, name').order('name');
-      setOrganizations(data || []);
-    }
-  };
-
-  const fetchFilterBranchList = async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('id, name, organization_id').eq('organization_id', orgId).order('name');
-    setFilterBranches(data || []);
-  };
-
+  const latestLoad = useRef(0);
   const fetchTasks = async () => {
+    if (!user) return;
+    const load = ++latestLoad.current;
     setIsLoading(true);
     try {
-      let query = supabase.from('safety_tasks').select('*, branch:branches(name)').order('created_at', { ascending: false });
-
-      // Apply scope filter
-      if (user?.role === 'manager' && user?.branchId) {
-        query = query.eq('branch_id', user.branchId);
-      } else if (viewMode === 'branch' && filterBranch) {
-        query = query.eq('branch_id', filterBranch);
-      } else if (viewMode === 'organization' && filterOrg) {
-        query = query.eq('organization_id', filterOrg);
-      } else if (user?.role === 'hr') {
-        if (user.hrAccessLevel === 'branch' && user.branchId) {
-          query = query.eq('branch_id', user.branchId);
-        } else if (user.organizationId) {
-          query = query.eq('organization_id', user.organizationId);
-        }
-      }
-
-      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
-      setTasks((data || []) as SafetyTask[]);
+      const data = await fetchAllPages<any>((from, to) =>
+        applySafetyScope(
+          supabase.from('safety_tasks').select('*, branch:branches(name)').order('created_at', { ascending: false }).order('id'),
+          user,
+          { viewMode, org: filterOrg, branch: filterBranch },
+        ).range(from, to)
+      );
+      // A slower answer for an earlier filter must not replace this one.
+      if (load !== latestLoad.current) return;
+      setTasks(data as SafetyTask[]);
+      setLoadFailed(false);
+      const names = await loadPeopleNames(data.flatMap(t => [t.assigned_to, t.assigned_by]));
+      if (load === latestLoad.current) setPeople(names);
     } catch (error) {
       console.error('Error fetching tasks:', error);
+      if (load === latestLoad.current) setLoadFailed(true);
     } finally {
-      setIsLoading(false);
+      if (load === latestLoad.current) setIsLoading(false);
     }
   };
 
   const fetchEmployees = async () => {
-    const { data } = await supabase
-      .from('profiles')
-      .select('id, name, email, branch_id')
-      .order('name');
-    setEmployees(data || []);
+    try {
+      setEmployees(await fetchAllPages<any>((from, to) =>
+        supabase.from('profiles').select('id, name, email, branch_id').order('name').order('id').range(from, to)
+      ));
+    } catch (error) {
+      console.error('Error fetching employees:', error);
+      toast({ title: 'Could not load the staff list', description: 'Tasks cannot be assigned until it loads. Please refresh the page.', variant: 'destructive' });
+    }
   };
 
   const handleEmployeeSelect = (employeeId: string) => {
@@ -188,13 +175,9 @@ export default function Tasks() {
     }
   };
 
-  const fetchBranches = async () => {
-    const { data } = await supabase.from('branches').select('id, name').order('name');
-    setBranches(data || []);
-  };
-
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = ''; // so the same file can be chosen again after removing it
     setCreateFiles(prev => [...prev, ...files]);
   };
 
@@ -222,6 +205,14 @@ export default function Tasks() {
   };
 
   const handleCreate = async () => {
+    if (busy) return;
+    if (!formData.title.trim()) {
+      toast({ title: 'Title is needed', description: 'Please enter a title for the task.', variant: 'destructive' });
+      return;
+    }
+    setBusy(true);
+    const uploadedAttachments: TaskAttachment[] = [];
+    let saved = false;
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
       
@@ -243,9 +234,8 @@ export default function Tasks() {
       }
 
       // Upload attachments if any
-      const uploadedAttachments: TaskAttachment[] = [];
       for (const file of createFiles) {
-        const fileName = `${Date.now()}-${file.name}`;
+        const fileName = `${Date.now()}-${storageSafeName(file.name)}`;
         const filePath = `safety-tasks/${authUser?.id}/${fileName}`;
         
         const { error: uploadError } = await supabase.storage
@@ -263,11 +253,11 @@ export default function Tasks() {
       }
 
       const { error } = await supabase.from('safety_tasks').insert({
-        title: formData.title,
+        title: formData.title.trim(),
         description: formData.description,
         task_type: formData.task_type,
         priority: formData.priority,
-        due_date: formData.due_date.toISOString(),
+        due_date: localDateString(formData.due_date),
         assigned_to: formData.assigned_to || null,
         assigned_by: authUser?.id,
         organization_id: branchData.organization_id,
@@ -277,6 +267,7 @@ export default function Tasks() {
       } as any);
 
       if (error) throw error;
+      saved = true;
 
       toast({ title: "Success", description: "Task created successfully" });
       setShowCreateDialog(false);
@@ -292,7 +283,11 @@ export default function Tasks() {
       });
       fetchTasks();
     } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+      // Do not leave files behind for a task that was not created.
+      if (!saved && uploadedAttachments.length) await supabase.storage.from('documents').remove(uploadedAttachments.map(a => a.path));
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not create the task'), variant: "destructive" });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -304,8 +299,7 @@ export default function Tasks() {
       priority: v.priority,
       assigned_to: v.assignee === 'none' ? null : v.assignee,
     };
-    const oldDue = task.due_date ? format(new Date(task.due_date), 'yyyy-MM-dd') : '';
-    if (v.due !== oldDue) changes.due_date = v.due ? new Date(`${v.due}T12:00:00`).toISOString() : null;
+    if (v.due !== (task.due_date?.slice(0, 10) || '')) changes.due_date = v.due || null;
     if (v.branch !== task.branch_id) {
       const { data: branch, error } = await supabase.from('branches').select('organization_id').eq('id', String(v.branch)).single();
       if (error) throw error;
@@ -318,72 +312,48 @@ export default function Tasks() {
 
   const handleStatusUpdate = async (taskId: string, newStatus: string) => {
     try {
-      const updates: any = { status: newStatus };
-      if (newStatus === 'completed') {
-        updates.completed_at = new Date().toISOString();
-      }
-
-      const { error } = await supabase
-        .from('safety_tasks')
-        .update(updates)
-        .eq('id', taskId);
-
-      if (error) throw error;
-
+      await updateRecord('safety_tasks', taskId, {
+        status: newStatus,
+        completed_at: newStatus === 'completed' ? new Date().toISOString() : null,
+      });
       toast({ title: "Success", description: "Task updated" });
       fetchTasks();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not update the task'), variant: "destructive" });
     }
   };
 
   const handleDelete = async () => {
-    if (!taskToDelete) return;
+    if (!taskToDelete || busy) return;
+    setBusy(true);
     try {
-      // Delete associated files from storage
-      const attachments = taskToDelete.attachments 
-        ? (typeof taskToDelete.attachments === 'string' ? JSON.parse(taskToDelete.attachments) : taskToDelete.attachments)
-        : [];
-      const completionAttachments = taskToDelete.completion_attachments 
-        ? (typeof taskToDelete.completion_attachments === 'string' ? JSON.parse(taskToDelete.completion_attachments) : taskToDelete.completion_attachments)
-        : [];
-      
-      const allAttachments = [...(Array.isArray(attachments) ? attachments : []), ...(Array.isArray(completionAttachments) ? completionAttachments : [])];
-      
-      for (const att of allAttachments) {
-        if (att.path) {
-          await supabase.storage.from('documents').remove([att.path]);
-        }
-      }
-
-      const { error } = await supabase
-        .from('safety_tasks')
-        .delete()
-        .eq('id', taskToDelete.id);
-
-      if (error) throw error;
+      // The task goes first: if that is refused, its files must still be there.
+      await deleteRecord('safety_tasks', taskToDelete.id);
+      const paths = [...safetyFiles(taskToDelete.attachments), ...safetyFiles(taskToDelete.completion_attachments)].map(f => f.path);
+      if (paths.length) await supabase.storage.from('documents').remove(paths);
 
       toast({ title: "Success", description: "Task deleted successfully" });
       setShowDeleteDialog(false);
       setTaskToDelete(null);
       fetchTasks();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not delete the task'), variant: "destructive" });
+    } finally {
+      setBusy(false);
     }
   };
 
-  const myTasks = tasks.filter(t => t.assigned_to === user?.id);
-  const allTasks = tasks;
+  // The cards count the same tasks as the list below them.
+  const overdueTasks = tasks.filter(t => isTaskOverdue(t));
+  const pendingTasks = tasks.filter(t => !isTaskDone(t));
+  const completedTasks = tasks.filter(isTaskDone);
+  const assigneeName = (task: SafetyTask) =>
+    task.assigned_to ? people[task.assigned_to] || employees.find(e => e.id === task.assigned_to)?.name || '-' : 'Nobody';
 
-  const overdueTasks = myTasks.filter(t => t.status !== 'completed' && t.due_date && isPast(new Date(t.due_date)));
-  const upcomingTasks = myTasks.filter(t => 
-    t.status !== 'completed' && t.due_date && 
-    isWithinInterval(new Date(t.due_date), { start: new Date(), end: addDays(new Date(), 7) })
-  );
-  const pendingTasks = myTasks.filter(t => t.status !== 'completed');
-
-  const filteredTasks = allTasks.filter(task => {
-    const matchesSearch = task.title.toLowerCase().includes(searchTerm.toLowerCase());
+  const q = searchTerm.trim().toLowerCase();
+  const filteredTasks = tasks.filter(task => {
+    const matchesSearch = !q || [task.title, task.description, taskTypeLabel(task.task_type), assigneeName(task), task.branch?.name]
+      .some(v => typeof v === 'string' && v.toLowerCase().includes(q));
     const matchesStatus = statusFilter === 'all' || task.status === statusFilter;
     return matchesSearch && matchesStatus;
   });
@@ -401,6 +371,7 @@ export default function Tasks() {
     switch (status) {
       case 'completed': return <Badge className="bg-green-500 text-white">Completed</Badge>;
       case 'in_progress': return <Badge className="bg-blue-500 text-white">In Progress</Badge>;
+      case 'verified': return <Badge className="bg-green-600 text-white">Verified</Badge>;
       case 'assigned': return <Badge className="bg-amber-500 text-white">Assigned</Badge>;
       default: return <Badge variant="outline">{status}</Badge>;
     }
@@ -427,7 +398,7 @@ export default function Tasks() {
       {canFilter && user?.role !== 'manager' && (
         <OrgBranchFilter
           organizations={organizations}
-          branches={filterBranches}
+          branches={branches}
           viewMode={viewMode}
           selectedOrg={filterOrg}
           selectedBranch={filterBranch}
@@ -469,7 +440,7 @@ export default function Tasks() {
             </div>
             <div>
               <p className="text-sm text-muted-foreground">Completed</p>
-              <p className="text-2xl font-bold">{myTasks.filter(t => t.status === 'completed').length}</p>
+              <p className="text-2xl font-bold">{completedTasks.length}</p>
             </div>
           </div>
         </Card>
@@ -483,7 +454,7 @@ export default function Tasks() {
           <div className="relative">
             <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Search title..."
+              placeholder="Search title, person, branch..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="pl-10"
@@ -504,7 +475,11 @@ export default function Tasks() {
         </div>
       </div>
 
-      {filteredTasks.length === 0 ? (
+      {loadFailed ? (
+        <Card><LoadError what="the tasks" onRetry={fetchTasks} /></Card>
+      ) : isLoading && tasks.length === 0 ? (
+        <div className="flex items-center justify-center h-40"><NizaLoaderInline /></div>
+      ) : filteredTasks.length === 0 ? (
         <div className="flex items-center justify-center py-20">
           <div className="text-center">
             <div className="mb-6 inline-block p-8 rounded-full bg-gradient-to-br from-primary/10 to-accent/10">
@@ -512,7 +487,7 @@ export default function Tasks() {
             </div>
             <h2 className="text-xl font-semibold text-foreground mb-2">No tasks found</h2>
             <p className="text-muted-foreground">
-              {activeTab === 'assigned' ? 'No tasks assigned to you' : 'No tasks in the system'}
+              {tasks.length > 0 ? 'Nothing matches your search or filter' : isAdmin ? 'No tasks have been created yet' : 'No tasks assigned to you'}
             </p>
           </div>
         </div>
@@ -522,6 +497,8 @@ export default function Tasks() {
             <TableHeader>
               <TableRow>
                 <TableHead>Title</TableHead>
+                <TableHead>Assigned To</TableHead>
+                {canFilter && <TableHead>Branch</TableHead>}
                 <TableHead>Type</TableHead>
                 <TableHead>Priority</TableHead>
                 <TableHead>Due Date</TableHead>
@@ -532,9 +509,7 @@ export default function Tasks() {
           </TableHeader>
           <TableBody>
             {filteredTasks.map((task) => {
-              const attachments = task.attachments ? (typeof task.attachments === 'string' ? JSON.parse(task.attachments) : task.attachments) : [];
-              const completionAttachments = task.completion_attachments ? (typeof task.completion_attachments === 'string' ? JSON.parse(task.completion_attachments) : task.completion_attachments) : [];
-              const totalAttachments = (Array.isArray(attachments) ? attachments.length : 0) + (Array.isArray(completionAttachments) ? completionAttachments.length : 0);
+              const totalAttachments = safetyFiles(task.attachments).length + safetyFiles(task.completion_attachments).length;
               
               return (
                 <TableRow key={task.id}>
@@ -546,12 +521,14 @@ export default function Tasks() {
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className="capitalize">{taskTypeLabel(task.task_type)}</TableCell>
+                  <TableCell>{assigneeName(task)}</TableCell>
+                  {canFilter && <TableCell>{task.branch?.name || branchName(task.branch_id) || '-'}</TableCell>}
+                  <TableCell>{taskTypeLabel(task.task_type)}</TableCell>
                   <TableCell>{getPriorityBadge(task.priority)}</TableCell>
                   <TableCell>
                     {task.due_date ? (
                       <span className={cn(
-                        isPast(new Date(task.due_date)) && task.status !== 'completed' && 'text-destructive font-medium'
+                        isTaskOverdue(task) && 'text-destructive font-medium'
                       )}>
                         {format(new Date(task.due_date), 'PPP')}
                       </span>
@@ -578,16 +555,18 @@ export default function Tasks() {
                       <Button 
                         variant="ghost" 
                         size="sm"
+                        title="View"
+                        aria-label="View"
                         onClick={() => { setSelectedTask(task); setShowViewDialog(true); }}
                       >
                         <Eye className="h-4 w-4" />
                       </Button>
-                      {task.status !== 'completed' && (
+                      {task.status !== 'verified' && (
                         <Select 
                           value={task.status} 
                           onValueChange={(v) => handleStatusUpdate(task.id, v)}
                         >
-                          <SelectTrigger className="w-32">
+                          <SelectTrigger className="w-32" aria-label="Status">
                             <SelectValue />
                           </SelectTrigger>
                           <SelectContent>
@@ -608,15 +587,15 @@ export default function Tasks() {
                             { key: 'type', label: 'Task Type', type: 'select', options: Object.entries(TASK_TYPE_LABEL).map(([value, label]) => ({ value, label })) },
                             { key: 'priority', label: 'Priority', type: 'select', options: [{ value: 'low', label: 'Low' }, { value: 'medium', label: 'Medium' }, { value: 'high', label: 'High' }] },
                             { key: 'due', label: 'Due Date', type: 'date' },
-                            { key: 'assignee', label: 'Assign To', type: 'select', options: [{ value: 'none', label: 'Nobody' }, ...employees.map(emp => ({ value: emp.id, label: emp.name || emp.email }))] },
-                            { key: 'branch', label: 'Branch/Site', type: 'select', required: true, options: branches.length > 0 ? branches.map(b => ({ value: b.id, label: b.name })) : [{ value: task.branch_id, label: task.branch?.name || 'Current branch' }] },
+                            { key: 'assignee', label: 'Assign To', type: 'select', options: [{ value: 'none', label: 'Nobody' }, ...(task.assigned_to && !employees.some(e => e.id === task.assigned_to) ? [{ value: task.assigned_to, label: people[task.assigned_to] || 'Current person' }] : []), ...employees.map(emp => ({ value: emp.id, label: emp.name || emp.email }))] },
+                            { key: 'branch', label: 'Branch/Site', type: 'select', required: true, options: branches.some(b => b.id === task.branch_id) ? branches.map(b => ({ value: b.id, label: b.name })) : [{ value: task.branch_id, label: task.branch?.name || 'Current branch' }, ...branches.map(b => ({ value: b.id, label: b.name }))] },
                           ]}
                           initial={{
                             title: task.title,
                             description: task.description || '',
                             type: task.task_type || 'general',
                             priority: task.priority || 'medium',
-                            due: task.due_date ? format(new Date(task.due_date), 'yyyy-MM-dd') : '',
+                            due: task.due_date?.slice(0, 10) || '',
                             assignee: task.assigned_to || 'none',
                             branch: task.branch_id,
                           }}
@@ -628,6 +607,8 @@ export default function Tasks() {
                         <Button
                           variant="ghost"
                           size="sm"
+                          title="Delete"
+                          aria-label="Delete"
                           className="text-destructive hover:text-destructive hover:bg-destructive/10"
                           onClick={() => { setTaskToDelete(task); setShowDeleteDialog(true); }}
                         >
@@ -652,7 +633,7 @@ export default function Tasks() {
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
-              <Label>Title</Label>
+              <Label>Title *</Label>
               <Input
                 value={formData.title}
                 onChange={(e) => setFormData({ ...formData, title: e.target.value })}
@@ -719,14 +700,14 @@ export default function Tasks() {
                 <SelectTrigger><SelectValue placeholder="Select employee" /></SelectTrigger>
                 <SelectContent>
                   {employees.map((emp) => (
-                    <SelectItem key={emp.id} value={emp.id}>{emp.name}</SelectItem>
+                    <SelectItem key={emp.id} value={emp.id}>{emp.name || emp.email}</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
             {branches.length > 0 && (
               <div className="space-y-2">
-                <Label>Branch/Site</Label>
+                <Label>Branch/Site *</Label>
                 <Select value={formData.branch_id} onValueChange={(v) => setFormData({ ...formData, branch_id: v })}>
                   <SelectTrigger><SelectValue placeholder="Select branch" /></SelectTrigger>
                   <SelectContent>
@@ -780,14 +761,14 @@ export default function Tasks() {
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => { setShowCreateDialog(false); setCreateFiles([]); }}>Cancel</Button>
-            <Button onClick={handleCreate} disabled={!formData.title}>Create Task</Button>
+            <Button onClick={handleCreate} disabled={busy || !formData.title.trim()}>{busy ? 'Saving...' : 'Create Task'}</Button>
           </div>
         </DialogContent>
       </Dialog>
 
       {/* View Task Dialog */}
       <Dialog open={showViewDialog} onOpenChange={setShowViewDialog}>
-        <DialogContent className="sm:max-w-[600px]">
+        <DialogContent className="sm:max-w-[600px] max-h-[85vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Task Details</DialogTitle>
           </DialogHeader>
@@ -800,13 +781,29 @@ export default function Tasks() {
               {selectedTask.description && (
                 <div>
                   <Label className="text-muted-foreground text-xs">Description</Label>
-                  <p className="text-sm">{selectedTask.description}</p>
+                  <p className="text-sm whitespace-pre-wrap break-words">{selectedTask.description}</p>
                 </div>
               )}
               <div className="grid grid-cols-2 gap-4">
                 <div>
+                  <Label className="text-muted-foreground text-xs">Assigned To</Label>
+                  <p>{assigneeName(selectedTask)}</p>
+                </div>
+                <div>
+                  <Label className="text-muted-foreground text-xs">Branch</Label>
+                  <p>{selectedTask.branch?.name || branchName(selectedTask.branch_id) || '-'}</p>
+                </div>
+                <div>
+                  <Label className="text-muted-foreground text-xs">Assigned By</Label>
+                  <p>{(selectedTask.assigned_by && people[selectedTask.assigned_by]) || '-'}</p>
+                </div>
+                <div>
+                  <Label className="text-muted-foreground text-xs">Completed On</Label>
+                  <p>{selectedTask.completed_at ? format(new Date(selectedTask.completed_at), 'PPP') : '-'}</p>
+                </div>
+                <div>
                   <Label className="text-muted-foreground text-xs">Type</Label>
-                  <p className="capitalize">{taskTypeLabel(selectedTask.task_type)}</p>
+                  <p>{taskTypeLabel(selectedTask.task_type)}</p>
                 </div>
                 <div>
                   <Label className="text-muted-foreground text-xs">Priority</Label>
@@ -824,9 +821,7 @@ export default function Tasks() {
 
               {/* Task Attachments (from admin) */}
               {(() => {
-                const attachments = selectedTask.attachments 
-                  ? (typeof selectedTask.attachments === 'string' ? JSON.parse(selectedTask.attachments) : selectedTask.attachments)
-                  : [];
+                const attachments = safetyFiles(selectedTask.attachments) as TaskAttachment[];
                 return Array.isArray(attachments) && attachments.length > 0 ? (
                   <div>
                     <Label className="text-muted-foreground text-xs">Task Attachments</Label>
@@ -849,9 +844,7 @@ export default function Tasks() {
 
               {/* Completion Attachments (from employee) */}
               {(() => {
-                const completionAttachments = selectedTask.completion_attachments 
-                  ? (typeof selectedTask.completion_attachments === 'string' ? JSON.parse(selectedTask.completion_attachments) : selectedTask.completion_attachments)
-                  : [];
+                const completionAttachments = safetyFiles(selectedTask.completion_attachments) as TaskAttachment[];
                 return Array.isArray(completionAttachments) && completionAttachments.length > 0 ? (
                   <div>
                     <Label className="text-muted-foreground text-xs">Completion Evidence (from Employee)</Label>
@@ -889,8 +882,8 @@ export default function Tasks() {
             <Button variant="outline" onClick={() => { setShowDeleteDialog(false); setTaskToDelete(null); }}>
               Cancel
             </Button>
-            <Button variant="destructive" onClick={handleDelete}>
-              Delete Task
+            <Button variant="destructive" onClick={handleDelete} disabled={busy}>
+              {busy ? 'Deleting...' : 'Delete Task'}
             </Button>
           </DialogFooter>
         </DialogContent>

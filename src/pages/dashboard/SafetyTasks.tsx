@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
@@ -18,8 +18,12 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { useToast } from '@/hooks/use-toast';
-import { format, isPast } from 'date-fns';
+import { format } from 'date-fns';
 import { cn } from '@/lib/utils';
+import LoadError from '@/components/shared/LoadError';
+import { isTaskDone, isTaskOverdue, safetyFiles, storageSafeName } from '@/lib/nizaSafe';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { loadPeopleNames } from '@/hooks/useSafetyPlaces';
 import { fetchAllPages } from '@/lib/supabasePagination';
 
 interface TaskAttachment {
@@ -57,6 +61,7 @@ export default function SafetyTasks() {
   const [isLoading, setIsLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [loadFailed, setLoadFailed] = useState(false);
   const [showCompleteDialog, setShowCompleteDialog] = useState(false);
   const [showViewDialog, setShowViewDialog] = useState(false);
   const [selectedTask, setSelectedTask] = useState<SafetyTask | null>(null);
@@ -65,13 +70,6 @@ export default function SafetyTasks() {
 
   // Debounce ref to prevent excessive refetches
   const debounceRef = useRef<NodeJS.Timeout | null>(null);
-
-  const debouncedFetchTasks = useCallback(() => {
-    if (debounceRef.current) clearTimeout(debounceRef.current);
-    debounceRef.current = setTimeout(() => {
-      fetchTasks();
-    }, 300);
-  }, []);
 
   useEffect(() => {
     fetchTasks();
@@ -82,7 +80,11 @@ export default function SafetyTasks() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'safety_tasks' },
-        debouncedFetchTasks
+        () => {
+          // Several changes at once lead to one reload.
+          if (debounceRef.current) clearTimeout(debounceRef.current);
+          debounceRef.current = setTimeout(fetchTasks, 300);
+        }
       )
       .subscribe();
 
@@ -90,7 +92,7 @@ export default function SafetyTasks() {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       supabase.removeChannel(channel);
     };
-  }, [user, debouncedFetchTasks]);
+  }, [user]);
 
   const fetchTasks = async () => {
     if (!user) return;
@@ -120,29 +122,12 @@ export default function SafetyTasks() {
 
       const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
 
-      // Fetch assigner profiles
-      if (data && data.length > 0) {
-        const assignerIds = [...new Set(data.map(t => t.assigned_by).filter(Boolean))];
-        if (assignerIds.length > 0) {
-          const { data: profiles } = await supabase
-            .from('profiles')
-            .select('id, name')
-            .in('id', assignerIds);
-          
-          const profileMap = new Map(profiles?.map(p => [p.id, p]) || []);
-          const tasksWithAssigners = data.map(task => ({
-            ...task,
-            assigner: task.assigned_by ? profileMap.get(task.assigned_by) || null : null
-          }));
-          setTasks(tasksWithAssigners);
-        } else {
-          setTasks(data);
-        }
-      } else {
-        setTasks([]);
-      }
+      const names = await loadPeopleNames(data.map(t => t.assigned_by));
+      setTasks(data.map(task => ({ ...task, assigner: names[task.assigned_by] ? { name: names[task.assigned_by] } : null })));
+      setLoadFailed(false);
     } catch (error) {
       console.error('Error fetching tasks:', error);
+      setLoadFailed(true);
     } finally {
       setIsLoading(false);
     }
@@ -150,6 +135,7 @@ export default function SafetyTasks() {
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = ''; // so the same file can be chosen again after removing it
     setCompletionFiles(prev => [...prev, ...files]);
   };
 
@@ -173,32 +159,30 @@ export default function SafetyTasks() {
   };
 
   const handleCompleteWithAttachment = async () => {
-    if (!selectedTask) return;
+    if (!selectedTask || isSubmitting) return;
     setIsSubmitting(true);
     try {
       const uploadedFiles: TaskAttachment[] = [];
       for (const file of completionFiles) {
-        const fileName = `${Date.now()}-${file.name}`;
+        const fileName = `${Date.now()}-${storageSafeName(file.name)}`;
         const filePath = `safety-tasks/completion/${user?.id}/${fileName}`;
         const { error: uploadError } = await supabase.storage.from('documents').upload(filePath, file);
         if (uploadError) throw uploadError;
         uploadedFiles.push({ name: file.name, path: filePath, size: file.size, type: file.type });
       }
 
-      const { error } = await supabase.from('safety_tasks').update({
+      await updateRecord('safety_tasks', selectedTask.id, {
         status: 'completed',
         completed_at: new Date().toISOString(),
         completion_attachments: uploadedFiles.length > 0 ? JSON.stringify(uploadedFiles) : null,
-      } as any).eq('id', selectedTask.id);
-
-      if (error) throw error;
+      });
       toast({ title: "Success", description: "Task completed successfully" });
       setShowCompleteDialog(false);
       setCompletionFiles([]);
       setSelectedTask(null);
       fetchTasks();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not complete the task'), variant: "destructive" });
     } finally {
       setIsSubmitting(false);
     }
@@ -213,20 +197,19 @@ export default function SafetyTasks() {
     }
     
     try {
-      const { error } = await supabase.from('safety_tasks').update({ status: newStatus }).eq('id', taskId);
-      if (error) throw error;
+      await updateRecord('safety_tasks', taskId, { status: newStatus });
       toast({ title: "Success", description: "Task started" });
       fetchTasks();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to update task';
+      const message = changeErrorMessage(error, 'Failed to update task');
       toast({ title: "Error", description: message, variant: "destructive" });
     }
   };
 
   const pendingTasks = tasks.filter(t => t.status === 'assigned');
   const inProgressTasks = tasks.filter(t => t.status === 'in_progress');
-  const completedTasks = tasks.filter(t => t.status === 'completed');
-  const overdueTasks = tasks.filter(t => t.status !== 'completed' && t.due_date && isPast(new Date(t.due_date)));
+  const completedTasks = tasks.filter(isTaskDone);
+  const overdueTasks = tasks.filter(t => isTaskOverdue(t));
 
   const filteredTasks = tasks.filter(task => {
     const matchesSearch = task.title.toLowerCase().includes(searchTerm.toLowerCase());
@@ -247,6 +230,7 @@ export default function SafetyTasks() {
     switch (status) {
       case 'completed': return <Badge className="bg-green-500 text-white">Completed</Badge>;
       case 'in_progress': return <Badge className="bg-blue-500 text-white">In Progress</Badge>;
+      case 'verified': return <Badge className="bg-green-600 text-white">Verified</Badge>;
       case 'assigned': return <Badge className="bg-amber-500 text-white">Pending</Badge>;
       default: return <Badge variant="outline">{status}</Badge>;
     }
@@ -335,7 +319,9 @@ export default function SafetyTasks() {
         </div>
       </div>
 
-      {isLoading ? (
+      {loadFailed ? (
+        <Card><LoadError what="the safety tasks" onRetry={fetchTasks} /></Card>
+      ) : isLoading && tasks.length === 0 ? (
         <div className="flex items-center justify-center h-40">
           <NizaLoaderInline />
         </div>
@@ -347,7 +333,7 @@ export default function SafetyTasks() {
             </div>
             <div>
               <h3 className="text-xl font-semibold text-foreground mb-2">No tasks found</h3>
-              <p className="text-muted-foreground">No safety tasks assigned to you</p>
+              <p className="text-muted-foreground">{tasks.length > 0 ? 'Nothing matches your search or filter' : 'No safety tasks assigned to you'}</p>
             </div>
           </div>
         </Card>
@@ -381,7 +367,7 @@ export default function SafetyTasks() {
                   <TableCell>
                     {task.due_date ? (
                       <span className={cn(
-                        isPast(new Date(task.due_date)) && task.status !== 'completed' && 'text-destructive font-medium'
+                        isTaskOverdue(task) && 'text-destructive font-medium'
                       )}>
                         {format(new Date(task.due_date), 'dd/MM/yyyy')}
                       </span>
@@ -390,6 +376,10 @@ export default function SafetyTasks() {
                   <TableCell>{getStatusBadge(task.status || 'assigned')}</TableCell>
                   <TableCell>{task.assigner?.name || 'Admin'}</TableCell>
                   <TableCell>
+                    <div className="flex items-center gap-2">
+                    <Button variant="ghost" size="sm" title="View" aria-label="View" onClick={() => { setSelectedTask(task); setShowViewDialog(true); }}>
+                      <Eye className="h-4 w-4" />
+                    </Button>
                     {task.status === 'assigned' && (
                       <Button 
                         size="sm" 
@@ -410,11 +400,12 @@ export default function SafetyTasks() {
                         Complete
                       </Button>
                     )}
-                    {task.status === 'completed' && (
+                    {isTaskDone(task) && (
                       <span className="text-sm text-muted-foreground">
                         {task.completed_at ? format(new Date(task.completed_at), 'dd/MM/yyyy') : 'Done'}
                       </span>
                     )}
+                    </div>
                   </TableCell>
                 </TableRow>
               ))}
@@ -422,6 +413,40 @@ export default function SafetyTasks() {
           </Table>
         </Card>
       )}
+
+      {/* View Task Dialog */}
+      <Dialog open={showViewDialog} onOpenChange={(open) => { setShowViewDialog(open); if (!open) setSelectedTask(null); }}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{selectedTask?.title || 'Task'}</DialogTitle>
+            <DialogDescription>
+              {selectedTask?.due_date ? `Due ${format(new Date(selectedTask.due_date), 'dd/MM/yyyy')}` : 'No due date'}
+              {selectedTask?.branch?.name ? `, ${selectedTask.branch.name}` : ''}
+            </DialogDescription>
+          </DialogHeader>
+          {selectedTask && (
+            <div className="space-y-4">
+              <p className="text-sm whitespace-pre-wrap break-words">{selectedTask.description || 'No description'}</p>
+              {[
+                { label: 'Reference Documents', files: safetyFiles(selectedTask.attachments) as TaskAttachment[] },
+                { label: 'Completion Evidence', files: safetyFiles(selectedTask.completion_attachments) as TaskAttachment[] },
+              ].filter(group => group.files.length > 0).map(group => (
+                <div key={group.label}>
+                  <Label className="text-xs text-muted-foreground">{group.label}</Label>
+                  <div className="space-y-1 mt-1">
+                    {group.files.map(att => (
+                      <div key={att.path} className="flex items-center justify-between bg-muted p-2 rounded text-sm">
+                        <div className="flex items-center gap-2 min-w-0"><FileText className="h-3 w-3 flex-shrink-0" /><span className="truncate">{att.name}</span></div>
+                        <Button variant="ghost" size="sm" title="Download" aria-label="Download" onClick={() => handleDownloadFile(att)}><Download className="h-3 w-3" /></Button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
 
       {/* Complete Task Dialog */}
       <Dialog open={showCompleteDialog} onOpenChange={(open) => { setShowCompleteDialog(open); if (!open) { setCompletionFiles([]); setSelectedTask(null); } }}>
@@ -439,7 +464,7 @@ export default function SafetyTasks() {
 
               {/* Show task attachments from admin */}
               {(() => {
-                const attachments = selectedTask.attachments ? (typeof selectedTask.attachments === 'string' ? JSON.parse(selectedTask.attachments) : selectedTask.attachments) : [];
+                const attachments = safetyFiles(selectedTask.attachments) as TaskAttachment[];
                 return Array.isArray(attachments) && attachments.length > 0 ? (
                   <div>
                     <Label className="text-xs text-muted-foreground">Reference Documents</Label>

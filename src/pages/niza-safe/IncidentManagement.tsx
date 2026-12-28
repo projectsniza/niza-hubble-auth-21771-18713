@@ -1,4 +1,13 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import LoadError from '@/components/shared/LoadError';
+import { NizaLoaderInline } from '@/components/ui/niza-loader';
+import { loadPeopleNames, useSafetyPlaces } from '@/hooks/useSafetyPlaces';
+import {
+  applySafetyScope, BODY_PARTS, INCIDENT_STATUSES, INCIDENT_TYPES, INJURY_TYPES, SEVERITIES, safetyFiles, safetyLabel,
+  type SafetyFile,
+} from '@/lib/nizaSafe';
+import { buildIncidentHtml, openPrintWindow } from '@/lib/safetyPrint';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
 import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { logActivity } from '@/hooks/useActivityLogs';
@@ -13,7 +22,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { AlertTriangle, Info, Plus, Search, Eye, Edit, Calendar, Paperclip, Download, Printer } from "lucide-react";
+import { AlertTriangle, Info, Plus, Search, Eye, Edit, Calendar, Paperclip, Printer } from "lucide-react";
 import { supabase } from '@/integrations/supabase/client';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
@@ -26,20 +35,51 @@ import { OrgBranchFilter } from '@/components/filters/OrgBranchFilter';
 import { isAdminOrHR } from '@/lib/roles';
 import { fetchAllPages } from '@/lib/supabasePagination';
 
-interface FileInfo {
-  name: string;
-  path: string;
-  size?: number;
-  type?: string;
-}
+const buildEmptyForm = (defaultType: string) => ({
+  title: '',
+  description: '',
+  incident_type: defaultType,
+  incident_date: new Date(),
+  incident_time: '',
+  reported_datetime: '',
+  location_details: '',
+  person_type: 'employee',
+  person_type_other: '',
+  victim_name: '',
+  victim_address: '',
+  victim_phone: '',
+  victim_email: '',
+  victim_job_title: '',
+  injury_type: '',
+  body_part_injured: '',
+  severity: 'minor',
+  nature_of_injuries: '',
+  action_first_aid: false,
+  action_ambulance: false,
+  action_hospital: false,
+  action_police: false,
+  action_other: false,
+  action_other_text: '',
+  witness1_name: '',
+  witness1_contact: '',
+  witness2_name: '',
+  witness2_contact: '',
+  prevention_actions: '',
+  immediate_action: '',
+  completed_by: '',
+  completed_signature: '',
+  completed_date: '',
+  approved_by_name: '',
+  approved_by_position: '',
+  approved_date: '',
+  first_aid_given: false,
+  first_aider_name: '',
+  hospital_attended: false,
+  reported_to_riddor: false,
+  witness_names: '',
+});
 
-const INCIDENT_STATUSES: Record<string, string> = {
-  reported: 'Reported',
-  investigation: 'Investigating',
-  actions_taken: 'Actions taken',
-  closed: 'Closed',
-};
-const statusLabel = (status: string) => INCIDENT_STATUSES[status] || status;
+const REFRESH_PARAMS = { replace: true };
 
 export default function IncidentManagement() {
   const { toast } = useToast();
@@ -49,12 +89,17 @@ export default function IncidentManagement() {
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [showViewDialog, setShowViewDialog] = useState(false);
   const [selectedIncident, setSelectedIncident] = useState<any>(null);
-  const [activeTab, setActiveTab] = useState('accidents');
-  const [searchTerm, setSearchTerm] = useState('');
+  // The home page links straight to a tab, a search or a new report.
+  const [params, setParams] = useSearchParams();
+  const [activeTab, setActiveTab] = useState(params.get('tab') === 'incidents' ? 'incidents' : 'accidents');
+  const [searchTerm, setSearchTerm] = useState(params.get('search') || '');
+
+  const [editing, setEditing] = useState<any>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [people, setPeople] = useState<Record<string, string>>({});
 
   // Organizations and branches for filter + create dialog
-  const [organizations, setOrganizations] = useState<{ id: string; name: string }[]>([]);
-  const [branches, setBranches] = useState<{ id: string; name: string; organization_id: string }[]>([]);
+  const { organizations, branches, organizationName, branchName } = useSafetyPlaces();
   const [selectedOrg, setSelectedOrg] = useState<string>('');
   const [selectedBranch, setSelectedBranch] = useState<string>('');
   
@@ -64,61 +109,14 @@ export default function IncidentManagement() {
   const [filterBranch, setFilterBranch] = useState('');
   const canFilter = isAdminOrHR(user);
   const canChangeStatus = canFilter || user?.role === 'manager';
+  // The store is chosen in the form, unless the account belongs to a single one.
+  const picksBranch = user?.role === 'super_admin' || (user?.role === 'hr' && (!user.branchId || (user.branchIds?.length || 0) > 1 || user.hrAccessLevel !== 'branch'));
 
-  const [formData, setFormData] = useState({
-    title: '',
-    description: '',
-    incident_type: 'accident',
-    incident_date: new Date(),
-    incident_time: '',
-    reported_datetime: '',
-    location_details: '',
-    // Person injured
-    person_type: 'employee', // employee | visitor | other
-    person_type_other: '',
-    victim_name: '',
-    victim_address: '',
-    victim_phone: '',
-    victim_email: '',
-    victim_job_title: '',
-    // Injury
-    injury_type: '',
-    body_part_injured: '',
-    severity: 'minor',
-    nature_of_injuries: '',
-    // Action taken
-    action_first_aid: false,
-    action_ambulance: false,
-    action_hospital: false,
-    action_police: false,
-    action_other: false,
-    action_other_text: '',
-    // Witnesses (up to 2)
-    witness1_name: '',
-    witness1_contact: '',
-    witness2_name: '',
-    witness2_contact: '',
-    // Prevention & approval
-    prevention_actions: '',
-    immediate_action: '',
-    completed_by: '',
-    completed_signature: '',
-    completed_date: '',
-    approved_by_name: '',
-    approved_by_position: '',
-    approved_date: '',
-    // Legacy fields
-    first_aid_given: false,
-    first_aider_name: '',
-    hospital_attended: false,
-    reported_to_riddor: false,
-    witness_names: '',
-  });
+  const [formData, setFormData] = useState(() => buildEmptyForm('accident'));
 
-  const [attachedFiles, setAttachedFiles] = useState<FileInfo[]>([]);
+  const [attachedFiles, setAttachedFiles] = useState<SafetyFile[]>([]);
 
   useEffect(() => {
-    if (canFilter) fetchOrganizations();
     if (user?.role === 'manager') {
       setViewMode('branch');
       if (user.organizationId) setFilterOrg(user.organizationId);
@@ -129,27 +127,6 @@ export default function IncidentManagement() {
   useEffect(() => {
     fetchIncidents();
   }, [user, viewMode, filterOrg, filterBranch]);
-
-  useEffect(() => {
-    if (selectedOrg) {
-      fetchBranches(selectedOrg);
-    }
-  }, [selectedOrg]);
-
-  const fetchOrganizations = async () => {
-    if (user?.role === 'hr' && user.organizationId) {
-      const { data } = await supabase.from('organizations').select('id, name').eq('id', user.organizationId);
-      setOrganizations(data || []);
-    } else {
-      const { data } = await supabase.from('organizations').select('id, name').order('name');
-      setOrganizations(data || []);
-    }
-  };
-
-  const fetchBranches = async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('id, name, organization_id').eq('organization_id', orgId).order('name');
-    setBranches(data || []);
-  };
 
   const handleDeleteIncident = async (item: { id: string; title: string; incident_type: string; incident_date: string; organization_id: string; branch_id: string }) => {
     await deleteRecord('incidents', item.id);
@@ -169,97 +146,83 @@ export default function IncidentManagement() {
     fetchIncidents();
   };
 
+  const latestLoad = useRef(0);
   const fetchIncidents = async () => {
+    if (!user) return;
+    const load = ++latestLoad.current;
     setIsLoading(true);
     try {
-      let query = supabase.from('incidents').select('*').order('created_at', { ascending: false });
-
-      // Apply scope filter
-      if (user?.role === 'manager' && user.branchId) {
-        query = query.eq('branch_id', user.branchId);
-      } else if (viewMode === 'branch' && filterBranch) {
-        query = query.eq('branch_id', filterBranch);
-      } else if (viewMode === 'organization' && filterOrg) {
-        query = query.eq('organization_id', filterOrg);
-      } else if (user?.role === 'hr') {
-        if (user.hrAccessLevel === 'branch' && user.branchId) {
-          query = query.eq('branch_id', user.branchId);
-        } else if (user.organizationId) {
-          query = query.eq('organization_id', user.organizationId);
-        }
-      }
-
-      const data = await fetchAllPages<any>((from, to) => query.order('id').range(from, to));
-      setIncidents(data || []);
+      const data = await fetchAllPages<any>((from, to) =>
+        applySafetyScope(
+          supabase.from('incidents').select('*').order('created_at', { ascending: false }).order('id'),
+          user,
+          { viewMode, org: filterOrg, branch: filterBranch },
+        ).range(from, to)
+      );
+      // A slower answer for an earlier filter must not replace this one.
+      if (load !== latestLoad.current) return;
+      setIncidents(data);
+      setLoadFailed(false);
+      const names = await loadPeopleNames(data.map(i => i.reported_by));
+      if (load === latestLoad.current) setPeople(names);
     } catch (error) {
       console.error('Error fetching incidents:', error);
+      if (load === latestLoad.current) setLoadFailed(true);
     } finally {
-      setIsLoading(false);
+      if (load === latestLoad.current) setIsLoading(false);
     }
   };
 
-  const handleCreate = async () => {
+  const [saving, setSaving] = useState(false);
+  const handleSave = async () => {
+    if (saving) return;
+    setSaving(true);
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
       
+      const title = formData.title.trim();
+      if (!title) {
+        toast({ title: 'Title is needed', description: 'Please enter a title for this report.', variant: 'destructive' });
+        return;
+      }
+      if (!editing && formData.incident_type === 'accident' && (!formData.victim_name.trim() || !formData.injury_type)) {
+        toast({ title: 'Details are missing', description: 'Please enter the injured person\'s full name and the type of injury.', variant: 'destructive' });
+        return;
+      }
+
       let orgId: string | null = null;
       let branchId: string | null = null;
 
-      // For Super Admin or HR, use selected values or profile
-      if (user?.role === 'super_admin' || user?.role === 'hr') {
-        if (user?.role === 'super_admin') {
-          if (!selectedOrg || !selectedBranch) {
-            toast({
-              title: "Error",
-              description: "Please select organization and branch",
-              variant: "destructive",
-            });
-            return;
-          }
-          orgId = selectedOrg;
-          branchId = selectedBranch;
-        } else {
-          // HR user
-          if (selectedOrg && selectedBranch) {
-            orgId = selectedOrg;
-            branchId = selectedBranch;
-          } else if (user.organizationId && user.branchId) {
-            orgId = user.organizationId;
-            branchId = user.branchId;
-          } else if (user.organizationId && selectedBranch) {
-            orgId = user.organizationId;
-            branchId = selectedBranch;
-          } else {
-            toast({
-              title: "Error",
-              description: "Please select organization and branch",
-              variant: "destructive",
-            });
-            return;
-          }
-        }
+      if (picksBranch) {
+        orgId = selectedOrg;
+        branchId = selectedBranch;
+      } else if (editing) {
+        // Editing never moves a report to the editor's own store.
+        orgId = editing.organization_id;
+        branchId = editing.branch_id;
+      } else if (user?.role === 'hr') {
+        orgId = user.organizationId || null;
+        branchId = user.branchId || null;
       } else {
-        // For other roles, get from profile
         const { data: profile } = await supabase
           .from('profiles')
           .select('organization_id, branch_id')
           .eq('id', authUser?.id)
           .single();
-
-        if (!profile?.organization_id || !profile?.branch_id) {
-          toast({
-            title: "Error",
-            description: "Organization or branch not configured for your profile",
-            variant: "destructive",
-          });
-          return;
-        }
-        orgId = profile.organization_id;
-        branchId = profile.branch_id;
+        orgId = profile?.organization_id || user?.organizationId || null;
+        branchId = profile?.branch_id || user?.branchId || null;
+      }
+      if (!orgId || !branchId) {
+        toast({
+          title: 'Error',
+          description: picksBranch ? 'Please select organization and branch' : 'Organization or branch not configured for your profile',
+          variant: 'destructive',
+        });
+        return;
       }
 
       const incidentPayload = {
-        title: formData.title,
+        title,
         description: formData.description,
         incident_type: formData.incident_type,
         incident_date: formData.incident_date.toISOString(),
@@ -268,9 +231,9 @@ export default function IncidentManagement() {
         injury_type: formData.injury_type,
         organization_id: orgId,
         branch_id: branchId,
-        reported_by: authUser?.id ?? '',
         images: attachedFiles as unknown as null,
         medical_documents: {
+          ...(editing?.medical_documents || {}),
           incident_time: formData.incident_time,
           reported_datetime: formData.reported_datetime,
           person_type: formData.person_type,
@@ -308,84 +271,48 @@ export default function IncidentManagement() {
         } as unknown as null,
       };
 
-      let error;
-      if (selectedIncident) {
-        // Update existing
-        ({ error } = await supabase.from('incidents').update(incidentPayload).eq('id', selectedIncident.id));
+      if (editing) {
+        await updateRecord('incidents', editing.id, incidentPayload);
+        // The files taken off the report can go now that the change is saved.
+        const kept = new Set(attachedFiles.map(f => f.path));
+        const removed = safetyFiles(editing.images).map(f => f.path).filter(path => !kept.has(path));
+        if (removed.length) await supabase.storage.from('documents').remove(removed);
       } else {
-        // Create new
-        ({ error } = await supabase.from('incidents').insert([incidentPayload]));
+        const { error } = await supabase.from('incidents').insert([{ ...incidentPayload, reported_by: authUser?.id ?? '' }]);
+        if (error) throw error;
       }
 
-      if (error) throw error;
-
-      toast({ title: "Success", description: selectedIncident ? "Incident updated successfully" : "Incident reported successfully" });
+      toast({ title: "Success", description: editing ? "Report updated successfully" : "Incident reported successfully" });
       setShowCreateDialog(false);
       setAttachedFiles([]);
-      setSelectedIncident(null);
+      setEditing(null);
       fetchIncidents();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to report incident';
+      const message = changeErrorMessage(error, 'Could not save the report');
       toast({
         title: "Error",
         description: message,
         variant: "destructive",
       });
+    } finally {
+      setSaving(false);
     }
   };
-
-  const buildEmptyForm = (defaultType: string) => ({
-    title: '',
-    description: '',
-    incident_type: defaultType,
-    incident_date: new Date(),
-    incident_time: '',
-    reported_datetime: '',
-    location_details: '',
-    person_type: 'employee',
-    person_type_other: '',
-    victim_name: '',
-    victim_address: '',
-    victim_phone: '',
-    victim_email: '',
-    victim_job_title: '',
-    injury_type: '',
-    body_part_injured: '',
-    severity: 'minor',
-    nature_of_injuries: '',
-    action_first_aid: false,
-    action_ambulance: false,
-    action_hospital: false,
-    action_police: false,
-    action_other: false,
-    action_other_text: '',
-    witness1_name: '',
-    witness1_contact: '',
-    witness2_name: '',
-    witness2_contact: '',
-    prevention_actions: '',
-    immediate_action: '',
-    completed_by: '',
-    completed_signature: '',
-    completed_date: '',
-    approved_by_name: '',
-    approved_by_position: '',
-    approved_date: '',
-    first_aid_given: false,
-    first_aider_name: '',
-    hospital_attended: false,
-    reported_to_riddor: false,
-    witness_names: '',
-  });
 
   const openCreateDialog = () => {
     setFormData(buildEmptyForm(activeTab === 'accidents' ? 'accident' : 'near_miss'));
     setAttachedFiles([]);
-    setSelectedOrg('');
+    setSelectedOrg(organizations.length === 1 ? organizations[0].id : '');
     setSelectedBranch('');
-    setSelectedIncident(null);
+    setEditing(null);
     setShowCreateDialog(true);
   };
+
+  useEffect(() => {
+    if (params.get('new')) openCreateDialog();
+    if (params.size) setParams({}, REFRESH_PARAMS);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [savingStatus, setSavingStatus] = useState(false);
   const changeStatus = async (incident: any, status: string) => {
@@ -396,7 +323,7 @@ export default function IncidentManagement() {
       await updateRecord('incidents', incident.id, changes);
       setSelectedIncident((prev: any) => (prev?.id === incident.id ? { ...prev, ...changes } : prev));
       setIncidents((prev: any[]) => prev.map(i => (i.id === incident.id ? { ...i, ...changes } : i)));
-      toast({ title: closed ? 'Incident closed' : 'Status updated', description: `"${incident.title}" is now ${statusLabel(status)}.` });
+      toast({ title: closed ? 'Incident closed' : 'Status updated', description: `"${incident.title}" is now ${safetyLabel(status, INCIDENT_STATUSES)}.` });
     } catch (error) {
       toast({ title: 'Error', description: changeErrorMessage(error, 'Could not change the status'), variant: 'destructive' });
     } finally {
@@ -411,85 +338,13 @@ export default function IncidentManagement() {
 
   const printIncident = (incident: any) => {
     if (!incident) return;
-    const md = (incident.medical_documents || {}) as any;
-    const win = window.open('', '_blank', 'width=900,height=700');
-    if (!win) {
-      toast({ title: 'Pop-up blocked', description: 'Please allow pop-ups to print.', variant: 'destructive' });
-      return;
-    }
-    const row = (label: string, value: any) => value ? `<tr><td style="padding:6px 10px;border:1px solid #ddd;background:#f7f7f7;width:35%"><b>${label}</b></td><td style="padding:6px 10px;border:1px solid #ddd;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere">${value}</td></tr>` : '';
-    const longRow = (label: string, value: any) => value ? `<tr><td colspan="2" style="padding:6px 10px;border:1px solid #ddd"><div style="font-weight:700;margin-bottom:4px">${label}</div><div class="longtext">${value}</div></td></tr>` : '';
-    const sectionTitle = (t: string) => `<tr><td colspan="2" style="padding:8px 10px;background:#222;color:#fff;font-weight:600;letter-spacing:0.5px;font-size:12px;text-transform:uppercase">${t}</td></tr>`;
-    const personType = md.person_type === 'other' ? `Other${md.person_type_other ? ' — ' + md.person_type_other : ''}` : (md.person_type ? md.person_type.charAt(0).toUpperCase() + md.person_type.slice(1) : '');
-    const actionsTaken = [
-      md.action_first_aid && 'First Aid',
-      md.action_ambulance && 'Ambulance Called',
-      md.action_hospital && 'Hospital',
-      md.action_police && 'Police',
-      md.action_other && `Other${md.action_other_text ? ' — ' + md.action_other_text : ''}`,
-    ].filter(Boolean).join(', ');
-    win.document.write(`<!doctype html><html><head><title>${incident.incident_type === 'accident' ? 'Accident' : 'Incident'} Report - ${incident.title || ''}</title>
-      <style>@page{margin:14mm}body{font-family:Arial,sans-serif;color:#222;padding:0;max-width:800px;margin:auto}table,tr,td{page-break-inside:auto}td{vertical-align:top;overflow:visible;max-height:none}h1{font-size:20px;margin:0 0 4px}h2{font-size:14px;color:#666;margin:0 0 18px;font-weight:normal}table{width:100%;border-collapse:collapse;margin-bottom:16px;font-size:13px}.badge{display:inline-block;padding:2px 8px;border-radius:4px;background:#fee;color:#c00;font-size:12px;font-weight:600}.longtext{white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;display:block;max-height:none;overflow:visible;-webkit-line-clamp:unset;line-height:1.5}.sig{margin-top:30px;border-top:1px solid #999;width:240px;padding-top:4px;font-size:11px;color:#666}</style>
-      </head><body>
-      <h1>${incident.incident_type === 'accident' ? 'Accident' : 'Incident'} Report</h1>
-      <h2>Reference: ${incident.id?.slice(0, 8) || '-'} • Generated: ${format(new Date(), 'PPP p')}</h2>
-      <table>
-        ${sectionTitle('General Information')}
-        ${row('Title', incident.title)}
-        ${row('Type', incident.incident_type)}
-        ${row('Status', statusLabel(incident.status))}
-        ${row('Incident Date', incident.incident_date ? format(new Date(incident.incident_date), 'PPP') : '-')}
-        ${row('Incident Time', md.incident_time)}
-        ${row('Location', incident.location_details)}
-        ${row('Date &amp; Time Reported', md.reported_datetime ? format(new Date(md.reported_datetime), 'PPP p') : '')}
-        ${longRow('Description', incident.description)}
-
-        ${sectionTitle('Person Injured')}
-        ${row('Type', personType)}
-        ${row('Full Name', incident.victim_name)}
-        ${row('Address', md.victim_address)}
-        ${row('Phone', md.victim_phone)}
-        ${row('Email', md.victim_email)}
-        ${row('Job Title', md.victim_job_title)}
-
-        ${sectionTitle('Incident Details')}
-        ${longRow('Details of Accident / Incident', incident.description)}
-        ${row('Nature &amp; Extent of Injuries', md.nature_of_injuries)}
-        ${row('Injury Type', incident.injury_type)}
-        ${row('Body Part Injured', md.body_part_injured)}
-        ${row('Severity', md.severity)}
-
-        ${sectionTitle('Action Taken')}
-        ${row('Actions', actionsTaken || '-')}
-        ${row('Immediate Action', md.immediate_action)}
-        ${row('First Aid Given', md.first_aid_given ? `Yes${md.first_aider_name ? ' — by ' + md.first_aider_name : ''}` : '')}
-        ${row('Hospital Attended', md.hospital_attended ? 'Yes' : '')}
-        ${row('RIDDOR Reportable', md.reported_to_riddor ? '<span class="badge">RIDDOR</span>' : '')}
-
-        ${sectionTitle('Witnesses')}
-        ${row('Witness 1 — Name', md.witness1_name)}
-        ${row('Witness 1 — Contact', md.witness1_contact)}
-        ${row('Witness 2 — Name', md.witness2_name)}
-        ${row('Witness 2 — Contact', md.witness2_contact)}
-        ${row('Other Witnesses', md.witness_names)}
-
-        ${sectionTitle('Prevention &amp; Approval')}
-        ${row('Actions Could Have Prevented the Incident', md.prevention_actions)}
-        ${row('Form Completed By', md.completed_by)}
-        ${row('Signature', md.completed_signature)}
-        ${row('Date', md.completed_date)}
-        ${row('Approved By', md.approved_by_name)}
-        ${row('Position', md.approved_by_position)}
-        ${row('Date', md.approved_date)}
-      </table>
-      <div style="display:flex;gap:60px;margin-top:30px">
-        <div class="sig">Form Completed By — Signature</div>
-        <div class="sig">Approved By — Signature</div>
-      </div>
-      <p style="font-size:11px;color:#888;margin-top:24px">This report was generated from Niza Safe Incident Management.</p>
-      <script>window.onload=function(){setTimeout(function(){window.print();},250);}</script>
-      </body></html>`);
-    win.document.close();
+    const opened = openPrintWindow(buildIncidentHtml(incident, {
+      organization: organizationName(incident.organization_id),
+      branch: branchName(incident.branch_id),
+      person: people[incident.reported_by],
+      printedOn: new Date(),
+    }));
+    if (!opened) toast({ title: 'Pop-up blocked', description: 'Please allow pop-ups to print.', variant: 'destructive' });
   };
 
   const openEditDialog = (incident: any) => {
@@ -538,8 +393,10 @@ export default function IncidentManagement() {
       reported_to_riddor: !!md.reported_to_riddor,
       witness_names: md.witness_names || '',
     });
-    setAttachedFiles(getFilesFromIncident(incident));
-    setSelectedIncident(incident);
+    setAttachedFiles(safetyFiles(incident.images));
+    setSelectedOrg(incident.organization_id || '');
+    setSelectedBranch(incident.branch_id || '');
+    setEditing(incident);
     setShowCreateDialog(true);
   };
 
@@ -548,9 +405,10 @@ export default function IncidentManagement() {
     if (!q) return true;
     const md = (i.medical_documents || {}) as any;
     return [
-      i.title, i.description, i.location_details, i.status, statusLabel(i.status), i.incident_type,
-      i.severity, i.reported_by_name, md.person_name, md.witness1_name, md.witness2_name,
-      i.incident_date,
+      i.title, i.description, i.location_details, safetyLabel(i.status, INCIDENT_STATUSES), safetyLabel(i.incident_type, INCIDENT_TYPES),
+      i.victim_name, safetyLabel(i.injury_type, INJURY_TYPES), safetyLabel(md.severity, SEVERITIES),
+      md.witness1_name, md.witness2_name, md.witness_names, branchName(i.branch_id), people[i.reported_by],
+      format(new Date(i.incident_date), 'PPP'), format(new Date(i.incident_date), 'dd/MM/yyyy'),
     ].some((v: any) => typeof v === 'string' && v.toLowerCase().includes(q));
   };
   const searchedIncidents = incidents.filter(matchesSearch);
@@ -567,11 +425,112 @@ export default function IncidentManagement() {
     }
   };
 
-  const getFilesFromIncident = (incident: any): FileInfo[] => {
-    if (!incident?.images) return [];
-    if (Array.isArray(incident.images)) return incident.images as FileInfo[];
-    return [];
+  // Everything the form asks for, so the screen and the printout show the same report.
+  const extraDetails = (incident: any): [string, string][] => {
+    const md = (incident.medical_documents || {}) as any;
+    const actions = [
+      md.action_first_aid && 'First Aid',
+      md.action_ambulance && 'Ambulance Called',
+      md.action_hospital && 'Hospital',
+      md.action_police && 'Police',
+      md.action_other && (md.action_other_text ? `Other: ${md.action_other_text}` : 'Other'),
+    ].filter(Boolean).join(', ');
+    const day = (value?: string) => (value ? format(new Date(`${value}T12:00:00`), 'PPP') : '');
+    const rows: [string, string | undefined][] = [
+      ['Time', md.incident_time],
+      ['Date and Time Reported', md.reported_datetime ? format(new Date(md.reported_datetime), 'PPP p') : ''],
+      ['Person Type', md.person_type === 'other' && md.person_type_other ? `Other: ${md.person_type_other}` : safetyLabel(md.person_type)],
+      ['Job Title', md.victim_job_title],
+      ['Address', md.victim_address],
+      ['Phone', md.victim_phone],
+      ['Email', md.victim_email],
+      ['Body Part Injured', safetyLabel(md.body_part_injured, BODY_PARTS)],
+      ['Severity', safetyLabel(md.severity, SEVERITIES)],
+      ['Nature and Extent of Injuries', md.nature_of_injuries],
+      ['Action Taken', actions],
+      ['Immediate Action Taken', md.immediate_action],
+      ['First Aid Given', md.first_aid_given ? (md.first_aider_name ? `Yes, by ${md.first_aider_name}` : 'Yes') : ''],
+      ['Hospital / A&E Attended', md.hospital_attended ? 'Yes' : ''],
+      ['Reportable under RIDDOR', md.reported_to_riddor ? 'Yes' : ''],
+      ['Witness 1', [md.witness1_name, md.witness1_contact].filter(Boolean).join(', ')],
+      ['Witness 2', [md.witness2_name, md.witness2_contact].filter(Boolean).join(', ')],
+      ['Other Witnesses', md.witness_names],
+      ['Actions That Could Have Prevented This', md.prevention_actions],
+      ['Form Completed By', [md.completed_by, day(md.completed_date)].filter(Boolean).join(', ')],
+      ['Signed As', md.completed_signature],
+      ['Approved By', [md.approved_by_name, md.approved_by_position, day(md.approved_date)].filter(Boolean).join(', ')],
+    ];
+    return rows.filter((row): row is [string, string] => !!row[1]);
   };
+
+  const renderRecords = (rows: any[], type: 'accident' | 'near_miss') => (
+    <Card className="overflow-x-auto">
+      {loadFailed ? (
+        <LoadError what="the reports" onRetry={fetchIncidents} />
+      ) : isLoading && incidents.length === 0 ? (
+        <div className="flex items-center justify-center h-40"><NizaLoaderInline /></div>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Title</TableHead>
+              <TableHead>Date</TableHead>
+              {canFilter && <TableHead>Branch</TableHead>}
+              <TableHead>{type === 'accident' ? 'Person Injured' : 'Location'}</TableHead>
+              <TableHead>Files</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead>Actions</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {rows.length === 0 ? (
+              <TableRow>
+                <TableCell colSpan={canFilter ? 7 : 6} className="text-center py-8 text-muted-foreground">
+                  {q ? 'Nothing matches your search' : type === 'accident' ? 'No accidents reported' : 'No incidents reported'}
+                </TableCell>
+              </TableRow>
+            ) : (
+              rows.map((item) => (
+                <TableRow key={item.id}>
+                  <TableCell className="font-medium">{item.title || 'Untitled'}</TableCell>
+                  <TableCell>{format(new Date(item.incident_date), 'PPP')}</TableCell>
+                  {canFilter && <TableCell>{branchName(item.branch_id) || '-'}</TableCell>}
+                  <TableCell>{(type === 'accident' ? item.victim_name : item.location_details) || '-'}</TableCell>
+                  <TableCell>
+                    {safetyFiles(item.images).length > 0 && (
+                      <div className="flex items-center gap-1 text-muted-foreground">
+                        <Paperclip className="h-4 w-4" />
+                        <span className="text-sm">{safetyFiles(item.images).length}</span>
+                      </div>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Badge className={getStatusBadgeColor(item.status)}>{safetyLabel(item.status, INCIDENT_STATUSES)}</Badge>
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex gap-1">
+                      <Button variant="ghost" size="icon" title="View" aria-label="View" onClick={() => openViewDialog(item)}><Eye className="h-4 w-4" /></Button>
+                      <Button variant="ghost" size="icon" title="Print" aria-label="Print" onClick={() => printIncident(item)}><Printer className="h-4 w-4" /></Button>
+                      {canChangeStatus && <Button variant="ghost" size="icon" title="Edit" aria-label="Edit" onClick={() => openEditDialog(item)}><Edit className="h-4 w-4" /></Button>}
+                      {canFilter && (
+                        <ConfirmDeleteButton
+                          label="Delete record"
+                          title="Delete this record?"
+                          description={`"${item.title}" will be permanently removed. Accident records normally have to be kept for at least 3 years: only delete an entry made by mistake.`}
+                          successMessage="Record deleted"
+                          onConfirm={() => handleDeleteIncident(item)}
+                        />
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))
+            )}
+          </TableBody>
+        </Table>
+      )}
+    </Card>
+  );
 
   const incidentTypes = [
     {
@@ -667,141 +626,24 @@ export default function IncidentManagement() {
           <TabsTrigger value="incidents">Incidents ({nearMisses.length})</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="accidents">
-          <Card>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Title</TableHead>
-                  <TableHead>Date</TableHead>
-                  <TableHead>Victim</TableHead>
-                  <TableHead>Files</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {accidents.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">
-                      No accidents reported
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  accidents.map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.title}</TableCell>
-                      <TableCell>{format(new Date(item.incident_date), 'PPP')}</TableCell>
-                      <TableCell>{item.victim_name || '-'}</TableCell>
-                      <TableCell>
-                        {getFilesFromIncident(item).length > 0 && (
-                          <div className="flex items-center gap-1 text-muted-foreground">
-                            <Paperclip className="h-4 w-4" />
-                            <span className="text-sm">{getFilesFromIncident(item).length}</span>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <Badge className={getStatusBadgeColor(item.status)}>{statusLabel(item.status)}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex gap-2">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item)}><Eye className="h-4 w-4" /></Button>
-                          <Button variant="ghost" size="icon" onClick={() => openEditDialog(item)}><Edit className="h-4 w-4" /></Button>
-                          {canFilter && (
-                            <ConfirmDeleteButton
-                              label="Delete record"
-                              title="Delete this record?"
-                              description={`"${item.title}" will be permanently removed. Accident records normally have to be kept for at least 3 years: only delete an entry made by mistake.`}
-                              successMessage="Record deleted"
-                              onConfirm={() => handleDeleteIncident(item)}
-                            />
-                          )}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
-
-        <TabsContent value="incidents">
-          <Card>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Title</TableHead>
-                  <TableHead>Date</TableHead>
-                  <TableHead>Location</TableHead>
-                  <TableHead>Files</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Actions</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {nearMisses.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">
-                      No incidents reported
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  nearMisses.map((item) => (
-                    <TableRow key={item.id}>
-                      <TableCell className="font-medium">{item.title}</TableCell>
-                      <TableCell>{format(new Date(item.incident_date), 'PPP')}</TableCell>
-                      <TableCell>{item.location_details || '-'}</TableCell>
-                      <TableCell>
-                        {getFilesFromIncident(item).length > 0 && (
-                          <div className="flex items-center gap-1 text-muted-foreground">
-                            <Paperclip className="h-4 w-4" />
-                            <span className="text-sm">{getFilesFromIncident(item).length}</span>
-                          </div>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        <Badge className={getStatusBadgeColor(item.status)}>{statusLabel(item.status)}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex gap-2">
-                          <Button variant="ghost" size="icon" onClick={() => openViewDialog(item)}><Eye className="h-4 w-4" /></Button>
-                          <Button variant="ghost" size="icon" onClick={() => openEditDialog(item)}><Edit className="h-4 w-4" /></Button>
-                          {canFilter && (
-                            <ConfirmDeleteButton
-                              label="Delete record"
-                              title="Delete this record?"
-                              description={`"${item.title}" will be permanently removed. Accident records normally have to be kept for at least 3 years: only delete an entry made by mistake.`}
-                              successMessage="Record deleted"
-                              onConfirm={() => handleDeleteIncident(item)}
-                            />
-                          )}
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </Card>
-        </TabsContent>
+        <TabsContent value="accidents">{renderRecords(accidents, 'accident')}</TabsContent>
+        <TabsContent value="incidents">{renderRecords(nearMisses, 'near_miss')}</TabsContent>
       </Tabs>
 
       {/* Create Dialog */}
       <Dialog open={showCreateDialog} onOpenChange={setShowCreateDialog}>
         <DialogContent className="sm:max-w-[600px]">
           <DialogHeader>
-            <DialogTitle>Report {formData.incident_type === 'accident' ? 'Accident' : 'Incident'}</DialogTitle>
+            <DialogTitle>{editing ? 'Edit' : 'Report'} {formData.incident_type === 'accident' ? 'Accident' : 'Incident'}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4 max-h-[60vh] overflow-y-auto">
             {/* Organization and Branch selection for Super Admin and HR */}
-            {(user?.role === 'super_admin' || (user?.role === 'hr' && !user?.branchId)) && (
+            {picksBranch && (
               <>
                 <div className="space-y-2">
-                  <Label>Organization</Label>
-                  <Select value={selectedOrg} onValueChange={setSelectedOrg}>
-                    <SelectTrigger><SelectValue placeholder="Select organization" /></SelectTrigger>
+                  <Label>Organization *</Label>
+                  <Select value={selectedOrg} onValueChange={(v) => { setSelectedOrg(v); setSelectedBranch(''); }}>
+                    <SelectTrigger aria-label="Organization"><SelectValue placeholder="Select organization" /></SelectTrigger>
                     <SelectContent>
                       {organizations.map((org) => (
                         <SelectItem key={org.id} value={org.id}>{org.name}</SelectItem>
@@ -810,11 +652,11 @@ export default function IncidentManagement() {
                   </Select>
                 </div>
                 <div className="space-y-2">
-                  <Label>Branch</Label>
+                  <Label>Branch *</Label>
                   <Select value={selectedBranch} onValueChange={setSelectedBranch} disabled={!selectedOrg}>
-                    <SelectTrigger><SelectValue placeholder="Select branch" /></SelectTrigger>
+                    <SelectTrigger aria-label="Branch"><SelectValue placeholder="Select branch" /></SelectTrigger>
                     <SelectContent>
-                      {branches.map((branch) => (
+                      {branches.filter(b => b.organization_id === selectedOrg).map((branch) => (
                         <SelectItem key={branch.id} value={branch.id}>{branch.name}</SelectItem>
                       ))}
                     </SelectContent>
@@ -828,14 +670,14 @@ export default function IncidentManagement() {
               <Select value={formData.incident_type} onValueChange={(v) => setFormData({ ...formData, incident_type: v })}>
                 <SelectTrigger><SelectValue /></SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="accident">Accident</SelectItem>
-                  <SelectItem value="near_miss">Incident</SelectItem>
+                  {Object.entries(INCIDENT_TYPES).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-2">
-              <Label>Title</Label>
+              <Label htmlFor="incident-title">Title *</Label>
               <Input
+                id="incident-title"
                 value={formData.title}
                 onChange={(e) => setFormData({ ...formData, title: e.target.value })}
                 placeholder="Enter incident title"
@@ -895,7 +737,7 @@ export default function IncidentManagement() {
               <>
                 {/* Person Injured (detailed) */}
                 <div className="border rounded-lg p-4 space-y-4 bg-muted/30">
-                  <h4 className="font-medium text-sm">Person Injured</h4>
+                  <h4 className="font-medium text-sm">{formData.incident_type === 'accident' ? 'Person Injured' : 'Person Involved'}</h4>
                   <div className="space-y-2">
                     <Label>Type</Label>
                     <div className="flex flex-wrap gap-4">
@@ -912,8 +754,8 @@ export default function IncidentManagement() {
                   </div>
                   <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
-                      <Label>Full Name *</Label>
-                      <Input value={formData.victim_name} onChange={(e) => setFormData({ ...formData, victim_name: e.target.value })} placeholder="Enter full name" />
+                      <Label htmlFor="incident-person">Full Name{formData.incident_type === 'accident' ? ' *' : ''}</Label>
+                      <Input id="incident-person" value={formData.victim_name} onChange={(e) => setFormData({ ...formData, victim_name: e.target.value })} placeholder="Enter full name" />
                     </div>
                     <div className="space-y-2">
                       <Label>Job Title</Label>
@@ -942,20 +784,11 @@ export default function IncidentManagement() {
                   
                   <div className="grid grid-cols-2 gap-4">
                     <div className="space-y-2">
-                      <Label>Type of Injury *</Label>
+                      <Label>Type of Injury{formData.incident_type === 'accident' ? ' *' : ''}</Label>
                       <Select value={formData.injury_type} onValueChange={(v) => setFormData({ ...formData, injury_type: v })}>
                         <SelectTrigger><SelectValue placeholder="Select injury type" /></SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="cut">Cut / Laceration</SelectItem>
-                          <SelectItem value="bruise">Bruise / Contusion</SelectItem>
-                          <SelectItem value="burn">Burn / Scald</SelectItem>
-                          <SelectItem value="sprain">Sprain / Strain</SelectItem>
-                          <SelectItem value="fracture">Fracture</SelectItem>
-                          <SelectItem value="dislocation">Dislocation</SelectItem>
-                          <SelectItem value="concussion">Concussion</SelectItem>
-                          <SelectItem value="electric_shock">Electric Shock</SelectItem>
-                          <SelectItem value="poisoning">Poisoning</SelectItem>
-                          <SelectItem value="other">Other</SelectItem>
+                          {Object.entries(INJURY_TYPES).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
                         </SelectContent>
                       </Select>
                     </div>
@@ -964,21 +797,7 @@ export default function IncidentManagement() {
                       <Select value={formData.body_part_injured} onValueChange={(v) => setFormData({ ...formData, body_part_injured: v })}>
                         <SelectTrigger><SelectValue placeholder="Select body part" /></SelectTrigger>
                         <SelectContent>
-                          <SelectItem value="head">Head</SelectItem>
-                          <SelectItem value="face">Face</SelectItem>
-                          <SelectItem value="eye">Eye</SelectItem>
-                          <SelectItem value="neck">Neck</SelectItem>
-                          <SelectItem value="shoulder">Shoulder</SelectItem>
-                          <SelectItem value="arm">Arm</SelectItem>
-                          <SelectItem value="hand">Hand / Wrist</SelectItem>
-                          <SelectItem value="finger">Finger</SelectItem>
-                          <SelectItem value="back">Back</SelectItem>
-                          <SelectItem value="chest">Chest</SelectItem>
-                          <SelectItem value="leg">Leg</SelectItem>
-                          <SelectItem value="knee">Knee</SelectItem>
-                          <SelectItem value="ankle">Ankle</SelectItem>
-                          <SelectItem value="foot">Foot</SelectItem>
-                          <SelectItem value="multiple">Multiple Areas</SelectItem>
+                          {Object.entries(BODY_PARTS).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
                         </SelectContent>
                       </Select>
                     </div>
@@ -989,10 +808,7 @@ export default function IncidentManagement() {
                     <Select value={formData.severity} onValueChange={(v) => setFormData({ ...formData, severity: v })}>
                       <SelectTrigger><SelectValue /></SelectTrigger>
                       <SelectContent>
-                        <SelectItem value="minor">Minor - First aid only</SelectItem>
-                        <SelectItem value="moderate">Moderate - Medical attention required</SelectItem>
-                        <SelectItem value="major">Major - Hospital treatment required</SelectItem>
-                        <SelectItem value="fatal">Fatal</SelectItem>
+                        {Object.entries(SEVERITIES).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
                       </SelectContent>
                     </Select>
                   </div>
@@ -1083,27 +899,27 @@ export default function IncidentManagement() {
                   <Input placeholder="Other witness names (comma separated)" value={formData.witness_names} onChange={(e) => setFormData({ ...formData, witness_names: e.target.value })} />
                 </div>
 
-                {/* Immediate Action */}
-                <div className="space-y-2">
-                  <Label>Immediate Action Taken</Label>
-                  <Textarea value={formData.immediate_action} onChange={(e) => setFormData({ ...formData, immediate_action: e.target.value })} rows={2} placeholder="Describe what immediate actions were taken..." />
-                </div>
-
                 {/* Prevention & Approval */}
                 <div className="border rounded-lg p-4 space-y-3 bg-muted/30">
                   <h4 className="font-medium text-sm">Prevention &amp; Approval</h4>
                   <div className="space-y-2">
-                    <Label>Actions Could Have Prevented the Incident</Label>
+                    <Label>Actions That Could Have Prevented This</Label>
                     <Textarea value={formData.prevention_actions} onChange={(e) => setFormData({ ...formData, prevention_actions: e.target.value })} rows={2} />
                   </div>
                   <div className="grid grid-cols-2 gap-3">
                     <Input placeholder="Form Completed By" value={formData.completed_by} onChange={(e) => setFormData({ ...formData, completed_by: e.target.value })} />
                     <Input placeholder="Signature" value={formData.completed_signature} onChange={(e) => setFormData({ ...formData, completed_signature: e.target.value })} />
-                    <Input type="date" value={formData.completed_date} onChange={(e) => setFormData({ ...formData, completed_date: e.target.value })} />
+                    <div className="space-y-1">
+                      <Label htmlFor="completed-date" className="text-xs text-muted-foreground">Date Completed</Label>
+                      <Input id="completed-date" type="date" value={formData.completed_date} onChange={(e) => setFormData({ ...formData, completed_date: e.target.value })} />
+                    </div>
                     <div />
                     <Input placeholder="Approved By" value={formData.approved_by_name} onChange={(e) => setFormData({ ...formData, approved_by_name: e.target.value })} />
                     <Input placeholder="Position" value={formData.approved_by_position} onChange={(e) => setFormData({ ...formData, approved_by_position: e.target.value })} />
-                    <Input type="date" value={formData.approved_date} onChange={(e) => setFormData({ ...formData, approved_date: e.target.value })} />
+                    <div className="space-y-1">
+                      <Label htmlFor="approved-date" className="text-xs text-muted-foreground">Date Approved</Label>
+                      <Input id="approved-date" type="date" value={formData.approved_date} onChange={(e) => setFormData({ ...formData, approved_date: e.target.value })} />
+                    </div>
                   </div>
                 </div>
 
@@ -1126,11 +942,14 @@ export default function IncidentManagement() {
               maxFiles={10}
               label="Attach Evidence (Photos, Videos, Documents)"
               accept="*/*"
+              savedFiles={safetyFiles(editing?.images)}
             />
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowCreateDialog(false)}>Cancel</Button>
-            <Button onClick={handleCreate}>Report Incident</Button>
+            <Button onClick={handleSave} disabled={saving}>
+              {saving ? 'Saving...' : editing ? 'Save changes' : formData.incident_type === 'accident' ? 'Report Accident' : 'Report Incident'}
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -1171,7 +990,7 @@ export default function IncidentManagement() {
                       </SelectContent>
                     </Select>
                   ) : (
-                    <div><Badge className={getStatusBadgeColor(selectedIncident.status)}>{statusLabel(selectedIncident.status)}</Badge></div>
+                    <div><Badge className={getStatusBadgeColor(selectedIncident.status)}>{safetyLabel(selectedIncident.status, INCIDENT_STATUSES)}</Badge></div>
                   )}
                   {selectedIncident.closed_at && (
                     <p className="text-xs text-muted-foreground mt-1">Closed {format(new Date(selectedIncident.closed_at), 'PPP')}</p>
@@ -1182,83 +1001,39 @@ export default function IncidentManagement() {
                 <Label className="text-muted-foreground">Location</Label>
                 <p>{selectedIncident.location_details || '-'}</p>
               </div>
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <Label className="text-muted-foreground">Branch</Label>
+                  <p>{branchName(selectedIncident.branch_id) || '-'}</p>
+                </div>
+                <div>
+                  <Label className="text-muted-foreground">Reported By</Label>
+                  <p>{people[selectedIncident.reported_by] || '-'}</p>
+                </div>
+              </div>
               {(selectedIncident.incident_type === 'accident' || selectedIncident.incident_type === 'near_miss') && (
                 <>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
-                      <Label className="text-muted-foreground">Victim Name</Label>
+                      <Label className="text-muted-foreground">{selectedIncident.incident_type === 'accident' ? 'Person Injured' : 'Person Involved'}</Label>
                       <p>{selectedIncident.victim_name || '-'}</p>
                     </div>
                     <div>
                       <Label className="text-muted-foreground">Injury Type</Label>
-                      <p>{selectedIncident.injury_type || '-'}</p>
+                      <p>{safetyLabel(selectedIncident.injury_type, INJURY_TYPES) || '-'}</p>
                     </div>
                   </div>
-                  {/* Show additional UK format details from medical_documents */}
-                  {selectedIncident.medical_documents && (
-                    <div className="border rounded-lg p-4 space-y-3 bg-muted/30">
-                      <h4 className="font-medium text-sm">Additional Details</h4>
-                      <div className="grid grid-cols-2 gap-3 text-sm">
-                        {(selectedIncident.medical_documents as any).incident_time && (
-                          <div>
-                            <span className="text-muted-foreground">Time: </span>
-                            {(selectedIncident.medical_documents as any).incident_time}
+                  {extraDetails(selectedIncident).length > 0 && (
+                    <div className="border rounded-lg p-4 bg-muted/30">
+                      <h4 className="font-medium text-sm mb-3">Additional Details</h4>
+                      <dl className="space-y-2 text-sm">
+                        {extraDetails(selectedIncident).map(([label, value]) => (
+                          <div key={label}>
+                            <dt className="text-xs text-muted-foreground">{label}</dt>
+                            <dd className="whitespace-pre-wrap break-words">{value}</dd>
                           </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).victim_job_title && (
-                          <div>
-                            <span className="text-muted-foreground">Job Title: </span>
-                            {(selectedIncident.medical_documents as any).victim_job_title}
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).body_part_injured && (
-                          <div>
-                            <span className="text-muted-foreground">Body Part: </span>
-                            {(selectedIncident.medical_documents as any).body_part_injured}
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).severity && (
-                          <div>
-                            <span className="text-muted-foreground">Severity: </span>
-                            {(selectedIncident.medical_documents as any).severity}
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).witness_names && (
-                          <div className="col-span-2">
-                            <span className="text-muted-foreground">Witnesses: </span>
-                            {(selectedIncident.medical_documents as any).witness_names}
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).first_aid_given && (
-                          <div className="col-span-2">
-                            <Badge variant="outline" className="bg-green-50 text-green-700 dark:bg-green-950 dark:text-green-300">
-                              First Aid Given
-                              {(selectedIncident.medical_documents as any).first_aider_name && 
-                                ` by ${(selectedIncident.medical_documents as any).first_aider_name}`}
-                            </Badge>
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).hospital_attended && (
-                          <div className="col-span-2">
-                            <Badge variant="outline" className="bg-amber-50 text-amber-700 dark:bg-amber-950 dark:text-amber-300">
-                              Hospital/A&E Attended
-                            </Badge>
-                          </div>
-                        )}
-                        {(selectedIncident.medical_documents as any).reported_to_riddor && (
-                          <div className="col-span-2">
-                            <Badge variant="destructive">
-                              RIDDOR Reportable
-                            </Badge>
-                          </div>
-                        )}
-                      </div>
-                      {(selectedIncident.medical_documents as any).immediate_action && (
-                        <div>
-                          <Label className="text-muted-foreground text-xs">Immediate Action Taken</Label>
-                          <p className="text-sm">{(selectedIncident.medical_documents as any).immediate_action}</p>
-                        </div>
-                      )}
+                        ))}
+                      </dl>
                     </div>
                   )}
                 </>
@@ -1266,7 +1041,7 @@ export default function IncidentManagement() {
 
               {/* View Attached Files with Video Support */}
               <FileViewer
-                files={getFilesFromIncident(selectedIncident)}
+                files={safetyFiles(selectedIncident.images)}
                 bucket="documents"
                 label="Attached Evidence"
               />

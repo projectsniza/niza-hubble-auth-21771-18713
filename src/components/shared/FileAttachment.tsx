@@ -27,6 +27,11 @@ interface FileAttachmentProps {
   label?: string;
   accept?: string;
   disabled?: boolean;
+  /**
+   * Files already saved on the record being edited. Removing one only takes it off the list:
+   * the stored file must stay until the form is saved, in case the user cancels.
+   */
+  savedFiles?: FileInfo[];
 }
 
 export function FileAttachment({
@@ -38,6 +43,7 @@ export function FileAttachment({
   label = "Attachments",
   accept = "*/*",
   disabled = false,
+  savedFiles,
 }: FileAttachmentProps) {
   const [isUploading, setIsUploading] = useState(false);
   const [previewFile, setPreviewFile] = useState<FileInfo | null>(null);
@@ -120,10 +126,12 @@ export function FileAttachment({
     
     const fileToRemove = files[index];
     
-    try {
-      await supabase.storage.from(bucket).remove([fileToRemove.path]);
-    } catch (error) {
-      console.error('Error removing file:', error);
+    if (!savedFiles?.some(f => f.path === fileToRemove.path)) {
+      try {
+        await supabase.storage.from(bucket).remove([fileToRemove.path]);
+      } catch (error) {
+        console.error('Error removing file:', error);
+      }
     }
 
     const newFiles = files.filter((_, i) => i !== index);
@@ -360,6 +368,7 @@ export function FileViewer({
       }
     } catch (error) {
       console.error('Error getting preview URL:', error);
+      toast({ title: 'Preview failed', description: 'Could not load file preview', variant: 'destructive' });
     }
   };
 

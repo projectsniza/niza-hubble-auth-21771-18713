@@ -1,4 +1,8 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import LoadError from '@/components/shared/LoadError';
+import EditRecordButton from '@/components/shared/EditRecordButton';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { fetchAllPages } from '@/lib/supabasePagination';
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -8,7 +12,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { 
   Search, FolderOpen, FileText, Upload, Download, Trash2, FolderPlus, 
-  ChevronRight, Home, Edit2, Folder, Eye 
+  ChevronRight, Home, Folder, Eye 
 } from "lucide-react";
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
@@ -35,6 +39,8 @@ interface FolderItem {
   parent_id: string | null;
   color?: string;
   folder_type: string;
+  organization_id?: string | null;
+  branch_id?: string | null;
 }
 
 interface DocumentItem {
@@ -67,6 +73,8 @@ export default function SafeDocuments() {
   const [breadcrumbs, setBreadcrumbs] = useState<FolderItem[]>([]);
   const [searchTerm, setSearchTerm] = useState('');
   const [isLoading, setIsLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   // Dialogs
   const [showCreateFolder, setShowCreateFolder] = useState(false);
@@ -93,81 +101,100 @@ export default function SafeDocuments() {
     fetchFoldersAndDocuments();
   }, [currentFolderId]);
 
+  const latestLoad = useRef(0);
   const fetchFoldersAndDocuments = async () => {
+    const load = ++latestLoad.current;
+    // Opening another folder before this one has loaded must not mix the two.
+    const stale = () => load !== latestLoad.current;
     setIsLoading(true);
     try {
       if (currentFolderId === null) {
         // Root level: show scoped safety folders
         let scopedFolders: FolderItem[] = [];
         if (isSuperAdmin) {
-          const { data: safetyRoot } = await supabase.from('folders')
-            .select('id').eq('path', 'Safety Documents').eq('folder_type', 'root').single();
+          const { data: safetyRoot, error: rootError } = await supabase.from('folders')
+            .select('id').eq('path', 'Safety Documents').eq('folder_type', 'root').limit(1).maybeSingle();
+          if (rootError) throw rootError;
           if (safetyRoot) {
-            const { data } = await supabase.from('folders')
+            const { data, error } = await supabase.from('folders')
               .select('*').eq('parent_id', safetyRoot.id).eq('folder_type', 'safety_organization').order('name');
+            if (error) throw error;
             scopedFolders = data || [];
           }
         } else if (isHR) {
           if (user?.organizationId) {
             // HR with org scope: show the safety_organization folder for their org
-            const { data } = await supabase.from('folders')
+            const { data, error } = await supabase.from('folders')
               .select('*').eq('organization_id', user.organizationId)
               .in('folder_type', ['safety_organization', 'safety_branch']).order('name');
+            if (error) throw error;
             scopedFolders = data || [];
           }
         } else if (isManager) {
           if (user?.branchId) {
-            const { data } = await supabase.from('folders')
+            const { data, error } = await supabase.from('folders')
               .select('*').eq('branch_id', user.branchId).eq('folder_type', 'safety_branch').order('name');
+            if (error) throw error;
             scopedFolders = data || [];
           }
         } else {
           // Employee sees their branch folder
           if (user?.branchId) {
-            const { data } = await supabase.from('folders')
+            const { data, error } = await supabase.from('folders')
               .select('*').eq('branch_id', user.branchId).eq('folder_type', 'safety_branch').order('name');
+            if (error) throw error;
             scopedFolders = data || [];
           }
         }
         // Also include custom folders marked show_in_safety at root (legacy)
-        const { data: customFolders } = await supabase.from('folders')
+        const { data: customFolders, error: customError } = await supabase.from('folders')
           .select('*').eq('show_in_safety', true).is('parent_id', null)
           .not('folder_type', 'eq', 'root').not('folder_type', 'eq', 'safety_organization').not('folder_type', 'eq', 'safety_branch')
           .order('name');
+        if (customError) throw customError;
+        if (stale()) return;
         setFolders([...scopedFolders, ...(customFolders || [])]);
       } else {
         // Inside a folder - show children
-        const { data: foldersData } = await supabase.from('folders')
+        const { data: foldersData, error: foldersError } = await supabase.from('folders')
           .select('*').eq('parent_id', currentFolderId).order('name');
+        if (foldersError) throw foldersError;
+        if (stale()) return;
         setFolders(foldersData || []);
       }
       // Fetch documents in current folder
       if (currentFolderId) {
-        const { data: docsData } = await supabase
-          .from('documents')
-          .select('*')
-          .eq('folder_id', currentFolderId)
-          .order('created_at', { ascending: false });
-        
-        setDocuments(docsData || []);
+        const docsData = await fetchAllPages<any>((from, to) =>
+          supabase
+            .from('documents')
+            .select('*')
+            .eq('folder_id', currentFolderId)
+            .order('created_at', { ascending: false })
+            .order('id')
+            .range(from, to)
+        );
+        if (stale()) return;
+        setDocuments(docsData);
       } else {
         setDocuments([]);
       }
 
       // Build breadcrumbs
       if (currentFolderId) {
-        await buildBreadcrumbs(currentFolderId);
+        await buildBreadcrumbs(currentFolderId, stale);
       } else {
         setBreadcrumbs([]);
       }
+      setLoadFailed(false);
     } catch (error) {
       console.error('Error fetching data:', error);
+      if (!stale()) setLoadFailed(true);
     } finally {
-      setIsLoading(false);
+      if (!stale()) setIsLoading(false);
     }
   };
 
-  const buildBreadcrumbs = async (folderId: string) => {
+  const buildBreadcrumbs = async (folderId: string, stale: () => boolean) => {
     const crumbs: FolderItem[] = [];
     let currentId: string | null = folderId;
 
@@ -188,37 +215,46 @@ export default function SafeDocuments() {
       }
     }
 
-    setBreadcrumbs(crumbs);
+    if (!stale()) setBreadcrumbs(crumbs);
   };
 
   const handleCreateFolder = async () => {
-    if (!newFolderName.trim()) {
+    if (busy) return;
+    const name = newFolderName.trim();
+    if (!name) {
       toast({ title: "Error", description: "Please enter a folder name", variant: "destructive" });
       return;
     }
 
+    setBusy(true);
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
       
-      let parentId = currentFolderId;
-      let path = newFolderName;
+      const parentId = currentFolderId;
+      let path = name;
+      // A folder inside a store's folder belongs to that store too, or the store cannot open it.
+      let organizationId: string | null = null;
+      let branchId: string | null = null;
 
       if (parentId) {
-        const { data: parentFolder } = await supabase
+        const { data: parentFolder, error: parentError } = await supabase
           .from('folders')
-          .select('path')
+          .select('path, organization_id, branch_id')
           .eq('id', parentId)
           .single();
 
-        if (parentFolder) {
-          path = `${parentFolder.path}/${newFolderName}`;
-        }
+        if (parentError) throw parentError;
+        path = `${parentFolder.path}/${name}`;
+        organizationId = parentFolder.organization_id;
+        branchId = parentFolder.branch_id;
       }
 
       const { error } = await supabase.from('folders').insert({
-        name: newFolderName,
+        name,
         path,
         parent_id: parentId,
+        organization_id: organizationId,
+        branch_id: branchId,
         folder_type: 'general',
         color: newFolderColor,
         show_in_safety: true,
@@ -232,17 +268,29 @@ export default function SafeDocuments() {
       setNewFolderName('');
       setNewFolderColor(FOLDER_COLORS[0].value);
       fetchFoldersAndDocuments();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not create the folder'), variant: "destructive" });
+    } finally {
+      setBusy(false);
     }
   };
 
+  const handleRenameFolder = async (folder: FolderItem, value: string) => {
+    const name = value.trim();
+    const parts = (folder.path || folder.name).split('/');
+    parts[parts.length - 1] = name;
+    await updateRecord('folders', folder.id, { name, path: parts.join('/') });
+    fetchFoldersAndDocuments();
+  };
+
   const handleUpload = async () => {
-    if (!uploadFile || !uploadTitle) {
+    if (busy || !currentFolderId) return;
+    if (!uploadFile || !uploadTitle.trim()) {
       toast({ title: "Error", description: "Please provide title and file", variant: "destructive" });
       return;
     }
 
+    setBusy(true);
     try {
       const { data: { user: authUser } } = await supabase.auth.getUser();
 
@@ -258,7 +306,7 @@ export default function SafeDocuments() {
 
       // Create document record
       const { error: docError } = await supabase.from('documents').insert({
-        title: uploadTitle,
+        title: uploadTitle.trim(),
         file_name: uploadFile.name,
         file_path: filePath,
         file_type: uploadFile.type,
@@ -267,15 +315,21 @@ export default function SafeDocuments() {
         uploaded_by: authUser?.id,
       });
 
-      if (docError) throw docError;
+      if (docError) {
+        // Do not leave a stored file that no list shows.
+        await supabase.storage.from('documents').remove([filePath]);
+        throw docError;
+      }
 
       toast({ title: "Success", description: "Document uploaded successfully" });
       setShowUploadDialog(false);
       setUploadFile(null);
       setUploadTitle('');
       fetchFoldersAndDocuments();
-    } catch (error: any) {
-      toast({ title: "Error", description: error.message, variant: "destructive" });
+    } catch (error) {
+      toast({ title: "Error", description: changeErrorMessage(error, 'Could not upload the document'), variant: "destructive" });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -336,7 +390,8 @@ export default function SafeDocuments() {
 
     try {
       const docToDelete = documents.find(d => d.id === deleteDocId);
-      const currentFolder = folders.find(f => f.id === currentFolderId);
+      // The open folder is the last step of the path; the folder list only holds what is inside it.
+      const currentFolder = breadcrumbs.find(f => f.id === currentFolderId);
 
       if (docToDelete) {
         await moveToRecycleBin(
@@ -345,7 +400,7 @@ export default function SafeDocuments() {
           currentFolder ? { name: currentFolder.name, path: currentFolder.path } : undefined
         );
       } else {
-        await supabase.from('documents').delete().eq('id', deleteDocId);
+        throw new Error('This document is no longer in the folder. Please refresh the page.');
       }
 
       toast({ title: "Moved to Recycle Bin", description: "Document moved to Recycle Bin (retrievable for up to 90 days)" });
@@ -361,8 +416,23 @@ export default function SafeDocuments() {
     if (!deleteFolderId) return;
 
     try {
-      const { error } = await supabase.from('folders').delete().eq('id', deleteFolderId);
-      if (error) throw error;
+      // Deleting a folder would erase everything in it for good, without the Recycle Bin.
+      const [files, inner] = await Promise.all([
+        supabase.from('documents').select('id', { count: 'exact', head: true }).eq('folder_id', deleteFolderId),
+        supabase.from('folders').select('id', { count: 'exact', head: true }).eq('parent_id', deleteFolderId),
+      ]);
+      if (files.error) throw files.error;
+      if (inner.error) throw inner.error;
+      if (files.count || inner.count) {
+        toast({
+          title: 'Folder is not empty',
+          description: `It still holds ${files.count || 0} document(s) and ${inner.count || 0} folder(s). Delete those first.`,
+          variant: 'destructive',
+        });
+        setDeleteFolderId(null);
+        return;
+      }
+      await deleteRecord('folders', deleteFolderId);
 
       toast({ title: "Success", description: "Folder deleted" });
       setDeleteFolderId(null);
@@ -379,14 +449,23 @@ export default function SafeDocuments() {
     return (bytes / (1024 * 1024)).toFixed(1) + ' MB';
   };
 
+  const openFolder = (id: string | null) => {
+    setSearchTerm('');
+    setCurrentFolderId(id);
+  };
+
   const isProtectedFolder = (folder: FolderItem) => {
     return folder.folder_type === 'root' || folder.folder_type === 'safety_organization' || folder.folder_type === 'safety_branch';
   };
 
+  const q = searchTerm.trim().toLowerCase();
+  const filteredFolders = folders.filter(folder => folder.name.toLowerCase().includes(q));
   const filteredDocuments = documents.filter(doc =>
-    doc.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    doc.file_name.toLowerCase().includes(searchTerm.toLowerCase())
+    (doc.title || '').toLowerCase().includes(q) || (doc.file_name || '').toLowerCase().includes(q)
   );
+  // Files always live in a folder, and a store account can only add folders inside its own.
+  const canUpload = isAdmin && currentFolderId !== null;
+  const canAddFolder = isAdmin && (currentFolderId !== null || isSuperAdmin || isHR);
 
   return (
     <div className="p-8 max-w-7xl mx-auto animate-fade-in">
@@ -400,18 +479,22 @@ export default function SafeDocuments() {
           <div className="flex gap-2">
             <Button 
               onClick={() => setShowUploadDialog(true)}
+              disabled={!canUpload}
+              title={canUpload ? undefined : 'Open a folder first'}
               className="bg-gradient-to-r from-primary to-accent hover:opacity-90 text-white shadow-lg"
             >
               <Upload className="h-4 w-4 mr-2" />
               Upload
             </Button>
-            <Button 
-              onClick={() => setShowCreateFolder(true)}
-              variant="outline"
-            >
-              <FolderPlus className="h-4 w-4 mr-2" />
-              New Folder
-            </Button>
+            {canAddFolder && (
+              <Button 
+                onClick={() => setShowCreateFolder(true)}
+                variant="outline"
+              >
+                <FolderPlus className="h-4 w-4 mr-2" />
+                New Folder
+              </Button>
+            )}
           </div>
         )}
       </div>
@@ -422,7 +505,7 @@ export default function SafeDocuments() {
           variant="ghost"
           size="icon"
           className="h-6 w-6"
-          onClick={() => setCurrentFolderId(null)}
+          onClick={() => openFolder(null)}
           title="Go to root"
         >
           <Home className="h-4 w-4" />
@@ -434,7 +517,7 @@ export default function SafeDocuments() {
             <Button
               variant="link"
               className={`h-auto p-0 ${index === breadcrumbs.length - 1 ? 'text-foreground font-medium' : 'text-primary'}`}
-              onClick={() => setCurrentFolderId(crumb.id)}
+              onClick={() => openFolder(crumb.id)}
             >
               {crumb.name}
             </Button>
@@ -447,7 +530,7 @@ export default function SafeDocuments() {
         <div className="relative max-w-sm">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
-            placeholder="Search documents..."
+            placeholder={currentFolderId ? 'Search this folder...' : 'Search folders...'}
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="pl-10"
@@ -455,18 +538,26 @@ export default function SafeDocuments() {
         </div>
       </div>
 
-      {isLoading ? (
+      {loadFailed ? (
+        <Card><LoadError what="the safety documents" onRetry={fetchFoldersAndDocuments} /></Card>
+      ) : isLoading ? (
         <div className="flex items-center justify-center h-40">
           <NizaLoaderInline />
         </div>
       ) : (
         <>
           {/* Folders */}
-          {folders.length > 0 && (
+          {!currentFolderId && filteredFolders.length === 0 && (
+            <Card className="p-12 text-center text-muted-foreground">
+              <FolderOpen className="w-12 h-12 mx-auto mb-4 opacity-50" />
+              <p>{q ? 'No folders match your search' : 'No safety folders to show'}</p>
+            </Card>
+          )}
+          {filteredFolders.length > 0 && (
             <div className="mb-6">
               <h3 className="text-sm font-medium text-muted-foreground mb-3">Folders</h3>
               <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-4 gap-3">
-                {folders.map((folder) => {
+                {filteredFolders.map((folder) => {
                   const isProtected = isProtectedFolder(folder);
                   return (
                     <Card
@@ -475,7 +566,7 @@ export default function SafeDocuments() {
                     >
                       <div className="flex items-center gap-3">
                         <div 
-                          onClick={() => setCurrentFolderId(folder.id)} 
+                          onClick={() => openFolder(folder.id)} 
                           className="flex items-center gap-3 flex-1 min-w-0"
                         >
                           <Folder
@@ -490,10 +581,23 @@ export default function SafeDocuments() {
                           </div>
                         </div>
                         {!isProtected && isAdmin && (
+                          <EditRecordButton
+                            label="Rename folder"
+                            title="Rename Folder"
+                            className="h-8 w-8"
+                            fields={[{ key: 'name', label: 'Folder Name', required: true }]}
+                            initial={{ name: folder.name }}
+                            successMessage="Folder renamed"
+                            onSave={v => handleRenameFolder(folder, String(v.name))}
+                          />
+                        )}
+                        {!isProtected && isAdmin && (
                           <Button
                             variant="ghost"
                             size="icon"
-                            className="h-8 w-8 [@media(hover:hover)]:opacity-0 group-hover:opacity-100 focus-visible:opacity-100 focus-within:opacity-100 text-destructive hover:text-destructive hover:bg-destructive/10"
+                            title="Delete folder"
+                            aria-label="Delete folder"
+                            className="h-8 w-8 text-destructive hover:text-destructive hover:bg-destructive/10"
                             onClick={(e) => {
                               e.stopPropagation();
                               setDeleteFolderId(folder.id);
@@ -528,8 +632,8 @@ export default function SafeDocuments() {
                     <TableRow>
                       <TableCell colSpan={5} className="text-center py-12">
                         <FileText className="w-12 h-12 mx-auto mb-4 text-muted-foreground/50" />
-                        <p className="text-muted-foreground">No documents in this folder</p>
-                        {isAdmin && (
+                        <p className="text-muted-foreground">{q && documents.length > 0 ? 'Nothing matches your search' : 'No documents in this folder'}</p>
+                        {isAdmin && !q && (
                           <Button 
                             variant="outline" 
                             className="mt-4"
@@ -556,7 +660,7 @@ export default function SafeDocuments() {
                           </div>
                         </TableCell>
                         <TableCell>
-                          <Badge variant="outline">{doc.file_type?.split('/')[1] || 'unknown'}</Badge>
+                          <Badge variant="outline">{(/\.(\w+)$/.exec(doc.file_name || '')?.[1] || doc.file_type?.split('/')[1] || 'file').toUpperCase()}</Badge>
                         </TableCell>
                         <TableCell className="text-muted-foreground">
                           {formatFileSize(doc.file_size)}
@@ -566,12 +670,25 @@ export default function SafeDocuments() {
                         </TableCell>
                         <TableCell>
                           <div className="flex gap-2">
-                            <Button variant="ghost" size="icon" onClick={() => handlePreview(doc)} title="Preview">
+                            <Button variant="ghost" size="icon" onClick={() => handlePreview(doc)} title="Preview" aria-label="Preview">
                               <Eye className="h-4 w-4" />
                             </Button>
-                            <Button variant="ghost" size="icon" onClick={() => handleDownload(doc)} title="Download">
+                            <Button variant="ghost" size="icon" onClick={() => handleDownload(doc)} title="Download" aria-label="Download">
                               <Download className="h-4 w-4" />
                             </Button>
+                            {isAdmin && (
+                              <EditRecordButton
+                                label="Rename document"
+                                title="Rename Document"
+                                fields={[{ key: 'title', label: 'Document Title', required: true }]}
+                                initial={{ title: doc.title }}
+                                successMessage="Document renamed"
+                                onSave={async v => {
+                                  await updateRecord('documents', doc.id, { title: String(v.title).trim() });
+                                  fetchFoldersAndDocuments();
+                                }}
+                              />
+                            )}
                             {user?.role === 'super_admin' && (
                               <Button 
                                 variant="ghost" 
@@ -581,6 +698,7 @@ export default function SafeDocuments() {
                                   setDeleteDocPath(doc.file_path);
                                 }}
                                 title="Delete"
+                                aria-label="Delete"
                               >
                                 <Trash2 className="h-4 w-4 text-destructive" />
                               </Button>
@@ -635,7 +753,7 @@ export default function SafeDocuments() {
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowCreateFolder(false)}>Cancel</Button>
-            <Button onClick={handleCreateFolder}>Create</Button>
+            <Button onClick={handleCreateFolder} disabled={busy}>{busy ? 'Creating...' : 'Create'}</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -659,13 +777,17 @@ export default function SafeDocuments() {
               <Label>File</Label>
               <Input
                 type="file"
-                onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                onChange={(e) => {
+                  const file = e.target.files?.[0] || null;
+                  setUploadFile(file);
+                  if (file && !uploadTitle.trim()) setUploadTitle(file.name.replace(/\.[^.]+$/, ''));
+                }}
               />
             </div>
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" onClick={() => setShowUploadDialog(false)}>Cancel</Button>
-            <Button onClick={handleUpload} disabled={!uploadFile || !uploadTitle}>Upload</Button>
+            <Button onClick={handleUpload} disabled={busy || !uploadFile || !uploadTitle.trim()}>{busy ? 'Uploading...' : 'Upload'}</Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -673,7 +795,7 @@ export default function SafeDocuments() {
       {/* Delete Document Confirmation (Big Box Popup with 90-Day Retrieval Guarantee) */}
       {(() => {
         const docToDelete = documents.find(d => d.id === deleteDocId);
-        const folderOfDoc = folders.find(f => f.id === (docToDelete?.folder_id || currentFolderId));
+        const folderOfDoc = breadcrumbs.find(f => f.id === (docToDelete?.folder_id || currentFolderId));
         return (
           <DeleteDocumentConfirmDialog
             open={!!deleteDocId}
@@ -698,7 +820,7 @@ export default function SafeDocuments() {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Folder</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete this folder? All documents inside will also be deleted.
+              Only an empty folder can be deleted. This cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
