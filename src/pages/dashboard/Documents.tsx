@@ -3,7 +3,7 @@ import { alertsOffReason, alertSwitchChanges, documentAlert, DOCUMENT_ALERT_COLU
 import { documentAlertsChanged } from '@/lib/dueDocuments';
 import { markReplaced, UploadDetailsDialog, uploadDetailColumns, type UploadDetails } from '@/components/documents/DocumentUploadDetails';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Alert, AlertDescription } from '@/components/ui/alert';
@@ -29,7 +29,7 @@ import StaffDocumentAuditTab from '@/components/documents/StaffDocumentAuditTab'
 import DeleteDocumentConfirmDialog from '@/components/documents/DeleteDocumentConfirmDialog';
 import { useDocumentSubmissions } from '@/hooks/useDocumentSubmissions';
 import { ensureEmployeeDocuments, getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
-import { moveToRecycleBin, getRecycleBinCount } from '@/lib/recycleBin';
+import { deleteFolderToRecycleBin, moveToRecycleBin, getRecycleBinCount } from '@/lib/recycleBin';
 import { fetchAllPages } from '@/lib/supabasePagination';
 import {
   AlertDialog,
@@ -449,16 +449,11 @@ export default function Documents() {
       const docToDelete = documents.find(d => d.id === deleteDocId) || allDocuments.find(d => d.id === deleteDocId);
       const currentFolder = folders.find(f => f.id === currentFolderId);
 
-      if (docToDelete) {
-        await moveToRecycleBin(
-          docToDelete,
-          user?.name || user?.email,
-          currentFolder ? { name: currentFolder.name, path: currentFolder.path } : undefined
-        );
-      } else {
-        // Fallback delete if not found in active state
-        await supabase.from('documents').delete().eq('id', deleteDocId);
-      }
+      await moveToRecycleBin(
+        docToDelete || { id: deleteDocId },
+        user?.name || user?.email,
+        currentFolder ? { name: currentFolder.name, path: currentFolder.path } : undefined
+      );
 
       setDocuments(prev => prev.filter(d => d.id !== deleteDocId));
       setAllDocuments(prev => prev.filter(d => d.id !== deleteDocId));
@@ -483,12 +478,7 @@ export default function Documents() {
       pathParts[pathParts.length - 1] = newFolderName.trim();
       const newPath = pathParts.join('/');
 
-      const { error } = await supabase
-        .from('folders')
-        .update({ name: newFolderName.trim(), path: newPath })
-        .eq('id', renameFolder.id);
-
-      if (error) throw error;
+      await updateRecord('folders', renameFolder.id, { name: newFolderName.trim(), path: newPath });
 
       toast.success('Folder renamed successfully');
       setRenameFolder(null);
@@ -630,6 +620,8 @@ export default function Documents() {
            Boolean(folder.employee_id);
   };
 
+  const [isDeletingFolder, setIsDeletingFolder] = useState(false);
+
   const handleDeleteFolder = async () => {
     if (!deleteFolderId) return;
 
@@ -640,19 +632,20 @@ export default function Documents() {
       return;
     }
 
+    setIsDeletingFolder(true);
     try {
-      const { error } = await supabase
-        .from('folders')
-        .delete()
-        .eq('id', deleteFolderId);
-
-      if (error) throw error;
+      const moved = await deleteFolderToRecycleBin(deleteFolderId, isSuperAdmin, user?.name || user?.email);
 
       setFolders(prev => prev.filter(f => f.id !== deleteFolderId));
-      toast.success('Folder deleted');
+      if (moved > 0) {
+        fetchAllDocuments();
+        getRecycleBinCount().then(setRecycleBinCount).catch(() => {});
+      }
+      toast.success(moved > 0 ? `Folder deleted. ${moved} document(s) moved to the Recycle Bin for 90 days.` : 'Folder deleted');
     } catch (err: any) {
       toast.error(err.message);
     } finally {
+      setIsDeletingFolder(false);
       setDeleteFolderId(null);
     }
   };
@@ -1335,18 +1328,24 @@ export default function Documents() {
       })()}
 
       {/* Delete Folder Confirmation */}
-      <AlertDialog open={!!deleteFolderId} onOpenChange={() => setDeleteFolderId(null)}>
+      <AlertDialog open={!!deleteFolderId} onOpenChange={() => !isDeletingFolder && setDeleteFolderId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Folder</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete this folder? All documents and subfolders inside will also be deleted. This action cannot be undone.
+              {isSuperAdmin
+                ? 'This folder and its subfolders will be deleted. Documents inside are moved to the Recycle Bin, where they can be restored for 90 days.'
+                : 'This folder and its subfolders will be deleted. If there are documents inside, only a Super Admin can delete it.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteFolder} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
-              Delete
+            <AlertDialogAction
+              onClick={(e) => { e.preventDefault(); handleDeleteFolder(); }}
+              disabled={isDeletingFolder}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {isDeletingFolder ? 'Deleting…' : 'Delete'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

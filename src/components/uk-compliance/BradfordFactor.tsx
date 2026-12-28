@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
-import { deleteRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -188,15 +188,14 @@ export function BradfordFactor() {
       }
       const daysCount = differenceInDays(new Date(newAbsence.end_date), new Date(newAbsence.start_date)) + 1;
       if (editingAbsence) {
-        const { error } = await supabase.from('absence_records').update({
+        await updateRecord('absence_records', editingAbsence.id, {
           employee_id: newAbsence.employee_id,
           absence_type: newAbsence.absence_type,
           start_date: newAbsence.start_date,
           end_date: newAbsence.end_date,
           days_count: daysCount,
           reason: newAbsence.reason
-        }).eq('id', editingAbsence.id);
-        if (error) throw error;
+        });
         toast.success('Absence updated');
       } else {
         const { error } = await supabase.from('absence_records').insert({
@@ -214,22 +213,21 @@ export function BradfordFactor() {
       resetAbsenceForm();
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to save absence');
+      toast.error(changeErrorMessage(error, 'Failed to save absence'));
     }
   };
 
   const handleRTW = async (id: string) => {
     try {
-      const { error } = await supabase.from('absence_records').update({
+      await updateRecord('absence_records', id, {
         return_to_work_completed: true,
         return_to_work_date: format(new Date(), 'yyyy-MM-dd'),
         return_to_work_by: (await supabase.auth.getUser()).data.user?.id
-      }).eq('id', id);
-      if (error) throw error;
+      });
       toast.success('Return to work recorded');
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to record return to work');
+      toast.error(changeErrorMessage(error, 'Failed to record return to work'));
     }
   };
 
@@ -254,13 +252,12 @@ export function BradfordFactor() {
   const handleSaveThreshold = async () => {
     try {
       if (editingThreshold) {
-        const { error } = await supabase.from('bradford_thresholds').update({
+        await updateRecord('bradford_thresholds', editingThreshold.id, {
           threshold_score: newThreshold.threshold_score,
           action_required: newThreshold.action_required,
           description: newThreshold.description,
           color: newThreshold.color
-        }).eq('id', editingThreshold.id);
-        if (error) throw error;
+        });
         toast.success('Threshold updated');
       } else {
         const { error } = await supabase.from('bradford_thresholds').insert({
@@ -273,18 +270,17 @@ export function BradfordFactor() {
       resetThresholdForm();
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to save threshold');
+      toast.error(changeErrorMessage(error, 'Failed to save threshold'));
     }
   };
 
   const handleDeactivateThreshold = async (id: string) => {
     try {
-      const { error } = await supabase.from('bradford_thresholds').update({ is_active: false }).eq('id', id);
-      if (error) throw error;
+      await updateRecord('bradford_thresholds', id, { is_active: false });
       toast.success('Threshold deactivated');
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to deactivate threshold');
+      toast.error(changeErrorMessage(error, 'Failed to deactivate threshold'));
     }
   };
 

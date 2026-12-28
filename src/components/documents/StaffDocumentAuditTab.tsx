@@ -25,6 +25,7 @@ import {
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { toast } from 'sonner';
 import * as XLSX from 'xlsx';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
 import {
   ClipboardCheck,
@@ -248,7 +249,7 @@ export default function StaffDocumentAuditTab() {
       setBranches(branchesRes.data || []);
 
       // 2. Fetch employees with org, branch, onboarding, contract approvals
-      const { data: emps, error: empErr } = await supabase
+      const emps = await fetchAllPages<any>((from, to) => supabase
         .from('employees')
         .select(`
           id, first_name, last_name, email, phone, job_title, status, organization_id, branch_id,
@@ -258,23 +259,23 @@ export default function StaffDocumentAuditTab() {
           contract_approval:contract_approvals(id, status, contract_file_path, signed_contract_path)
         `)
         .not('status', 'eq', 'terminated')
-        .order('first_name', { ascending: true });
-
-      if (empErr) throw empErr;
+        .order('first_name', { ascending: true }).order('id').range(from, to));
 
       // These two relations come back as lists; the audit reads one record each.
       const first = <T,>(v: T[] | T | null | undefined): T | null => (Array.isArray(v) ? v[0] ?? null : v ?? null);
-      const employeeList = ((emps || []) as any[]).map(e => ({ ...e, onboarding: first(e.onboarding), contract_approval: first(e.contract_approval) })) as EmployeeItem[];
+      const employeeList = emps.map(e => ({ ...e, onboarding: first(e.onboarding), contract_approval: first(e.contract_approval) })) as EmployeeItem[];
       setEmployees(employeeList);
 
       // 3. Fetch any existing audit records saved in Supabase database
-      const { data: dbAuditRows } = await supabase
+      const dbAuditRows = await fetchAllPages((from, to) => supabase
         .from('onboarding_form_responses')
         .select('employee_id, form_data')
-        .eq('form_type', 'staff_documentation_audit');
+        .eq('form_type', 'staff_documentation_audit')
+        .order('id')
+        .range(from, to));
 
       const savedDbMap: Record<string, EmployeeAuditRecord> = {};
-      (dbAuditRows || []).forEach(row => {
+      dbAuditRows.forEach(row => {
         if (row.employee_id && row.form_data) {
           savedDbMap[row.employee_id] = row.form_data as any;
         }
@@ -300,20 +301,24 @@ export default function StaffDocumentAuditTab() {
       if (empIds.length === 0) return;
 
       // Fetch documents belonging to these employees
-      const { data: docs } = await supabase
+      const docs = await fetchInBatches(empIds, ids => fetchAllPages((from, to) => supabase
         .from('documents')
         .select('id, title, file_name, file_path, file_type, file_size, created_at, employee_id, folder_id')
-        .in('employee_id', empIds);
+        .in('employee_id', ids)
+        .order('id')
+        .range(from, to)));
 
       // Fetch onboarding form responses
-      const { data: responses } = await supabase
+      const responses = await fetchInBatches(empIds, ids => fetchAllPages((from, to) => supabase
         .from('onboarding_form_responses')
         .select('employee_id, form_type')
-        .in('employee_id', empIds);
+        .in('employee_id', ids)
+        .order('id')
+        .range(from, to)));
 
       // Group docs and form responses by employee
       const docsByEmp = new Map<string, DocumentItem[]>();
-      (docs || []).forEach(d => {
+      docs.forEach(d => {
         if (!d.employee_id) return;
         const list = docsByEmp.get(d.employee_id) || [];
         list.push(d);
@@ -321,7 +326,7 @@ export default function StaffDocumentAuditTab() {
       });
 
       const formsByEmp = new Map<string, Set<string>>();
-      (responses || []).forEach(r => {
+      responses.forEach(r => {
         if (!r.employee_id) return;
         const set = formsByEmp.get(r.employee_id) || new Set<string>();
         set.add(r.form_type);
@@ -491,6 +496,7 @@ export default function StaffDocumentAuditTab() {
       });
     } catch (e) {
       console.error('Error during autoScanEmployees:', e);
+      toast.error('The saved documents could not be checked, so files that exist may show as missing. Refresh to try again.');
     }
   };
 
@@ -655,13 +661,16 @@ export default function StaffDocumentAuditTab() {
 
     // Delete record from Supabase database
     try {
-      await supabase
+      const { error } = await supabase
         .from('onboarding_form_responses')
         .delete()
         .eq('employee_id', employeeId)
         .eq('form_type', 'staff_documentation_audit');
+      if (error) throw error;
     } catch (e) {
       console.error('Error clearing database audit record:', e);
+      toast.error('The checklist could not be reset');
+      return;
     }
 
     // Remove manual overrides for this employee

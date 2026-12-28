@@ -21,6 +21,7 @@ import {
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { format } from 'date-fns';
 import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
@@ -541,16 +542,11 @@ export default function EmployeeDashboard() {
       const position = await getReliablePosition();
       const { latitude, longitude } = position.coords;
 
-      const { error } = await supabase
-        .from('clock_ins')
-        .update({
+      await updateRecord('clock_ins', activeClockIn.id, {
           clock_out_time: new Date().toISOString(),
           clock_out_latitude: latitude,
           clock_out_longitude: longitude,
-        })
-        .eq('id', activeClockIn.id);
-
-      if (error) throw error;
+        });
 
       toast.success('Clocked out successfully');
       await fetchEmployeeData();

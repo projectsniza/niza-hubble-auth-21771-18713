@@ -2,6 +2,7 @@
 import { createClient } from '@supabase/supabase-js';
 import type { Database } from './types';
 import { brokeredPreviewStorage } from './previewAuthStorage';
+import { announceLoadFailure } from '@/lib/loadFailureNotice';
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_PUBLISHABLE_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
@@ -69,9 +70,15 @@ const retryingFetch: typeof fetch = async (input, init) => {
     const last = attempt >= backoff.length;
     try {
       const response = await fetch(input, init);
-      if (last || !canRetryStatus(response.status)) return response;
+      if (last || !canRetryStatus(response.status)) {
+        if (isRead && RETRYABLE_STATUS_CODES.has(response.status) && url.includes('/rest/v1/')) announceLoadFailure();
+        return response;
+      }
     } catch (error) {
-      if (last || !canRepeat || init?.signal?.aborted) throw error;
+      if (last || !canRepeat || init?.signal?.aborted) {
+        if (isRead && !init?.signal?.aborted && url.includes('/rest/v1/')) announceLoadFailure();
+        throw error;
+      }
     }
     await sleep(backoff[attempt]);
   }

@@ -1,6 +1,9 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import EditRecordButton, { type EditField, type EditValues } from '@/components/shared/EditRecordButton';
-import { deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { eventClockTime, eventScopeFilter } from '@/lib/eventScope';
+import { fetchBirthdays, isWithinDays, type StaffBirthday } from '@/lib/birthdays';
+import { todayUK } from '@/lib/ukDate';
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -33,6 +36,8 @@ interface Event {
   organization_id: string | null;
   branch_id: string | null;
   created_by: string | null;
+  /** A birthday worked out from the employee record; it is not a saved event. */
+  isStaffBirthday?: boolean;
 }
 
 export default function Events() {
@@ -42,6 +47,10 @@ export default function Events() {
   const [activeFilter, setActiveFilter] = useState<string>("all");
   const [showCreate, setShowCreate] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [birthdays, setBirthdays] = useState<StaffBirthday[]>([]);
+  const [missingBirthdays, setMissingBirthdays] = useState<string[]>([]);
+  const [birthdayError, setBirthdayError] = useState('');
   const { organizations, branches, getBranchesByOrg } = useOrgBranch();
   const [deleteEventId, setDeleteEventId] = useState<string | null>(null);
   
@@ -82,7 +91,20 @@ export default function Events() {
 
   useEffect(() => {
     fetchEvents();
+    loadBirthdays();
   }, []);
+
+  const loadBirthdays = async () => {
+    try {
+      const result = await fetchBirthdays(todayUK());
+      setBirthdays(result.birthdays);
+      setMissingBirthdays(result.missing);
+      setBirthdayError('');
+    } catch (error) {
+      console.error('Error loading birthdays:', error);
+      setBirthdayError(changeErrorMessage(error, 'Unknown error'));
+    }
+  };
 
   // dialogBranches is now computed from centralized context via getBranchesByOrg
 
@@ -96,20 +118,18 @@ export default function Events() {
         .order('created_at', { ascending: false })
         .limit(100);
 
-      // Filter by scope for HR/Manager
-      if (user?.role === 'hr' || user?.role === 'manager') {
-        // Get events that are company-wide, OR match their organization, OR match their branch
-        query = query.or(
-          `visibility.eq.company,and(visibility.eq.organization,organization_id.eq.${user.organizationId}),and(visibility.eq.branch,branch_id.eq.${user.branchId})`
-        );
-      }
+      // Company-wide events, plus those of the user's own organisation and branches
+      const scope = eventScopeFilter(user);
+      if (scope) query = query.or(scope);
 
       const { data, error } = await query;
 
       if (error) throw error;
       setEvents(data || []);
+      setLoadError('');
     } catch (error) {
       console.error('Error fetching events:', error);
+      setLoadError(changeErrorMessage(error, 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -162,14 +182,14 @@ export default function Events() {
       setNewEvent({ title: '', description: '', eventType: 'announcement', eventDate: '', visibility: 'company', organizationId: '', branchId: '', isPinned: false });
       fetchEvents();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to create event';
+      const message = changeErrorMessage(error, 'Failed to create event');
       toast.error(message);
     }
   };
 
   // Same as the database rule: store logins only change the events they made.
-  const canChangeEvent = (event: Event) =>
-    user?.role === 'super_admin' || user?.role === 'hr' || (user?.role === 'manager' && event.created_by === user.id);
+  const canChangeEvent = (event: Event) => !event.isStaffBirthday && (
+    user?.role === 'super_admin' || user?.role === 'hr' || (user?.role === 'manager' && event.created_by === user.id));
 
   const eventFields: EditField[] = [
     { key: 'title', label: 'Title', required: true },
@@ -233,13 +253,39 @@ export default function Events() {
       setDeleteEventId(null);
       fetchEvents();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to delete event';
+      const message = changeErrorMessage(error, 'Failed to delete event');
       toast.error(message);
     }
   };
 
   // Memoized filtering for better performance
-  const filteredEvents = useMemo(() => events.filter(event => {
+  const birthdayEvents = useMemo<Event[]>(() => birthdays.map(b => ({
+    id: `birthday-${b.id}`,
+    title: `${b.name}'s birthday`,
+    description: b.date === todayUK() ? 'Today' : null,
+    event_type: 'birthday',
+    event_date: `${b.date}T00:00`,
+    visibility: b.branchName || 'Staff',
+    is_pinned: false,
+    views_count: null,
+    attending_count: null,
+    created_at: null,
+    organization_id: b.organization_id,
+    branch_id: b.branch_id,
+    created_by: null,
+    isStaffBirthday: true,
+  })), [birthdays]);
+
+  // "All" shows only the birthdays of the next 7 days; the Birthdays tab and a search show every one.
+  const allItems = useMemo(() => {
+    const today = todayUK();
+    const shown = activeFilter === 'birthday' || searchQuery
+      ? birthdayEvents
+      : birthdayEvents.filter(b => isWithinDays(b.event_date!.slice(0, 10), today, 7));
+    return [...shown, ...events];
+  }, [birthdayEvents, events, activeFilter, searchQuery]);
+
+  const filteredEvents = useMemo(() => allItems.filter(event => {
     const matchesSearch = event.title.toLowerCase().includes(searchQuery.toLowerCase());
     const matchesFilter = activeFilter === 'all' || event.event_type === activeFilter;
     
@@ -257,17 +303,19 @@ export default function Events() {
     }
     
     return matchesSearch && matchesFilter;
-  }), [events, searchQuery, activeFilter, canViewFilters, viewMode, selectedOrg, selectedBranch]);
+  }), [allItems, searchQuery, activeFilter, canViewFilters, viewMode, selectedOrg, selectedBranch]);
 
   // Memoized counts
   const counts = useMemo(() => {
-    const result: Record<string, number> = { all: events.length };
+    const today = todayUK();
+    const soon = birthdayEvents.filter(b => isWithinDays(b.event_date!.slice(0, 10), today, 7)).length;
+    const result: Record<string, number> = { all: events.length + soon, birthday: birthdayEvents.length };
     events.forEach(e => {
       const type = e.event_type || 'other';
       result[type] = (result[type] || 0) + 1;
     });
     return result;
-  }, [events]);
+  }, [events, birthdayEvents]);
 
   const QuickFilterButton = ({ category, count }: { category: string; count: number }) => {
     const config = categoryConfig[category as keyof typeof categoryConfig];
@@ -451,24 +499,41 @@ export default function Events() {
           {activeFilter === "all" ? "All Updates" : categoryConfig[activeFilter as keyof typeof categoryConfig]?.label}
         </h2>
         
+        {(loadError || birthdayError) && (
+          <Card className="p-4 mb-4 border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-3" role="alert">
+            <p className="text-sm">{loadError ? 'Events' : 'Staff birthdays'} could not be loaded: {loadError || birthdayError}</p>
+            <Button size="sm" variant="outline" onClick={() => { fetchEvents(); loadBirthdays(); }}>Try again</Button>
+          </Card>
+        )}
+        {activeFilter === 'birthday' && canCreateEvent && missingBirthdays.length > 0 && (
+          <Card className="p-4 mb-4 bg-muted/50">
+            <p className="text-sm font-medium">{missingBirthdays.length} employee(s) have no date of birth saved, so their birthday cannot be shown</p>
+            <p className="text-xs text-muted-foreground mt-1">{missingBirthdays.join(', ')}. Add it in Employee Hub, Edit.</p>
+          </Card>
+        )}
+
         {loading ? (
           <div className="flex items-center justify-center h-40">
             <NizaLoaderInline />
           </div>
-        ) : filteredEvents.length === 0 ? (
+        ) : loadError && !filteredEvents.length ? null : filteredEvents.length === 0 ? (
           <Card className="p-12 text-center border-dashed">
             <div className="flex flex-col items-center gap-4">
               <div className="w-16 h-16 rounded-full bg-primary/10 flex items-center justify-center">
                 <Bell className="h-8 w-8 text-primary" />
               </div>
               <div>
-                <h3 className="text-xl font-semibold text-foreground mb-2">No events or announcements</h3>
-                <p className="text-muted-foreground mb-4">Create your first event or announcement to get started</p>
+                <h3 className="text-xl font-semibold text-foreground mb-2">{activeFilter === 'birthday' ? 'No birthdays to show' : 'No events or announcements'}</h3>
+                {canCreateEvent && activeFilter !== 'birthday' && (
+                  <p className="text-muted-foreground mb-4">Create your first event or announcement to get started</p>
+                )}
               </div>
-              <Button onClick={() => setShowCreate(true)}>
-                <Plus className="h-4 w-4 mr-2" />
-                Create Event
-              </Button>
+              {canCreateEvent && activeFilter !== 'birthday' && (
+                <Button onClick={() => setShowCreate(true)}>
+                  <Plus className="h-4 w-4 mr-2" />
+                  Create Event
+                </Button>
+              )}
             </div>
           </Card>
         ) : (
@@ -494,13 +559,15 @@ export default function Events() {
                           {event.event_date && (
                             <span className="flex items-center gap-1">
                               <Calendar className="h-3 w-3 md:h-4 md:w-4" />
-                              {format(new Date(event.event_date), 'dd MMM yyyy')}
+                              {format(eventClockTime(event.event_date), event.isStaffBirthday ? 'EEEE d MMMM' : 'dd MMM yyyy')}
                             </span>
                           )}
-                          <span className="flex items-center gap-1">
-                            <Eye className="h-3 w-3 md:h-4 md:w-4" />
-                            {event.views_count || 0}
-                          </span>
+                          {!event.isStaffBirthday && (
+                            <span className="flex items-center gap-1">
+                              <Eye className="h-3 w-3 md:h-4 md:w-4" />
+                              {event.views_count || 0}
+                            </span>
+                          )}
                           {event.attending_count !== null && event.attending_count > 0 && (
                             <span className="flex items-center gap-1">
                               <Users className="h-3 w-3 md:h-4 md:w-4" />

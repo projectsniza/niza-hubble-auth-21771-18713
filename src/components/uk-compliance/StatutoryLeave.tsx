@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { Baby, Stethoscope, Heart, Plus, Calendar, FileText } from 'lucide-react';
 import { format } from 'date-fns';
@@ -113,7 +114,7 @@ export function StatutoryLeave() {
       setNewLeave({ employee_id: '', leave_type: 'maternity', baby_due_date: '', pay_type: 'statutory', notes: '' });
       fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to create leave request';
+      const message = changeErrorMessage(error, 'Failed to create leave request');
       toast.error(message);
     }
   };
@@ -136,40 +137,36 @@ export function StatutoryLeave() {
       setNewSSP({ employee_id: '', absence_start_date: '', reason: '' });
       fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to create SSP record';
+      const message = changeErrorMessage(error, 'Failed to create SSP record');
       toast.error(message);
     }
   };
 
   const handleApproveLeave = async (id: string) => {
     try {
-      const { error } = await supabase.from('statutory_leave_entitlements').update({
+      await updateRecord('statutory_leave_entitlements', id, {
         status: 'approved',
         approved_at: new Date().toISOString(),
         approved_by: (await supabase.auth.getUser()).data.user?.id
-      }).eq('id', id);
-
-      if (error) throw error;
+      });
       toast.success('Leave approved');
       fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to approve leave';
+      const message = changeErrorMessage(error, 'Failed to approve leave');
       toast.error(message);
     }
   };
 
   const handleEndSSP = async (id: string, endDate: string) => {
     try {
-      const { error } = await supabase.from('ssp_records').update({
+      await updateRecord('ssp_records', id, {
         absence_end_date: endDate,
         status: 'completed'
-      }).eq('id', id);
-
-      if (error) throw error;
+      });
       toast.success('SSP record closed');
       fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to close SSP record';
+      const message = changeErrorMessage(error, 'Failed to close SSP record');
       toast.error(message);
     }
   };

@@ -188,6 +188,9 @@ export async function getOrCreateEmployeeFolder(
         .select('id, parent_id, path')
         .eq('folder_type', 'employee')
         .eq('employee_id', employeeId)
+        // More than one folder must not look like none, or yet another would be created
+        .order('created_at', { ascending: true })
+        .limit(1)
         .maybeSingle();
       existingEmpFolder = data;
     }

@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -142,12 +143,7 @@ export function useTemplates(folderId?: string) {
 
   const deleteTemplate = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('templates')
-        .update({ is_active: false })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('templates', id, { is_active: false });
       
       toast({ title: 'Template deleted successfully' });
       fetchTemplates();
@@ -244,12 +240,7 @@ export function useTemplateFolders() {
 
   const deleteFolder = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('template_folders')
-        .delete()
-        .eq('id', id);
-
-      if (error) throw error;
+      await deleteRecord('template_folders', id);
       
       toast({ title: 'Folder deleted successfully' });
       fetchFolders();
@@ -347,12 +338,7 @@ export function useGiftCards() {
 
   const deleteGiftCard = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('gift_cards')
-        .update({ is_active: false })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('gift_cards', id, { is_active: false });
       
       toast({ title: 'Gift card deleted successfully' });
       fetchGiftCards();

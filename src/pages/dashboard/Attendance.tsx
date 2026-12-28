@@ -164,17 +164,12 @@ export default function Attendance() {
       return;
     }
     try {
-      const { error } = await supabase
-        .from('leave_requests')
-        .update({ 
+      await updateRecord('leave_requests', requestId, { 
           status, 
           approved_by: user?.id,
           approved_at: new Date().toISOString(),
           requires_reapproval: false,
-        })
-        .eq('id', requestId);
-
-      if (error) throw error;
+        });
       toast.success(`Leave request ${status}`);
       fetchData();
     } catch (error: any) {
@@ -203,9 +198,7 @@ export default function Attendance() {
     }
 
     try {
-      const { error } = await supabase
-        .from('leave_requests')
-        .update({
+      await updateRecord('leave_requests', reapplyLeave.id, {
           start_date: reapplyForm.startDate,
           end_date: reapplyForm.endDate,
           status: 'pending',
@@ -214,10 +207,7 @@ export default function Attendance() {
           last_modified_by: user?.id,
           approved_by: null,
           approved_at: null,
-        } as any)
-        .eq('id', reapplyLeave.id);
-
-      if (error) throw error;
+        } as any);
       toast.success('Leave re-submitted for approval');
       setReapplyLeave(null);
       fetchData();
@@ -344,7 +334,7 @@ export default function Attendance() {
 
   const handleDeleteLeaveType = async (id: string) => {
     try {
-      const { error } = await supabase.from('leave_types').delete().eq('id', id);
+      const { data: removed, error } = await supabase.from('leave_types').delete().eq('id', id).select('id');
       if (error) {
         if (error.code === '23503') {
           toast.error('Cannot delete: This leave type is being used by existing leave requests. You can edit it instead.');
@@ -353,6 +343,7 @@ export default function Attendance() {
         }
         return;
       }
+      if (!removed?.length) throw new Error('The leave type was not deleted. You may not have permission.');
       toast.success('Leave type deleted');
       fetchData();
     } catch (error: any) {
@@ -377,14 +368,12 @@ export default function Attendance() {
     }
 
     try {
-      const { error } = await supabase.from('leave_types').update({
+      await updateRecord('leave_types', editingLeaveType.id, {
         name: editLeaveTypeForm.name,
         days_allowed: editLeaveTypeForm.daysAllowed ? parseInt(editLeaveTypeForm.daysAllowed) : null,
         is_paid: editLeaveTypeForm.isPaid,
         requires_supporting_document: editLeaveTypeForm.requiresDocument
-      }).eq('id', editingLeaveType.id);
-
-      if (error) throw error;
+      });
       toast.success('Leave type updated');
       setEditingLeaveType(null);
       fetchData();

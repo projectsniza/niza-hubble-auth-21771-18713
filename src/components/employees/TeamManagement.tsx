@@ -12,6 +12,7 @@ import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrganizations, useBranches } from '@/hooks/useOrganizations';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 
 interface Team {
@@ -130,7 +131,7 @@ export default function TeamManagement() {
       fetchTeams();
     } catch (error) {
       console.error('Error creating team:', error);
-      toast.error('Failed to create team');
+      toast.error(changeErrorMessage(error, 'Failed to create team'));
     }
   };
 
@@ -141,12 +142,7 @@ export default function TeamManagement() {
     }
 
     try {
-      const { error } = await supabase
-        .from('teams')
-        .update({ name: newTeamName })
-        .eq('id', selectedTeam.id);
-
-      if (error) throw error;
+      await updateRecord('teams', selectedTeam.id, { name: newTeamName });
 
       toast.success('Team updated successfully');
       setIsEditDialogOpen(false);
@@ -155,7 +151,7 @@ export default function TeamManagement() {
       fetchTeams();
     } catch (error) {
       console.error('Error updating team:', error);
-      toast.error('Failed to update team');
+      toast.error(changeErrorMessage(error, 'Failed to update team'));
     }
   };
 
@@ -166,24 +162,20 @@ export default function TeamManagement() {
 
     try {
       // First unassign all employees from this team
-      await supabase
+      const { error: unassignError } = await supabase
         .from('employees')
         .update({ team_id: null })
         .eq('team_id', teamId);
+      if (unassignError) throw unassignError;
 
       // Then delete the team
-      const { error } = await supabase
-        .from('teams')
-        .delete()
-        .eq('id', teamId);
-
-      if (error) throw error;
+      await deleteRecord('teams', teamId);
 
       toast.success('Team deleted successfully');
       fetchTeams();
     } catch (error) {
       console.error('Error deleting team:', error);
-      toast.error('Failed to delete team');
+      toast.error(changeErrorMessage(error, 'Failed to delete team'));
     }
   };
 
@@ -237,20 +229,24 @@ export default function TeamManagement() {
 
       // Add employees to team
       if (toAdd.length > 0) {
-        const { error: addError } = await supabase
+        const { data: changed, error: addError } = await supabase
           .from('employees')
           .update({ team_id: selectedTeam.id })
-          .in('id', toAdd);
+          .in('id', toAdd)
+          .select('id');
         if (addError) throw addError;
+        if ((changed?.length || 0) < toAdd.length) throw new Error('Some employees could not be changed: you may not have permission for them.');
       }
 
       // Remove employees from team
       if (toRemove.length > 0) {
-        const { error: removeError } = await supabase
+        const { data: changed, error: removeError } = await supabase
           .from('employees')
           .update({ team_id: null })
-          .in('id', toRemove);
+          .in('id', toRemove)
+          .select('id');
         if (removeError) throw removeError;
+        if ((changed?.length || 0) < toRemove.length) throw new Error('Some employees could not be changed: you may not have permission for them.');
       }
 
       toast.success('Team assignments updated successfully');
@@ -258,7 +254,7 @@ export default function TeamManagement() {
       fetchTeams();
     } catch (error) {
       console.error('Error saving assignments:', error);
-      toast.error('Failed to save assignments');
+      toast.error(changeErrorMessage(error, 'Failed to save assignments'));
     } finally {
       setIsSavingAssignment(false);
     }
@@ -273,11 +269,13 @@ export default function TeamManagement() {
   };
 
   const selectAllEmployees = () => {
-    setSelectedEmployees(filteredEmployees.map(emp => emp.id));
+    // Only the people shown are added; anyone hidden by the search keeps their tick.
+    setSelectedEmployees(prev => [...new Set([...prev, ...filteredEmployees.map(emp => emp.id)])]);
   };
 
   const deselectAllEmployees = () => {
-    setSelectedEmployees([]);
+    const shown = new Set(filteredEmployees.map(emp => emp.id));
+    setSelectedEmployees(prev => prev.filter(id => !shown.has(id)));
   };
 
   const filteredEmployees = branchEmployees.filter(emp =>

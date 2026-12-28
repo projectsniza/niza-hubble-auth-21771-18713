@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { todayUK } from '@/lib/ukDate';
 import { supabase } from '@/integrations/supabase/client';
+import { safeFileName } from '@/lib/safeFileName';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { getErrorMessage } from '@/lib/errorUtils';
@@ -81,12 +83,7 @@ export function useFolders() {
 
   const deleteFolder = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('folders')
-        .delete()
-        .eq('id', id);
-
-      if (error) throw error;
+      await deleteRecord('folders', id);
       
       setFolders(prev => prev.filter(f => f.id !== id));
       toast.success('Folder deleted');
@@ -186,7 +183,7 @@ export function useDocuments(folderId?: string, employeeId?: string) {
   ) => {
     try {
       // Upload file to storage
-      const fileName = `${Date.now()}_${file.name}`;
+      const fileName = `${Date.now()}_${safeFileName(file.name)}`;
       const filePath = employeeId 
         ? `employees/${employeeId}/${fileName}`
         : `general/${fileName}`;
@@ -230,12 +227,7 @@ export function useDocuments(folderId?: string, employeeId?: string) {
     try {
       // Delete the record first: if the database refuses (only a Super Admin may delete documents),
       // the stored file must stay, otherwise the document would be left pointing at nothing.
-      const { error } = await supabase
-        .from('documents')
-        .delete()
-        .eq('id', id);
-
-      if (error) throw error;
+      await deleteRecord('documents', id);
 
       await supabase.storage
         .from('documents')
@@ -396,12 +388,7 @@ export function useDocumentTypes() {
 
   const deleteDocumentType = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('document_types')
-        .update({ is_active: false })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('document_types', id, { is_active: false });
       
       setDocumentTypes(prev => prev.filter(dt => dt.id !== id));
       toast.success('Document type removed');

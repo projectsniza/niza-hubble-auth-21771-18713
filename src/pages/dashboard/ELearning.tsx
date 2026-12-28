@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -14,6 +14,7 @@ import { Pencil, Plus, Upload, FileText, Calendar, User, CheckCircle, Clock, Sen
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useToast } from '@/hooks/use-toast';
 import { supabase } from '@/integrations/supabase/client';
+import { safeFileName } from '@/lib/safeFileName';
 import { format, isValid } from 'date-fns';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 
@@ -321,7 +322,7 @@ export default function ELearning() {
       if (uploadedFiles.length > 0 && insertedTrainings.length > 0) {
         for (const insertedTraining of insertedTrainings) {
           for (const file of uploadedFiles) {
-            const filePath = `${insertedTraining.id}/${Date.now()}-${file.name}`;
+            const filePath = `${insertedTraining.id}/${Date.now()}-${safeFileName(file.name)}`;
             const { error: uploadError } = await supabase.storage
               .from('training-documents')
               .upload(filePath, file);
@@ -374,12 +375,7 @@ export default function ELearning() {
     if (!selectedTraining || !isManager) return;
 
     try {
-      const { error } = await supabase
-        .from('trainings')
-        .update({ status: 'in_progress' })
-        .eq('id', selectedTraining.id);
-
-      if (error) throw error;
+      await updateRecord('trainings', selectedTraining.id, { status: 'in_progress' });
 
       toast({
         title: 'Training Started',
@@ -403,7 +399,7 @@ export default function ELearning() {
       // Upload completion files
       if (closingFiles.length > 0) {
         for (const file of closingFiles) {
-          const filePath = `${selectedTraining.id}/completion/${Date.now()}-${file.name}`;
+          const filePath = `${selectedTraining.id}/completion/${Date.now()}-${safeFileName(file.name)}`;
           const { error: uploadError } = await supabase.storage
             .from('training-documents')
             .upload(filePath, file);
@@ -423,15 +419,10 @@ export default function ELearning() {
       }
 
       // Update training status
-      const { error } = await supabase
-        .from('trainings')
-        .update({ 
+      await updateRecord('trainings', selectedTraining.id, { 
           status: 'completed',
           completed_date: new Date().toISOString()
-        })
-        .eq('id', selectedTraining.id);
-
-      if (error) throw error;
+        });
 
       toast({
         title: 'Training Completed',
@@ -480,8 +471,7 @@ export default function ELearning() {
 
   const handleDeleteTraining = async (training: Training) => {
     try {
-      const { error } = await supabase.from('trainings').delete().eq('id', training.id);
-      if (error) throw error;
+      await deleteRecord('trainings', training.id);
 
       toast({
         title: 'Deleted',

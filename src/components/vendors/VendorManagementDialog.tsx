@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Plus, Trash2, Edit2, Save, X, Store, Mail, Phone } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useToast } from '@/hooks/use-toast';
 
 export interface Vendor {
@@ -96,18 +97,16 @@ export default function VendorManagementDialog({
       organization_id: organizationId,
     };
 
-    let error;
-    if (editingId) {
-      const res = await supabase.from('vendors').update(payload).eq('id', editingId);
-      error = res.error;
-    } else {
-      const { data: { user } } = await supabase.auth.getUser();
-      const res = await supabase.from('vendors').insert({ ...payload, created_by: user?.id });
-      error = res.error;
-    }
-
-    if (error) {
-      toast({ title: 'Error', description: error.message, variant: 'destructive' });
+    try {
+      if (editingId) {
+        await updateRecord('vendors', editingId, payload);
+      } else {
+        const { data: { user } } = await supabase.auth.getUser();
+        const { error } = await supabase.from('vendors').insert({ ...payload, created_by: user?.id });
+        if (error) throw error;
+      }
+    } catch (error) {
+      toast({ title: 'Error', description: changeErrorMessage(error, 'The vendor could not be saved'), variant: 'destructive' });
       return;
     }
     toast({ title: editingId ? 'Vendor updated' : 'Vendor added' });
@@ -128,9 +127,10 @@ export default function VendorManagementDialog({
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this vendor? Existing invoice tags will remain.')) return;
-    const { error } = await supabase.from('vendors').delete().eq('id', id);
-    if (error) {
-      toast({ title: 'Error', description: error.message, variant: 'destructive' });
+    try {
+      await deleteRecord('vendors', id);
+    } catch (error) {
+      toast({ title: 'Error', description: changeErrorMessage(error, 'The vendor could not be deleted'), variant: 'destructive' });
       return;
     }
     toast({ title: 'Vendor deleted' });

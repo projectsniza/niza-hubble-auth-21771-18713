@@ -1,8 +1,9 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { logActivity } from '@/hooks/useActivityLogs';
 import ConfirmDeleteButton from '@/components/shared/ConfirmDeleteButton';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -325,8 +326,19 @@ export default function ClockIns() {
     return { branchId: null, organizationId: null };
   };
 
+  const fetchRequest = useRef(0);
+
+  const emptyLocation = { name: '', address: '', latitude: '', longitude: '', radius: '100', organizationId: '', branchId: '', qrEnabled: true };
+
+  const setAddLocationOpen = (open: boolean) => {
+    // Always start blank: the form is shared with Edit and would otherwise show the last edited location.
+    if (open) setNewLocation(emptyLocation);
+    setShowAddLocation(open);
+  };
+
   const fetchData = async () => {
     setLoading(true);
+    const request = ++fetchRequest.current;
     try {
       let employeeScope: { branchId: string | null; organizationId: string | null } | null = null;
       if (user?.role === 'employee') {
@@ -360,21 +372,23 @@ export default function ClockIns() {
         locationsQuery = locationsQuery.in('branch_id', scopedBranchIds);
       }
 
-      let clockInsQuery = supabase
-        .from('clock_ins')
-        .select('*, branch:branches(name, organization_id), location:locations(name)')
-        .gte('clock_in_time', monthStart.toISOString())
-        .lte('clock_in_time', monthEnd.toISOString())
-        .order('clock_in_time', { ascending: false })
-        .limit(user?.role === 'employee' ? 120 : 400);
+      // The whole month, page by page, so no clock-in is left out of a busy month.
+      const loadClockIns = () => fetchAllPages<any>((from, to) => {
+        let clockInsQuery = supabase
+          .from('clock_ins')
+          .select('*, branch:branches(name, organization_id), location:locations(name)')
+          .gte('clock_in_time', monthStart.toISOString())
+          .lte('clock_in_time', monthEnd.toISOString());
 
-      if (user?.role === 'employee' && user.id) {
-        clockInsQuery = clockInsQuery.eq('user_id', user.id);
-      } else if (scopedBranchId) {
-        clockInsQuery = clockInsQuery.eq('branch_id', scopedBranchId);
-      } else if (scopedBranchIds.length > 0) {
-        clockInsQuery = clockInsQuery.in('branch_id', scopedBranchIds);
-      }
+        if (user?.role === 'employee' && user.id) {
+          clockInsQuery = clockInsQuery.eq('user_id', user.id);
+        } else if (scopedBranchId) {
+          clockInsQuery = clockInsQuery.eq('branch_id', scopedBranchId);
+        } else if (scopedBranchIds.length > 0) {
+          clockInsQuery = clockInsQuery.in('branch_id', scopedBranchIds);
+        }
+        return clockInsQuery.order('clock_in_time', { ascending: false }).order('id').range(from, to);
+      });
 
       let branchesQuery = supabase.from('branches').select('*, organizations(name)').order('name');
       if (scopedBranchId) {
@@ -390,12 +404,15 @@ export default function ClockIns() {
         orgsQuery = orgsQuery.eq('id', scopedOrgId);
       }
 
-      const [locationsRes, clockInsRes, branchesRes, orgsRes] = await Promise.all([
+      const [locationsRes, clockInRows, branchesRes, orgsRes] = await Promise.all([
         locationsQuery,
-        clockInsQuery,
+        loadClockIns(),
         branchesQuery,
         orgsQuery,
       ]);
+      const failed = locationsRes.error || branchesRes.error || orgsRes.error;
+      if (failed) throw failed;
+      if (request !== fetchRequest.current) return;
 
       setLocations(locationsRes.data || []);
       setBranches(branchesRes.data || []);
@@ -403,21 +420,22 @@ export default function ClockIns() {
 
       const scopedClockIns =
         scopedOrgId && !scopedBranchId
-          ? (clockInsRes.data || []).filter((clockIn) => clockIn.branch?.organization_id === scopedOrgId)
-          : (clockInsRes.data || []);
+          ? clockInRows.filter((clockIn) => clockIn.branch?.organization_id === scopedOrgId)
+          : clockInRows;
 
       setClockIns(scopedClockIns);
 
       // Fetch profiles for clock-in users
       if (scopedClockIns.length > 0) {
-        const userIds = [...new Set(scopedClockIns.map((c) => c.user_id))];
-        const { data: profiles } = await supabase
-          .from('profiles')
-          .select('id, name, display_name')
-          .in('id', userIds);
+        const userIds = [...new Set<string>(scopedClockIns.map((c) => c.user_id))];
+        const profiles = await fetchInBatches(userIds, async ids => {
+          const { data, error } = await supabase.from('profiles').select('id, name, display_name').in('id', ids);
+          if (error) throw error;
+          return data || [];
+        });
 
         const profileMap: Record<string, { name: string; display_name: string | null }> = {};
-        profiles?.forEach((p) => {
+        profiles.forEach((p) => {
           profileMap[p.id] = { name: p.name || '', display_name: p.display_name };
         });
 
@@ -445,6 +463,7 @@ export default function ClockIns() {
       }
     } catch (error) {
       console.error('Error fetching data:', error);
+      toast.error('Clock-ins could not be loaded: ' + changeErrorMessage(error, 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -564,8 +583,7 @@ export default function ClockIns() {
       if (error) throw error;
 
       toast.success('Location created successfully');
-      setShowAddLocation(false);
-      setNewLocation({ name: '', address: '', latitude: '', longitude: '', radius: '100', organizationId: '', branchId: '', qrEnabled: true });
+      setAddLocationOpen(false);
       fetchData();
     } catch (error: any) {
       toast.error(error.message || 'Failed to create location');
@@ -591,19 +609,14 @@ export default function ClockIns() {
         ? Math.max(parsedRadius, MIN_PRACTICAL_GEOFENCE_RADIUS_METERS)
         : 100;
 
-      const { error } = await supabase
-        .from('locations')
-        .update({
+      await updateRecord('locations', selectedLocation.id, {
           name: newLocation.name,
           address: newLocation.address || null,
           latitude: parseFloat(lat.toFixed(8)),
           longitude: parseFloat(lng.toFixed(8)),
           radius: normalizedRadius,
           qr_enabled: newLocation.qrEnabled
-        })
-        .eq('id', selectedLocation.id);
-
-      if (error) throw error;
+        });
 
       toast.success('Location updated successfully');
       setShowEditLocation(false);
@@ -641,18 +654,26 @@ export default function ClockIns() {
 
       if ((count || 0) > 0) {
         if (!confirm(`This location has ${count} clock-ins on record, so it will be switched off (hidden from clocking in) rather than deleted. Continue?`)) return;
-        const { error } = await supabase.from('locations').update({ is_active: false }).eq('id', locationId);
-        if (error) throw error;
+        await updateRecord('locations', locationId, { is_active: false });
         toast.success('Location switched off. Its clock-in history is kept.');
       } else {
         if (!confirm('Delete this location? This cannot be undone.')) return;
-        const { error } = await supabase.from('locations').delete().eq('id', locationId);
-        if (error) throw error;
+        await deleteRecord('locations', locationId);
         toast.success('Location deleted successfully');
       }
       fetchData();
     } catch (error: any) {
       toast.error(error.message || 'Failed to remove location');
+    }
+  };
+
+  const handleSwitchOnLocation = async (location: Location) => {
+    try {
+      await updateRecord('locations', location.id, { is_active: true });
+      toast.success(`${location.name} is switched on again`);
+      fetchData();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to switch the location on'));
     }
   };
 
@@ -773,16 +794,11 @@ export default function ClockIns() {
       const position = await getReliablePosition();
       const { latitude, longitude } = position.coords;
 
-      const { error } = await supabase
-        .from('clock_ins')
-        .update({
+      await updateRecord('clock_ins', activeClockIn.id, {
           clock_out_time: new Date().toISOString(),
           clock_out_latitude: latitude,
           clock_out_longitude: longitude,
-        })
-        .eq('id', activeClockIn.id);
-
-      if (error) throw error;
+        });
 
       toast.success('Clocked out successfully');
       setActiveClockIn(null);
@@ -977,7 +993,7 @@ export default function ClockIns() {
         </div>
         
         {(user?.role === 'super_admin' || user?.role === 'hr') && (
-          <Dialog open={showAddLocation} onOpenChange={setShowAddLocation}>
+          <Dialog open={showAddLocation} onOpenChange={setAddLocationOpen}>
             <DialogTrigger asChild>
               <Button className="gap-2">
                 <Plus className="h-4 w-4" />
@@ -1124,7 +1140,7 @@ export default function ClockIns() {
                   <p className="text-muted-foreground mb-4">Add your first location to enable employee clock-ins</p>
                 </div>
                 {(user?.role === 'super_admin' || user?.role === 'hr') && (
-                  <Button onClick={() => setShowAddLocation(true)} className="gap-2">
+                  <Button onClick={() => setAddLocationOpen(true)} className="gap-2">
                     <Plus className="h-4 w-4" />
                     Add First Location
                   </Button>
@@ -1140,6 +1156,7 @@ export default function ClockIns() {
                       <h3 className="font-semibold text-foreground">{location.name}</h3>
                       <p className="text-sm text-muted-foreground">{location.address || 'No address'}</p>
                     </div>
+                    {location.is_active === false && <Badge variant="outline">Switched off</Badge>}
                     {location.qr_enabled && (
                       <Badge variant="secondary" className="gap-1">
                         <QrCode className="h-3 w-3" />
@@ -1177,7 +1194,7 @@ export default function ClockIns() {
                       <Button
                         size="sm"
                         className="flex-1"
-                        disabled={!!clockAction}
+                        disabled={!!clockAction || location.is_active === false}
                         onClick={() => handleClockIn(location.id)}
                       >
                         <Clock
@@ -1195,9 +1212,15 @@ export default function ClockIns() {
                         <Button size="sm" variant="outline" onClick={() => openEditDialog(location)}>
                           <Edit className="h-4 w-4" />
                         </Button>
+                        {location.is_active === false ? (
+                          <Button size="sm" variant="outline" onClick={() => handleSwitchOnLocation(location)}>
+                            Switch on
+                          </Button>
+                        ) : (
                         <Button size="sm" variant="outline" className="text-destructive hover:bg-destructive hover:text-destructive-foreground" onClick={() => handleDeleteLocation(location.id)}>
                           <Trash2 className="h-4 w-4" />
                         </Button>
+                        )}
                       </>
                     )}
                   </div>

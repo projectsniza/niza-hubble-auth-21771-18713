@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 
@@ -127,12 +128,7 @@ export function useSharedTemplates() {
 
   const deleteSharedTemplate = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('shared_templates')
-        .update({ is_active: false })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('shared_templates', id, { is_active: false });
 
       toast.success('Template removed');
       fetchTemplates();
@@ -298,12 +294,7 @@ export function useStoreTemplates() {
 
   const deleteStoreTemplate = async (id: string) => {
     try {
-      const { error } = await supabase
-        .from('store_templates')
-        .update({ is_active: false })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('store_templates', id, { is_active: false });
 
       toast.success('Template removed');
       fetchTemplates();

@@ -117,7 +117,7 @@ export default function ReviewFormDialog({
               <Label className="text-base font-semibold">Performance Criteria Ratings</Label>
               <div className="space-y-3 p-4 border rounded-lg bg-muted/30">
                 {criteria.map(c => {
-                  const rating = reviewForm.criteriaRatings.find(cr => cr.criteriaId === c.id)?.rating || 3;
+                  const rating = reviewForm.criteriaRatings.find(cr => cr.criteriaId === c.id)?.rating;
                   return (
                     <div key={c.id} className="flex items-center justify-between gap-4">
                       <div className="flex-1">
@@ -128,11 +128,11 @@ export default function ReviewFormDialog({
                         <Badge variant="outline" className="mt-1">Weight: {c.weight}</Badge>
                       </div>
                       <Select 
-                        value={rating.toString()} 
+                        value={rating ? rating.toString() : ''} 
                         onValueChange={(v) => updateCriteriaRating(c.id, parseInt(v))}
                       >
                         <SelectTrigger className="w-32">
-                          <SelectValue />
+                          <SelectValue placeholder="Not rated" />
                         </SelectTrigger>
                         <SelectContent>
                           {[1, 2, 3, 4, 5].map(n => (

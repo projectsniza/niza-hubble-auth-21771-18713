@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { fetchAllPages } from '@/lib/supabasePagination';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
@@ -17,6 +17,7 @@ import { useToast } from '@/hooks/use-toast';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrgBranch } from '@/contexts/OrgBranchContext';
 import { supabase } from '@/integrations/supabase/client';
+import { safeFileName } from '@/lib/safeFileName';
 import { format } from 'date-fns';
 import { OrgBranchFilter } from '@/components/filters/OrgBranchFilter';
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
@@ -152,7 +153,7 @@ export default function Maintenance() {
       console.error('Error fetching tickets:', error);
       toast({
         title: 'Could not load tickets',
-        description: error instanceof Error ? error.message : 'Please refresh the page',
+        description: changeErrorMessage(error, 'Please refresh the page'),
         variant: 'destructive',
       });
     } finally {
@@ -193,7 +194,7 @@ export default function Maintenance() {
       // Upload images if any
       const uploadedImages: any[] = [];
       for (const image of images) {
-        const fileName = `${Date.now()}-${image.name}`;
+        const fileName = `${Date.now()}-${safeFileName(image.name)}`;
         const filePath = `maintenance/${user.id}/${fileName}`;
         
         const { error: uploadError } = await supabase.storage
@@ -235,7 +236,7 @@ export default function Maintenance() {
       setShowCreateTicket(false);
       fetchTickets();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to create ticket';
+      const message = changeErrorMessage(error, 'Failed to create ticket');
       toast({
         title: "Error",
         description: message,
@@ -262,12 +263,7 @@ export default function Maintenance() {
         updateData.resolved_at = new Date().toISOString();
       }
 
-      const { error } = await supabase
-        .from('maintenance_tickets')
-        .update(updateData)
-        .eq('id', ticketId);
-
-      if (error) throw error;
+      await updateRecord('maintenance_tickets', ticketId, updateData);
 
       toast({
         title: "Status Updated",
@@ -276,7 +272,7 @@ export default function Maintenance() {
       fetchTickets();
       setViewingTicket(null);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to update status';
+      const message = changeErrorMessage(error, 'Failed to update status');
       toast({
         title: "Error",
         description: message,
@@ -287,12 +283,10 @@ export default function Maintenance() {
 
   // Reopen a resolved ticket (it goes back to pending and the old resolution time is cleared).
   const handleReopenTicket = async (ticketId: string) => {
-    const { error } = await supabase
-      .from('maintenance_tickets')
-      .update({ status: 'pending', resolved_at: null, reopened_at: new Date().toISOString() } as any)
-      .eq('id', ticketId);
-    if (error) {
-      toast({ title: 'Error', description: error.message, variant: 'destructive' });
+    try {
+      await updateRecord('maintenance_tickets', ticketId, { status: 'pending', resolved_at: null, reopened_at: new Date().toISOString() });
+    } catch (error) {
+      toast({ title: 'Error', description: changeErrorMessage(error, 'The ticket could not be reopened'), variant: 'destructive' });
       return;
     }
     toast({ title: 'Ticket reopened' });
@@ -302,9 +296,10 @@ export default function Maintenance() {
 
   // Change the priority of a ticket.
   const handleEditTicket = async (ticketId: string, changes: { priority: string }) => {
-    const { error } = await supabase.from('maintenance_tickets').update(changes).eq('id', ticketId);
-    if (error) {
-      toast({ title: 'Error', description: error.message, variant: 'destructive' });
+    try {
+      await updateRecord('maintenance_tickets', ticketId, changes);
+    } catch (error) {
+      toast({ title: 'Error', description: changeErrorMessage(error, 'The ticket could not be updated'), variant: 'destructive' });
       return;
     }
     toast({ title: 'Ticket updated' });
@@ -327,24 +322,20 @@ export default function Maintenance() {
     try {
       const uploaded: any[] = [];
       for (const file of closureFiles) {
-        const fileName = `${Date.now()}-${file.name}`;
+        const fileName = `${Date.now()}-${safeFileName(file.name)}`;
         const filePath = `maintenance/${user.id}/closure/${fileName}`;
         const { error: upErr } = await supabase.storage.from('documents').upload(filePath, file);
         if (upErr) throw upErr;
         uploaded.push({ name: file.name, path: filePath, size: file.size, type: file.type });
       }
 
-      const { error } = await supabase
-        .from('maintenance_tickets')
-        .update({
+      await updateRecord('maintenance_tickets', viewingTicket.id, {
           status: 'resolved',
           resolved_at: new Date().toISOString(),
           closure_attachments: uploaded as any,
           closure_notes: closureNotes || null,
           closed_by: user.id,
-        } as any)
-        .eq('id', viewingTicket.id);
-      if (error) throw error;
+        } as any);
 
       toast({ title: "Resolved", description: "Ticket marked as resolved." });
       setResolveOpen(false);
@@ -353,7 +344,7 @@ export default function Maintenance() {
       setViewingTicket(null);
       fetchTickets();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to resolve ticket';
+      const message = changeErrorMessage(error, 'Failed to resolve ticket');
       toast({ title: "Error", description: message, variant: "destructive" });
     } finally {
       setUpdatingStatus(false);
@@ -406,7 +397,7 @@ export default function Maintenance() {
       setTicketToDelete(null);
       fetchTickets();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to delete ticket';
+      const message = changeErrorMessage(error, 'Failed to delete ticket');
       toast({
         title: 'Error',
         description: message,

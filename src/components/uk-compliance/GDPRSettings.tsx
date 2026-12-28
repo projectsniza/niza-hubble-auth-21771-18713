@@ -10,6 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Textarea } from '@/components/ui/textarea';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { Shield, Clock, FileText, Plus, CheckCircle, AlertTriangle, Pencil, Trash2, Eye } from 'lucide-react';
 import { format, addDays } from 'date-fns';
@@ -133,13 +134,12 @@ export function GDPRSettings() {
   const handleSavePolicy = async () => {
     try {
       if (editingPolicy) {
-        const { error } = await supabase.from('gdpr_retention_policies').update({
+        await updateRecord('gdpr_retention_policies', editingPolicy.id, {
           data_category: newPolicy.data_category,
           retention_period_months: newPolicy.retention_period_months,
           legal_basis: newPolicy.legal_basis,
           description: newPolicy.description
-        }).eq('id', editingPolicy.id);
-        if (error) throw error;
+        });
         toast.success('Policy updated');
       } else {
         const { error } = await supabase.from('gdpr_retention_policies').insert({
@@ -152,31 +152,29 @@ export function GDPRSettings() {
       resetPolicyForm();
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to save policy');
+      toast.error(changeErrorMessage(error, 'Failed to save policy'));
     }
   };
 
   const handleDeletePolicy = async (id: string) => {
     try {
-      const { error } = await supabase.from('gdpr_retention_policies').update({ is_active: false }).eq('id', id);
-      if (error) throw error;
+      await updateRecord('gdpr_retention_policies', id, { is_active: false });
       toast.success('Policy deactivated');
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to deactivate policy');
+      toast.error(changeErrorMessage(error, 'Failed to deactivate policy'));
     }
   };
 
   const handleSaveRequest = async () => {
     try {
       if (editingRequest) {
-        const { error } = await supabase.from('gdpr_data_requests').update({
+        await updateRecord('gdpr_data_requests', editingRequest.id, {
           request_type: newRequest.request_type,
           requester_name: newRequest.requester_name,
           requester_email: newRequest.requester_email,
           notes: newRequest.notes
-        }).eq('id', editingRequest.id);
-        if (error) throw error;
+        });
         toast.success('Request updated');
       } else {
         const dueDate = addDays(new Date(), 30);
@@ -191,7 +189,7 @@ export function GDPRSettings() {
       resetRequestForm();
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to save request');
+      toast.error(changeErrorMessage(error, 'Failed to save request'));
     }
   };
 
@@ -202,12 +200,11 @@ export function GDPRSettings() {
         updates.completed_at = new Date().toISOString();
         updates.completed_by = (await supabase.auth.getUser()).data.user?.id;
       }
-      const { error } = await supabase.from('gdpr_data_requests').update(updates).eq('id', id);
-      if (error) throw error;
+      await updateRecord('gdpr_data_requests', id, updates);
       toast.success('Request updated');
       fetchData();
     } catch (error: unknown) {
-      toast.error(error instanceof Error ? error.message : 'Failed to update request');
+      toast.error(changeErrorMessage(error, 'Failed to update request'));
     }
   };
 
@@ -553,14 +550,13 @@ export function GDPRSettings() {
                   className="w-full"
                   onClick={async () => {
                     try {
-                      const { error } = await supabase.from('gdpr_data_requests').delete().eq('id', viewingRequest.id);
-                      if (error) throw error;
+                      await deleteRecord('gdpr_data_requests', viewingRequest.id);
                       toast.success('Request deleted');
                       setShowViewDialog(false);
                       setViewingRequest(null);
                       fetchData();
                     } catch (error: unknown) {
-                      toast.error(error instanceof Error ? error.message : 'Failed to delete request');
+                      toast.error(changeErrorMessage(error, 'Failed to delete request'));
                     }
                   }}
                 >

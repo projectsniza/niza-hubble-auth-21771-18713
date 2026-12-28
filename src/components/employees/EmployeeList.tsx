@@ -44,6 +44,7 @@ import {
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
 
@@ -87,7 +88,7 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
   const [certEmployeeId, setCertEmployeeId] = useState<string | null>(null);
   const [transferEmployee, setTransferEmployee] = useState<any>(null);
   const [transferBranchId, setTransferBranchId] = useState<string>('');
-  const [transferResetData, setTransferResetData] = useState<boolean>(true);
+  const [transferResetData, setTransferResetData] = useState<boolean>(false);
   const [isTransferring, setIsTransferring] = useState(false);
 
   // Keep local search in sync if parent passes external search query
@@ -198,16 +199,12 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
     }
     setIsDeactivating(true);
     try {
-      const { error } = await supabase
-        .from('employees')
-        .update({ 
+      await updateRecord('employees', deactivateEmployee.id, { 
           status: 'inactive', 
           deactivation_reason: deactivationReason,
           deactivation_notes: deactivationNotes.trim() || null,
           leaving_date: leavingDate || null,
-        })
-        .eq('id', deactivateEmployee.id);
-      if (error) throw error;
+        });
 
       // Block the login too (by user_id, or email when there is no link).
       const profileUpdate = deactivateEmployee.user_id
@@ -236,11 +233,7 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
   const handleReactivateEmployee = async (employee: any) => {
     if (!confirm(`Reactivate ${employee.first_name} ${employee.last_name}? They will be able to sign in again.`)) return;
     try {
-      const { error } = await supabase
-        .from('employees')
-        .update({ status: 'active', deactivation_reason: null, deactivation_notes: null, leaving_date: null })
-        .eq('id', employee.id);
-      if (error) throw error;
+      await updateRecord('employees', employee.id, { status: 'active', deactivation_reason: null, deactivation_notes: null, leaving_date: null });
 
       const profileUpdate = employee.user_id
         ? supabase.from('profiles').update({ is_active: true }).eq('id', employee.user_id)
@@ -297,7 +290,7 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
       toast.success(`${transferEmployee.first_name} ${transferEmployee.last_name} has been transferred`);
       setTransferEmployee(null);
       setTransferBranchId('');
-      setTransferResetData(true);
+      setTransferResetData(false);
       fetchEmployees(true);
     } catch (err: any) {
       toast.error(err.message || 'Transfer failed');
@@ -542,7 +535,7 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
                               onClick={() => {
                                 setTransferEmployee(employee);
                                 setTransferBranchId('');
-                                setTransferResetData(true);
+                                setTransferResetData(false);
                               }}
                               className="text-blue-600 focus:text-blue-600"
                             >
@@ -764,10 +757,10 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
               />
               <div className="space-y-1">
                 <Label htmlFor="reset-data" className="cursor-pointer">
-                  Reset Timesheets, Holiday & Leave history
+                  Permanently delete timesheets, holiday, leave and absence history
                 </Label>
                 <p className="text-xs text-muted-foreground">
-                  Recommended. Clears existing timesheets, holiday balances and leave requests so the employee starts fresh in the new branch.
+                  Leave this off to keep their history. If ticked, all their timesheets, holiday balances, leave requests and absence records are deleted and cannot be brought back.
                 </p>
               </div>
             </div>
@@ -778,7 +771,7 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
               onClick={handleTransferEmployee}
               disabled={!transferBranchId || isTransferring}
             >
-              {isTransferring ? 'Transferring...' : 'Transfer Employee'}
+              {isTransferring ? 'Transferring...' : transferResetData ? 'Transfer and delete history' : 'Transfer Employee'}
             </Button>
           </DialogFooter>
         </DialogContent>

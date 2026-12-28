@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord } from '@/lib/recordChanges';
+import { safeFileName } from '@/lib/safeFileName';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -65,12 +67,13 @@ export default function DailySalesUpload() {
 
   const loadRows = async (branchId: string | null) => {
     if (!branchId) return;
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('daily_sales_uploads')
       .select('id, sale_date, source_filename, source_format, parsed_totals, created_at')
       .eq('branch_id', branchId)
       .order('sale_date', { ascending: false })
       .limit(80);
+    if (error) { toast.error('Uploads could not be loaded: ' + error.message); return; }
     setRows(data || []);
 
     // Build per-day slot status for the current week
@@ -164,7 +167,7 @@ export default function DailySalesUpload() {
   };
 
   const uploadStorage = async (file: File, folder: string) => {
-    const path = `${profile!.branch_id}/${folder}/${Date.now()}_${file.name}`;
+    const path = `${profile!.branch_id}/${folder}/${Date.now()}_${safeFileName(file.name)}`;
     const { error } = await supabase.storage.from('daily-sales').upload(path, file, { upsert: false });
     if (error) throw error;
     return path;
@@ -296,23 +299,18 @@ export default function DailySalesUpload() {
       const effectiveDate = cashRecParsed.week_start || cashRecWeekMonday;
       const path = await uploadStorage(cashRecFile, `cashrec/${effectiveDate}`);
 
-      // Remove existing cash-rec row for this week
-      await supabase.from('daily_sales_uploads')
-        .delete()
-        .eq('branch_id', profile.branch_id)
-        .eq('sale_date', effectiveDate)
-        .eq('source_format', 'cashrec');
-
-      const { error } = await supabase.from('daily_sales_uploads').insert({
-        organization_id: profile.organization_id,
-        branch_id: profile.branch_id,
-        sale_date: effectiveDate,
-        source_filename: cashRecFile.name,
-        source_format: 'cashrec',
-        storage_path: path,
-        raw_text: text ? text.slice(0, 200000) : null,
-        parsed_totals: cashRecParsed as any,
-        uploaded_by: user!.id,
+      // Replace this week's file in one step (the old one is kept if this fails).
+      const { error } = await supabase.rpc('replace_daily_sales_upload', {
+        p_branch_id: profile.branch_id,
+        p_sale_date: effectiveDate,
+        p_formats: ['cashrec'],
+        p_row: {
+          source_filename: cashRecFile.name,
+          source_format: 'cashrec',
+          storage_path: path,
+          raw_text: text ? text.slice(0, 200000) : null,
+          parsed_totals: cashRecParsed,
+        } as any,
       });
       if (error) throw error;
       const daysCount = Object.keys(cashRecParsed.litres_by_date || {}).length;
@@ -340,30 +338,26 @@ export default function DailySalesUpload() {
         toast.warning('No dated card lines were recognised — the file is stored, but no card values will appear on C.CARD for that week.');
       }
 
-      await supabase.from('daily_sales_uploads')
-        .delete()
-        .eq('branch_id', profile.branch_id)
-        .eq('sale_date', effectiveDate)
-        .eq('source_format', 'fiscard');
-
-      const { error } = await supabase.from('daily_sales_uploads').insert({
-        organization_id: profile.organization_id,
-        branch_id: profile.branch_id,
-        sale_date: effectiveDate,
-        source_filename: cardFile.name,
-        source_format: 'fiscard',
-        storage_path: path,
-        raw_text: text.slice(0, 200000),
-        parsed_totals: {
-          format: 'fiscard',
-          week_start: effectiveDate,
-          week_end: sundayOf(effectiveDate),
-          by_date: parsed.byDate,
-          week_totals: parsed.weekTotals,
-          matched_lines: parsed.matchedLines,
-          ...parsed,
+      // Replace this week's statement in one step (the old one is kept if this fails).
+      const { error } = await supabase.rpc('replace_daily_sales_upload', {
+        p_branch_id: profile.branch_id,
+        p_sale_date: effectiveDate,
+        p_formats: ['fiscard'],
+        p_row: {
+          source_filename: cardFile.name,
+          source_format: 'fiscard',
+          storage_path: path,
+          raw_text: text.slice(0, 200000),
+          parsed_totals: {
+            format: 'fiscard',
+            week_start: effectiveDate,
+            week_end: sundayOf(effectiveDate),
+            by_date: parsed.byDate,
+            week_totals: parsed.weekTotals,
+            matched_lines: parsed.matchedLines,
+            ...parsed,
+          },
         } as any,
-        uploaded_by: user!.id,
       });
       if (error) throw error;
       toast.success(`Card statement uploaded (${Object.keys(parsed.byDate).length} day(s) mapped)`);
@@ -380,8 +374,11 @@ export default function DailySalesUpload() {
 
   const remove = async (id: string) => {
     if (!confirm('Delete this upload?')) return;
-    const { error } = await supabase.from('daily_sales_uploads').delete().eq('id', id);
-    if (error) return toast.error(error.message);
+    try {
+      await deleteRecord('daily_sales_uploads', id);
+    } catch (error) {
+      return toast.error(changeErrorMessage(error, 'The upload could not be deleted'));
+    }
     loadRows(profile?.branch_id || null);
   };
 

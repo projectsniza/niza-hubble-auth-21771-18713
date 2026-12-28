@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { weightedRating } from '@/lib/performanceRating';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -158,12 +159,16 @@ export default function Performance() {
         supabase.from('organizations').select('*').order('name')
       ]);
 
+      const failed = employeesRes.error || reviewsRes.error || criteriaRes.error || orgsRes.error;
+      if (failed) throw failed;
+
       setEmployees(employeesRes.data || []);
       setReviews(reviewsRes.data || []);
       setCriteria(criteriaRes.data || []);
       setOrganizations(orgsRes.data || []);
     } catch (error) {
       console.error('Error fetching data:', error);
+      toast.error('Performance reviews could not be loaded: ' + changeErrorMessage(error, 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -177,19 +182,13 @@ export default function Performance() {
 
     try {
       // Calculate weighted average from criteria ratings
-      let calculatedRating = reviewForm.overallRating;
-      if (criteria.length > 0 && reviewForm.criteriaRatings.length > 0) {
-        const totalWeight = criteria.reduce((sum, c) => sum + c.weight, 0);
-        const weightedSum = reviewForm.criteriaRatings.reduce((sum, cr) => {
-          const crit = criteria.find(c => c.id === cr.criteriaId);
-          return sum + (cr.rating * (crit?.weight || 1));
-        }, 0);
-        calculatedRating = Math.round(weightedSum / totalWeight);
-      }
+      // An edit that leaves the ratings alone keeps the score the review already has.
+      const ratingsChanged = !editingReview
+        || JSON.stringify(reviewForm.criteriaRatings) !== JSON.stringify(editingReview.criteria_ratings || []);
+      const calculatedRating = (ratingsChanged && weightedRating(reviewForm.criteriaRatings, criteria)) || reviewForm.overallRating;
 
       const reviewData = {
         employee_id: reviewForm.employeeId,
-        reviewer_id: user?.id,
         review_period_start: reviewForm.periodStart || null,
         review_period_end: reviewForm.periodEnd || null,
         feedback: reviewForm.feedback || null,
@@ -201,15 +200,11 @@ export default function Performance() {
       };
 
       if (editingReview) {
-        const { error } = await supabase
-          .from('performance_reviews')
-          .update(reviewData)
-          .eq('id', editingReview.id);
-        if (error) throw error;
+        await updateRecord('performance_reviews', editingReview.id, reviewData);
         toast.success('Review updated successfully');
         setShowEditReview(false);
       } else {
-        const { error } = await supabase.from('performance_reviews').insert(reviewData);
+        const { error } = await supabase.from('performance_reviews').insert({ ...reviewData, reviewer_id: user?.id });
         if (error) throw error;
         toast.success('Review added successfully');
         setShowAddReview(false);
@@ -232,9 +227,9 @@ export default function Performance() {
       periodEnd: review.review_period_end || '',
       feedback: review.feedback || '',
       goals: review.goals || '',
-      goalsProgress: review.goals_progress || 50,
+      goalsProgress: review.goals_progress ?? 0,
       overallRating: review.overall_rating || 3,
-      criteriaRatings: review.criteria_ratings || criteria.map(c => ({ criteriaId: c.id, rating: 3 }))
+      criteriaRatings: review.criteria_ratings || []
     });
     setShowEditReview(true);
   };
@@ -243,12 +238,7 @@ export default function Performance() {
     if (!reviewToDelete) return;
 
     try {
-      const { error } = await supabase
-        .from('performance_reviews')
-        .delete()
-        .eq('id', reviewToDelete.id);
-
-      if (error) throw error;
+      await deleteRecord('performance_reviews', reviewToDelete.id);
 
       toast.success('Review deleted successfully');
       setReviews(prev => prev.filter(r => r.id !== reviewToDelete.id));
@@ -287,12 +277,7 @@ export default function Performance() {
     if (!criteriaToDelete) return;
 
     try {
-      const { error } = await supabase
-        .from('performance_criteria')
-        .update({ is_active: false })
-        .eq('id', criteriaToDelete.id);
-
-      if (error) throw error;
+      await updateRecord('performance_criteria', criteriaToDelete.id, { is_active: false });
 
       toast.success('Criteria deleted successfully');
       setShowDeleteCriteria(false);

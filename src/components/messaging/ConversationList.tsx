@@ -483,7 +483,9 @@ export default function ConversationList({
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Conversation</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to delete this conversation? All messages will be permanently removed for you.
+              {user?.role === 'super_admin'
+                ? 'This removes the conversation and its messages for everyone in it, not only for you. It cannot be undone.'
+                : 'This removes the conversation from your own list. The other people in it keep their messages.'}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

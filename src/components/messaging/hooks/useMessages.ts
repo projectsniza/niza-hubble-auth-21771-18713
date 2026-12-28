@@ -1,8 +1,13 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
+import { fetchInBatches } from '@/lib/supabasePagination';
 import type { Message, Attachment, UserProfile } from '../types';
+
+// How many of the newest messages load first, and how many more "Show earlier messages" adds.
+const PAGE = 500;
 
 export function useMessages(conversationId: string | null) {
   const { user } = useAuth();
@@ -10,37 +15,65 @@ export function useMessages(conversationId: string | null) {
   const [pinnedMessages, setPinnedMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [hasOlder, setHasOlder] = useState(false);
+  const wantedRef = useRef(PAGE);
+  const requestRef = useRef(0);
   const channelRef = useRef<ReturnType<typeof supabase.channel> | null>(null);
 
   const fetchMessages = useCallback(async () => {
     if (!conversationId) return;
+    const request = ++requestRef.current;
+    const stale = () => request !== requestRef.current;
 
     try {
-      const { data: msgs } = await supabase
+      const conversationMessages = () => supabase
         .from('messages')
         .select('*')
         .eq('conversation_id', conversationId)
-        .eq('is_deleted', false)
-        .order('created_at', { ascending: true });
+        .eq('is_deleted', false);
 
-      const senderIds = [...new Set(msgs?.map(m => m.sender_id) || [])];
+      // Newest first, a page at a time, so a long chat always shows its latest messages.
+      const wanted = wantedRef.current;
+      const loadNewest = async () => {
+        const pages = await Promise.all(Array.from({ length: wanted / PAGE }, async (_, i) => {
+          const { data, error } = await conversationMessages()
+            .order('created_at', { ascending: false })
+            .order('id', { ascending: false })
+            .range(i * PAGE, (i + 1) * PAGE - 1);
+          if (error) throw error;
+          return data || [];
+        }));
+        return pages.flat();
+      };
+      const [newest, pinnedRes] = await Promise.all([loadNewest(), conversationMessages().eq('is_pinned', true)]);
+      if (pinnedRes.error) throw pinnedRes.error;
+
+      // Pinned messages stay available however old they are. The map also drops a row that moved between pages.
+      const loadedIds = new Set(newest.map(m => m.id));
+      const msgs = [...new Map([...newest, ...(pinnedRes.data || [])].map(m => [m.id, m])).values()]
+        .sort((a, b) => a.created_at.localeCompare(b.created_at));
+
+      const senderIds = [...new Set(msgs.map(m => m.sender_id))];
 
       // Parallel fetch profiles, roles, and reply messages
-      const replyIds = msgs?.filter(m => m.reply_to_id).map(m => m.reply_to_id) || [];
+      const replyIds = [...new Set(msgs.flatMap(m => (m.reply_to_id ? [m.reply_to_id] : [])))];
 
       const [profilesResult, rolesResult, replyResult] = await Promise.all([
         supabase.rpc('get_messaging_profiles', { p_user_ids: senderIds }),
         supabase.from('user_roles').select('user_id, role').in('user_id', senderIds),
-        replyIds.length > 0
-          ? supabase.from('messages').select('*').in('id', replyIds as string[])
-          : Promise.resolve({ data: [] as any[] }),
+        fetchInBatches<string, (typeof msgs)[number]>(replyIds, async ids => {
+          const { data, error } = await supabase.from('messages').select('*').in('id', ids);
+          if (error) throw error;
+          return data || [];
+        }),
       ]);
+      if (stale()) return;
 
       const profileMap = new Map(profilesResult.data?.map(p => [p.id, p]) || []);
       const roleMap = new Map(rolesResult.data?.map(r => [r.user_id, r.role]) || []);
 
       const replyMap = new Map(
-        (replyResult.data || []).map(m => [
+        replyResult.map(m => [
           m.id,
           {
             ...m,
@@ -60,7 +93,7 @@ export function useMessages(conversationId: string | null) {
         ])
       );
 
-      const enrichedMsgs: Message[] = (msgs || []).map(m => ({
+      const enrichedMsgs: Message[] = msgs.map(m => ({
         ...m,
         is_edited: m.is_edited ?? false,
         is_deleted: m.is_deleted ?? false,
@@ -77,7 +110,8 @@ export function useMessages(conversationId: string | null) {
         reply_to: m.reply_to_id ? replyMap.get(m.reply_to_id) : null,
       }));
 
-      setMessages(enrichedMsgs);
+      setMessages(enrichedMsgs.filter(m => loadedIds.has(m.id)));
+      setHasOlder(newest.length >= wanted);
       setPinnedMessages(enrichedMsgs.filter(m => m.is_pinned));
 
       // Mark as read (fire and forget)
@@ -89,10 +123,16 @@ export function useMessages(conversationId: string | null) {
         .then(() => {});
     } catch (error) {
       console.error('Error fetching messages:', error);
+      if (!stale()) toast.error('Messages could not be loaded. Check your connection and try again.', { id: 'messages-load' });
     } finally {
-      setLoading(false);
+      if (!stale()) setLoading(false);
     }
   }, [conversationId, user?.id]);
+
+  const loadOlder = useCallback(() => {
+    wantedRef.current += PAGE;
+    return fetchMessages();
+  }, [fetchMessages]);
 
   const sendMessage = useCallback(
     async (
@@ -146,7 +186,7 @@ export function useMessages(conversationId: string | null) {
 
         return (newMessage as unknown as Message) || true;
       } catch (error: unknown) {
-        const msg = error instanceof Error ? error.message : 'Failed to send message';
+        const msg = changeErrorMessage(error, 'Failed to send message');
         toast.error(msg);
         return false;
       } finally {
@@ -161,16 +201,11 @@ export function useMessages(conversationId: string | null) {
       if (!user?.id) return;
 
       try {
-        const { error } = await supabase
-          .from('messages')
-          .update({
+        await updateRecord('messages', messageId, {
             is_pinned: pinned,
             pinned_by: pinned ? user.id : null,
             pinned_at: pinned ? new Date().toISOString() : null,
-          })
-          .eq('id', messageId);
-
-        if (error) throw error;
+          });
 
         toast.success(pinned ? 'Message pinned' : 'Message unpinned');
         fetchMessages();
@@ -221,6 +256,8 @@ export function useMessages(conversationId: string | null) {
     setMessages([]);
     setPinnedMessages([]);
     setLoading(true);
+    setHasOlder(false);
+    wantedRef.current = PAGE;
 
     fetchMessages();
 
@@ -253,6 +290,8 @@ export function useMessages(conversationId: string | null) {
     loading,
     sending,
     fetchMessages,
+    hasOlder,
+    loadOlder,
     sendMessage,
     togglePin,
     searchMessages,

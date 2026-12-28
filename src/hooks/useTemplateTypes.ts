@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 
 export interface TemplateType {
@@ -44,11 +45,9 @@ export async function createTemplateType(label: string) {
 }
 
 export async function updateTemplateType(id: string, patch: Partial<Pick<TemplateType, 'label' | 'is_active' | 'sort_order'>>) {
-  const { error } = await supabase.from('template_types').update(patch).eq('id', id);
-  if (error) throw error;
+  await updateRecord('template_types', id, patch);
 }
 
 export async function deleteTemplateType(id: string) {
-  const { error } = await supabase.from('template_types').delete().eq('id', id);
-  if (error) throw error;
+  await deleteRecord('template_types', id);
 }

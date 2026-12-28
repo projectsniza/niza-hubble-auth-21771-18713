@@ -1,6 +1,7 @@
 import { lazy, Suspense } from "react";
 import { Toaster } from "@/components/ui/toaster";
-import { Toaster as Sonner } from "@/components/ui/sonner";
+import { Toaster as Sonner, toast } from "@/components/ui/sonner";
+import { listenForLoadFailures } from "@/lib/loadFailureNotice";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Routes, Route } from "react-router-dom";
@@ -103,6 +104,8 @@ const DailySalesUpload = lazy(() => import("./pages/dashboard/DailySalesUpload")
 const Visualization = lazy(() => import("./pages/dashboard/Visualization"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const ResetPassword = lazy(() => import("./pages/ResetPassword"));
+
+listenForLoadFailures(message => toast.warning(message, { id: 'load-failed', duration: 10000 }));
 
 const queryClient = new QueryClient({
   defaultOptions: {

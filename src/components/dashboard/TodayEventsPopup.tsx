@@ -6,7 +6,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Calendar, Cake, Megaphone, Briefcase, GraduationCap, Users, Bell, ExternalLink } from 'lucide-react';
-import { format, parseISO, isSameDay } from 'date-fns';
+import { format } from 'date-fns';
+import { eventClockTime, eventScopeFilter } from '@/lib/eventScope';
+import { fetchBirthdays } from '@/lib/birthdays';
+import { todayUK } from '@/lib/ukDate';
 
 interface EventRow {
   id: string;
@@ -36,7 +39,7 @@ export default function TodayEventsPopup() {
 
   useEffect(() => {
     if (!user) return;
-    const today = format(new Date(), 'yyyy-MM-dd');
+    const today = todayUK();
     const dismissKey = `today-events-shown-${today}-${user.id}`;
     if (sessionStorage.getItem(dismissKey)) return;
 
@@ -44,27 +47,28 @@ export default function TodayEventsPopup() {
       let query = supabase
         .from('events')
         .select('*')
-        .not('event_date', 'is', null)
+        // Only today's: event times are saved as typed, so the day is compared as typed too.
+        .gte('event_date', `${today}T00:00:00+00:00`)
+        .lte('event_date', `${today}T23:59:59+00:00`)
         .order('event_date', { ascending: true })
         .limit(50);
 
-      if (user.role === 'hr' || user.role === 'manager') {
-        query = query.or(
-          `visibility.eq.company,and(visibility.eq.organization,organization_id.eq.${user.organizationId}),and(visibility.eq.branch,branch_id.eq.${user.branchId})`
-        );
-      } else if (user.role === 'employee') {
-        query = query.or(
-          `visibility.eq.company,and(visibility.eq.branch,branch_id.eq.${user.branchId})`
-        );
-      }
+      const scope = eventScopeFilter(user);
+      if (scope) query = query.or(scope);
 
-      const { data, error } = await query;
+      const [{ data, error }, birthdays] = await Promise.all([
+        query,
+        fetchBirthdays(today).then(r => r.birthdays.filter(b => b.date === today)).catch(() => []),
+      ]);
       if (error || !data) return;
 
-      const now = new Date();
-      const todays = (data as EventRow[]).filter((e) =>
-        e.event_date ? isSameDay(parseISO(e.event_date), now) : false
-      );
+      const todays: EventRow[] = [
+        ...birthdays.map(b => ({
+          id: `birthday-${b.id}`, title: `${b.name}'s birthday`, description: b.branchName, event_type: 'birthday',
+          event_date: null, branch_id: b.branch_id, organization_id: b.organization_id, visibility: null,
+        })),
+        ...(data as EventRow[]),
+      ];
       if (todays.length === 0) return;
       setEvents(todays);
       setOpen(true);
@@ -105,7 +109,7 @@ export default function TodayEventsPopup() {
                   {e.description && <p className="text-sm text-muted-foreground mt-1">{e.description}</p>}
                   {e.event_date && (
                     <p className="text-xs text-muted-foreground mt-1">
-                      {format(parseISO(e.event_date), 'PPpp')}
+                      {format(eventClockTime(e.event_date), 'd MMMM yyyy, HH:mm')}
                     </p>
                   )}
                 </div>

@@ -2,6 +2,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { logActivity } from '@/hooks/useActivityLogs';
 import { balanceAfterPaymentChange } from '@/lib/customerBalance';
 import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { todayUK } from '@/lib/ukDate';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
@@ -90,17 +91,14 @@ export function useCustomerAccounts(selectedOrg: string, selectedBranch: string)
   const { data: customers = [], isLoading } = useQuery({
     queryKey: ['customer-accounts', selectedOrg, selectedBranch],
     queryFn: async () => {
-      let query = supabase
-        .from('customer_accounts')
-        .select('*, branches(name), organizations(name)')
-        .order('created_at', { ascending: false });
-
-      if (selectedOrg) query = query.eq('organization_id', selectedOrg);
-      if (selectedBranch) query = query.eq('branch_id', selectedBranch);
-
-      const { data, error } = await query;
-      if (error) throw error;
-      return data as CustomerAccount[];
+      return fetchAllPages<CustomerAccount>((from, to) => {
+        let query = supabase
+          .from('customer_accounts')
+          .select('*, branches(name), organizations(name)');
+        if (selectedOrg) query = query.eq('organization_id', selectedOrg);
+        if (selectedBranch) query = query.eq('branch_id', selectedBranch);
+        return query.order('created_at', { ascending: false }).order('id').range(from, to);
+      });
     },
     enabled: !!user,
   });
@@ -110,21 +108,22 @@ export function useCustomerAccounts(selectedOrg: string, selectedBranch: string)
     queryKey: ['customer-pending-summaries', customers.map(c => c.id).join(',')],
     queryFn: async () => {
       if (customers.length === 0) return [];
-      const customerIds = customers.map(c => c.id);
-      const { data, error } = await supabase
-        .from('customer_monthly_accounts')
-        .select('customer_id, total_due, is_paid')
-        .in('customer_id', customerIds)
-        .eq('is_paid', false);
-      if (error) throw error;
+      const data = await fetchInBatches(customers.map(c => c.id), ids =>
+        fetchAllPages((from, to) => supabase
+          .from('customer_monthly_accounts')
+          .select('customer_id, total_due, amount_paid, is_paid')
+          .in('customer_id', ids)
+          .eq('is_paid', false)
+          .order('id')
+          .range(from, to)));
 
       const summaryMap: Record<string, CustomerPendingSummary> = {};
-      (data || []).forEach(row => {
+      data.forEach(row => {
         if (!summaryMap[row.customer_id]) {
           summaryMap[row.customer_id] = { customer_id: row.customer_id, pending_months: 0, total_pending: 0 };
         }
         summaryMap[row.customer_id].pending_months += 1;
-        summaryMap[row.customer_id].total_pending += Number(row.total_due);
+        summaryMap[row.customer_id].total_pending += Math.max(0, Number(row.total_due) - Number(row.amount_paid || 0));
       });
       return Object.values(summaryMap);
     },
@@ -150,8 +149,7 @@ export function useCustomerAccounts(selectedOrg: string, selectedBranch: string)
 
   const updateCustomer = useMutation({
     mutationFn: async ({ id, ...data }: Partial<CustomerAccount> & { id: string }) => {
-      const { error } = await supabase.from('customer_accounts').update(data).eq('id', id);
-      if (error) throw error;
+      await updateRecord('customer_accounts', id, data);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['customer-accounts'] });
@@ -164,8 +162,7 @@ export function useCustomerAccounts(selectedOrg: string, selectedBranch: string)
 
   const deleteCustomer = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from('customer_accounts').delete().eq('id', id);
-      if (error) throw error;
+      await deleteRecord('customer_accounts', id);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['customer-accounts'] });
@@ -198,11 +195,12 @@ export function useMonthlyAccounts(customerId: string | null) {
       const monthlyIds = (data || []).map(m => m.id);
       let items: AccountItem[] = [];
       if (monthlyIds.length > 0) {
-        const { data: itemsData } = await supabase
+        const { data: itemsData, error: itemsError } = await supabase
           .from('customer_account_items')
           .select('*')
           .in('monthly_account_id', monthlyIds)
           .order('created_at', { ascending: true });
+        if (itemsError) throw itemsError;
         items = (itemsData || []) as AccountItem[];
       }
 
@@ -234,6 +232,62 @@ export function useMonthlyAccounts(customerId: string | null) {
   const refresh = () => {
     queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
     queryClient.invalidateQueries({ queryKey: ['customer-payments'] });
+    queryClient.invalidateQueries({ queryKey: ['customer-pending-summaries'] });
+  };
+
+  /**
+   * Records a payment and adds it to the month's balance. Both are saved or neither is: if the balance
+   * cannot be updated, the payment is taken out again. The balance is read fresh and only changed if
+   * nobody else changed it in between, so two payments made at the same time both count.
+   */
+  const recordPayment = async (payment: {
+    monthlyId: string; amount: number; date: string; method: string; notes: string | null; settleInFull?: boolean;
+  }) => {
+    const { data: saved, error } = await supabase.from('customer_payments').insert({
+      monthly_account_id: payment.monthlyId,
+      amount_paid: payment.amount,
+      payment_date: payment.date,
+      payment_method: payment.method,
+      notes: payment.notes,
+      recorded_by: user?.id,
+    }).select('id').single();
+    if (error) throw error;
+
+    try {
+      let done = false;
+      for (let attempt = 0; attempt < 4 && !done; attempt++) {
+        const { data: month, error: monthError } = await supabase
+          .from('customer_monthly_accounts')
+          .select('total_due, amount_paid, is_paid, paid_date, marked_paid_by')
+          .eq('id', payment.monthlyId)
+          .single();
+        if (monthError) throw monthError;
+
+        const newPaid = Math.round((Number(month.amount_paid || 0) + payment.amount) * 100) / 100;
+        const nowPaid = payment.settleInFull || newPaid >= Number(month.total_due);
+        let update = supabase.from('customer_monthly_accounts').update({
+          amount_paid: payment.settleInFull ? month.total_due : newPaid,
+          is_paid: nowPaid || month.is_paid,
+          paid_date: nowPaid ? payment.date : month.is_paid ? month.paid_date : null,
+          marked_paid_by: nowPaid ? user?.id : month.is_paid ? month.marked_paid_by : null,
+        }).eq('id', payment.monthlyId);
+        update = month.amount_paid === null ? update.is('amount_paid', null) : update.eq('amount_paid', month.amount_paid);
+        const { data: changed, error: updateError } = await update.select('id');
+        if (updateError) throw updateError;
+        done = !!changed?.length;
+      }
+      if (!done) throw new Error('the month could not be updated');
+    } catch (balanceError) {
+      const reason = changeErrorMessage(balanceError, 'unknown error');
+      try {
+        await deleteRecord('customer_payments', saved.id);
+      } catch {
+        refresh();
+        throw new Error(`The payment was saved, but the balance was not updated (${reason}). Do not record it again; ask a Super Admin to correct this month.`);
+      }
+      throw new Error(`The payment was not recorded: ${reason}`);
+    }
+    refresh();
   };
 
   // Who changed which money record, from what to what. Shown in the admin activity log.
@@ -321,7 +375,7 @@ export function useMonthlyAccounts(customerId: string | null) {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
+      refresh();
       toast({ title: 'Monthly record added' });
     },
     onError: (error: Error) => {
@@ -338,11 +392,10 @@ export function useMonthlyAccounts(customerId: string | null) {
       if (data.marked_paid_by !== undefined) updateData.marked_paid_by = data.marked_paid_by;
       if (data.notes !== undefined) updateData.notes = data.notes;
 
-      const { error } = await supabase.from('customer_monthly_accounts').update(updateData).eq('id', id);
-      if (error) throw error;
+      await updateRecord('customer_monthly_accounts', id, updateData);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
+      refresh();
       toast({ title: 'Monthly record updated' });
     },
     onError: (error: Error) => {
@@ -356,7 +409,7 @@ export function useMonthlyAccounts(customerId: string | null) {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
+      refresh();
       toast({ title: 'Item added' });
     },
     onError: (error: Error) => {
@@ -375,15 +428,14 @@ export function useMonthlyAccounts(customerId: string | null) {
 
   const markPaid = useMutation({
     mutationFn: async ({ id, isPaid, paidDate }: { id: string; isPaid: boolean; paidDate?: string }) => {
-      const { error } = await supabase.from('customer_monthly_accounts').update({
+      await updateRecord('customer_monthly_accounts', id, {
         is_paid: isPaid,
         paid_date: isPaid ? (paidDate || todayUK()) : null,
         marked_paid_by: isPaid ? user?.id : null,
-      }).eq('id', id);
-      if (error) throw error;
+      });
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['monthly-accounts'] });
+      refresh();
       toast({ title: 'Payment status updated' });
     },
     onError: (error: Error) => {
@@ -391,5 +443,5 @@ export function useMonthlyAccounts(customerId: string | null) {
     },
   });
 
-  return { monthlyAccounts, isLoading, payments, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid };
+  return { monthlyAccounts, isLoading, payments, recordPayment, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid };
 }

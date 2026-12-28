@@ -35,6 +35,7 @@ import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
+import { safeFileName } from '@/lib/safeFileName';
 import { useMonthlyAccounts, MonthlyAccount, CustomerAccount } from '@/hooks/useCustomerAccounts';
 
 const PAYMENT_METHODS = [
@@ -76,7 +77,7 @@ interface Props {
 
 export default function CustomerAccountDetail({ customer, onBack, canEdit, isSuperAdmin, isManager }: Props) {
   const { user } = useAuth();
-  const { monthlyAccounts, isLoading, payments, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid } = useMonthlyAccounts(customer.id);
+  const { monthlyAccounts, isLoading, payments, recordPayment, changePayment, deleteMonthly, updateItem, createMonthly, updateMonthly, addItem, deleteItem, markPaid } = useMonthlyAccounts(customer.id);
   const [editAmountId, setEditAmountId] = useState<string | null>(null);
   const [editAmountValue, setEditAmountValue] = useState('');
   const [markPaidId, setMarkPaidId] = useState<string | null>(null);
@@ -121,11 +122,12 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
   const fetchRequests = async () => {
     const monthlyIds = monthlyAccounts.map(m => m.id);
     if (monthlyIds.length === 0) { setPendingRequests([]); return; }
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('payment_approval_requests' as any)
       .select('*')
       .in('monthly_account_id', monthlyIds)
       .order('created_at', { ascending: false });
+    if (error) { toast.error('Payment requests could not be loaded: ' + error.message); return; }
     setPendingRequests((data as any) || []);
   };
 
@@ -148,36 +150,19 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
     setSubmittingPayment(true);
     try {
       const dateStr = partialDate ? format(partialDate, 'yyyy-MM-dd') : format(new Date(), 'yyyy-MM-dd');
-      const { error } = await supabase.from('customer_payments').insert({
-        monthly_account_id: monthlyId,
-        amount_paid: parseFloat(partialAmount),
-        payment_date: dateStr,
-        payment_method: partialMethod,
+      await recordPayment({
+        monthlyId,
+        amount: parseFloat(partialAmount),
+        date: dateStr,
+        method: partialMethod,
         notes: partialNotes || null,
-        recorded_by: user?.id,
       });
-      if (error) throw error;
-
-      // Get account to recalculate
-      const account = monthlyAccounts.find(a => a.id === monthlyId);
-      if (account) {
-        const newAmountPaid = Number((account as any).amount_paid || 0) + parseFloat(partialAmount);
-        const fullyPaid = newAmountPaid >= account.total_due;
-        await supabase.from('customer_monthly_accounts').update({
-          amount_paid: newAmountPaid,
-          is_paid: fullyPaid,
-          paid_date: fullyPaid ? dateStr : null,
-          marked_paid_by: fullyPaid ? user?.id : null,
-        }).eq('id', monthlyId);
-      }
 
       toast.success('Payment recorded');
       setPartialPayOpen(null);
       setPartialAmount('');
       setPartialNotes('');
       setPartialMethod('cash');
-      // Trigger refetch by invalidating
-      window.location.reload(); // simple refresh to refetch
     } catch (err: any) {
       toast.error(err.message || 'Failed to record payment');
     } finally {
@@ -203,7 +188,7 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
     try {
       const uploaded: any[] = [];
       for (const file of reqFiles) {
-        const fileName = `${Date.now()}-${file.name}`;
+        const fileName = `${Date.now()}-${safeFileName(file.name)}`;
         const filePath = `payment-evidence/${user.id}/${fileName}`;
         const { error: upErr } = await supabase.storage.from('documents').upload(filePath, file);
         if (upErr) throw upErr;
@@ -241,44 +226,34 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
     if (!reviewRequest || !user) return;
     setSubmittingReview(true);
     try {
-      const finalAmount = parseFloat(reviewAmount) || Number(reviewRequest.requested_amount);
+      const finalAmount = parseFloat(reviewAmount);
+      if (action === 'approved' && !(finalAmount > 0)) throw new Error('Please enter a valid amount');
 
-      const { error: updErr } = await supabase
-        .from('payment_approval_requests' as any)
-        .update({
-          status: action,
-          approved_amount: action === 'approved' ? finalAmount : null,
-          reviewed_by: user.id,
-          reviewed_at: new Date().toISOString(),
-          rejection_reason: action === 'rejected' ? (reviewReason || null) : null,
-        } as any)
-        .eq('id', reviewRequest.id);
-      if (updErr) throw updErr;
+      // Only a request that is still waiting can be decided, so it can never be applied twice.
+      await updateRecord('payment_approval_requests', reviewRequest.id, {
+        status: action,
+        approved_amount: action === 'approved' ? finalAmount : null,
+        reviewed_by: user.id,
+        reviewed_at: new Date().toISOString(),
+        rejection_reason: action === 'rejected' ? (reviewReason || null) : null,
+      }, { status: 'pending' });
 
       if (action === 'approved') {
-        // Apply payment to the monthly account
-        const acc = monthlyAccounts.find(a => a.id === reviewRequest.monthly_account_id);
-        const dateStr = reviewRequest.payment_date || format(new Date(), 'yyyy-MM-dd');
-
-        // Insert payment record
-        await supabase.from('customer_payments').insert({
-          monthly_account_id: reviewRequest.monthly_account_id,
-          amount_paid: finalAmount,
-          payment_date: dateStr,
-          payment_method: reviewRequest.payment_method || 'other',
-          notes: `Approved from request: ${reviewRequest.notes || ''}`.trim(),
-          recorded_by: user.id,
-        });
-
-        if (acc) {
-          const newAmountPaid = Number((acc as any).amount_paid || 0) + finalAmount;
-          const fullyPaid = reviewRequest.request_type === 'mark_fully_paid' || newAmountPaid >= acc.total_due;
-          await supabase.from('customer_monthly_accounts').update({
-            amount_paid: fullyPaid ? acc.total_due : newAmountPaid,
-            is_paid: fullyPaid,
-            paid_date: fullyPaid ? dateStr : null,
-            marked_paid_by: fullyPaid ? user.id : null,
-          }).eq('id', reviewRequest.monthly_account_id);
+        try {
+          await recordPayment({
+            monthlyId: reviewRequest.monthly_account_id,
+            amount: finalAmount,
+            date: reviewRequest.payment_date || format(new Date(), 'yyyy-MM-dd'),
+            method: reviewRequest.payment_method || 'other',
+            notes: `Approved from request: ${reviewRequest.notes || ''}`.trim(),
+            settleInFull: reviewRequest.request_type === 'mark_fully_paid',
+          });
+        } catch (paymentError) {
+          // The payment did not go through, so the request goes back to waiting.
+          await updateRecord('payment_approval_requests', reviewRequest.id, {
+            status: 'pending', approved_amount: null, reviewed_by: null, reviewed_at: null,
+          }).catch(() => toast.error('The request still shows as approved, but its payment was not applied.'));
+          throw paymentError;
         }
       }
 
@@ -287,7 +262,6 @@ export default function CustomerAccountDetail({ customer, onBack, canEdit, isSup
       setReviewAmount('');
       setReviewReason('');
       fetchRequests();
-      window.location.reload();
     } catch (err: any) {
       toast.error(err.message || 'Failed to process request');
     } finally {

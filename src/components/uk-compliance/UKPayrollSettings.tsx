@@ -9,6 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { PoundSterling, Percent, Building2, GraduationCap } from 'lucide-react';
 
@@ -85,11 +86,10 @@ export function UKPayrollSettings() {
       const { data: profile } = await supabase.from('profiles').select('organization_id').eq('id', (await supabase.auth.getUser()).data.user?.id).single();
       
       if (pensionSettings.id) {
-        const { error } = await supabase.from('uk_pension_settings').update({
+        await updateRecord('uk_pension_settings', pensionSettings.id, {
           ...pensionSettings,
           organization_id: profile?.organization_id
-        }).eq('id', pensionSettings.id);
-        if (error) throw error;
+        });
       } else {
         const { error } = await supabase.from('uk_pension_settings').insert({
           ...pensionSettings,

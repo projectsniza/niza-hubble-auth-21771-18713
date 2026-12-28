@@ -2,6 +2,7 @@ import { useState, useCallback, useEffect } from 'react';
 import { todayUK } from '@/lib/ukDate';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -91,13 +92,10 @@ export default function Reminders() {
       r.id === id ? { ...r, is_completed: !currentStatus } : r
     ));
 
-    const { error } = await supabase
-      .from('reminders')
-      .update({ is_completed: !currentStatus })
-      .eq('id', id);
-
-    if (error) {
-      toast.error('Failed to update task');
+    try {
+      await updateRecord('reminders', id, { is_completed: !currentStatus });
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to update task'));
       fetchReminders(); // Revert on error
     }
   };
@@ -106,13 +104,10 @@ export default function Reminders() {
     // Optimistic update
     setReminders(prev => prev.filter(r => r.id !== id));
 
-    const { error } = await supabase
-      .from('reminders')
-      .delete()
-      .eq('id', id);
-
-    if (error) {
-      toast.error('Failed to delete task');
+    try {
+      await deleteRecord('reminders', id);
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to delete task'));
       fetchReminders(); // Revert on error
     }
   };
@@ -123,15 +118,11 @@ export default function Reminders() {
       return;
     }
 
-    const { error } = await supabase
-      .from('reminders')
-      .update({ title: editingTitle.trim() })
-      .eq('id', id);
-
-    if (error) {
-      toast.error('Failed to update task');
-    } else {
+    try {
+      await updateRecord('reminders', id, { title: editingTitle.trim() });
       fetchReminders();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to update task'));
     }
     setEditingId(null);
   };

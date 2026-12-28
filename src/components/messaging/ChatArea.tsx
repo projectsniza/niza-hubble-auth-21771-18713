@@ -68,6 +68,8 @@ import type { Message, Attachment, UserProfile, Conversation } from './types';
 interface ChatAreaProps {
   conversation: Conversation | null;
   messages: Message[];
+  hasOlder?: boolean;
+  onLoadOlder?: () => Promise<void>;
   pinnedMessages: Message[];
   loading: boolean;
   sending: boolean;
@@ -92,6 +94,8 @@ interface ChatAreaProps {
 export default function ChatArea({
   conversation,
   messages,
+  hasOlder,
+  onLoadOlder,
   pinnedMessages,
   loading,
   sending,
@@ -226,12 +230,18 @@ export default function ChatArea({
     }
   }, [isGroup, otherParticipant?.id, assignableUsers, actionAssignee]);
 
+  const newestIdRef = useRef<string | undefined>(undefined);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   };
 
   useEffect(() => {
-    scrollToBottom();
+    // Go to the newest message when one arrives, not when earlier ones are added above.
+    const newestId = messages[messages.length - 1]?.id;
+    if (newestId !== newestIdRef.current) scrollToBottom();
+    newestIdRef.current = newestId;
   }, [messages]);
 
   const getInitials = (name: string) =>
@@ -737,6 +747,18 @@ export default function ChatArea({
       {/* Messages */}
       <ScrollArea className="flex-1 p-4">
         <div className="space-y-4 max-w-4xl mx-auto">
+          {hasOlder && onLoadOlder && (
+            <div className="text-center">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={loadingOlder}
+                onClick={async () => { setLoadingOlder(true); await onLoadOlder(); setLoadingOlder(false); }}
+              >
+                {loadingOlder ? 'Loading…' : 'Show earlier messages'}
+              </Button>
+            </div>
+          )}
           {groupedMessages.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground">
               <MessageSquare className="h-12 w-12 mx-auto mb-4 opacity-30" />

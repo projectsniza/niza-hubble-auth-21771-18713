@@ -8,6 +8,7 @@ import { Switch } from '@/components/ui/switch';
 import { Plus, Trash2, FileText, Bell, Loader2, Save } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -83,17 +84,12 @@ export default function DocumentSettingsPanel() {
       const sortedIntervals = [...intervals].sort((a, b) => b - a);
       
       if (settings?.id) {
-        const { error } = await supabase
-          .from('document_follow_up_settings')
-          .update({
+        await updateRecord('document_follow_up_settings', settings.id, {
             follow_up_count: sortedIntervals.length,
             follow_up_intervals: sortedIntervals,
             is_active: isActive,
             updated_at: new Date().toISOString()
-          })
-          .eq('id', settings.id);
-
-        if (error) throw error;
+          });
       } else {
         const { error } = await supabase
           .from('document_follow_up_settings')

@@ -9,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Plus, Trash2, Edit2, Check, X, Loader2, Building } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -110,12 +111,7 @@ export default function DepartmentManagement() {
 
     setSaving(true);
     try {
-      const { error } = await supabase
-        .from('departments')
-        .update({ name: editingName.trim() })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('departments', id, { name: editingName.trim() });
 
       toast.success('Department updated');
       setEditingId(null);
@@ -129,12 +125,7 @@ export default function DepartmentManagement() {
 
   const handleToggleActive = async (id: string, isActive: boolean) => {
     try {
-      const { error } = await supabase
-        .from('departments')
-        .update({ is_active: !isActive })
-        .eq('id', id);
-
-      if (error) throw error;
+      await updateRecord('departments', id, { is_active: !isActive });
 
       toast.success(`Department ${!isActive ? 'activated' : 'deactivated'}`);
       fetchData();
@@ -147,9 +138,7 @@ export default function DepartmentManagement() {
     if (!confirm('Are you sure you want to delete this department?')) return;
 
     try {
-      const { error } = await supabase.from('departments').delete().eq('id', id);
-
-      if (error) throw error;
+      await deleteRecord('departments', id);
 
       toast.success('Department deleted');
       fetchData();

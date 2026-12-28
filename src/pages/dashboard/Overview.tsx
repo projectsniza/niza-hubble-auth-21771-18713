@@ -1,6 +1,7 @@
 import { Card } from '@/components/ui/card';
 import { fetchDueDocuments } from '@/lib/dueDocuments';
 import { todayUK } from '@/lib/ukDate';
+import { fetchAllPages } from '@/lib/supabasePagination';
 import HeroArt from '@/components/ui/hero-art';
 import { useAuth } from '@/contexts/AuthContext';
 import { useNavigate } from 'react-router-dom';
@@ -73,19 +74,26 @@ export default function Overview() {
   const fetchStats = useCallback(async () => {
     const today = todayUK();
     
-    const [employeesRes, clockInsRes, approvalsRes, eventsRes] = await Promise.all([
-      supabase.from('employees').select('id', { count: 'exact', head: true }).eq('status', 'active'),
-      supabase.from('clock_ins').select('id', { count: 'exact', head: true })
-        .gte('clock_in_time', `${today}T00:00:00`)
-        .lte('clock_in_time', `${today}T23:59:59`),
+    const [activeStaff, clockIns, approvalsRes, eventsRes] = await Promise.all([
+      fetchAllPages<{ user_id: string | null }>((from, to) =>
+        supabase.from('employees').select('user_id').eq('status', 'active').order('id').range(from, to)),
+      fetchAllPages<{ user_id: string }>((from, to) =>
+        supabase.from('clock_ins').select('user_id')
+          .gte('clock_in_time', new Date(`${today}T00:00:00`).toISOString())
+          .lte('clock_in_time', new Date(`${today}T23:59:59`).toISOString())
+          .order('id').range(from, to)),
       supabase.from('contract_approvals').select('id', { count: 'exact', head: true }).eq('status', 'pending'),
       supabase.from('events').select('id', { count: 'exact', head: true })
         .gte('event_date', new Date().toISOString())
     ]);
 
+    // People, not clock-ins: someone who clocks in twice is present once.
+    const staffIds = new Set(activeStaff.map(e => e.user_id).filter(Boolean));
+    const present = new Set(clockIns.map(c => c.user_id).filter(id => staffIds.has(id)));
+
     setStats({
-      totalEmployees: employeesRes.count || 0,
-      presentToday: clockInsRes.count || 0,
+      totalEmployees: activeStaff.length,
+      presentToday: present.size,
       pendingApprovals: approvalsRes.count || 0,
       activeEvents: eventsRes.count || 0
     });
@@ -149,7 +157,7 @@ export default function Overview() {
     
     setLoading(true);
     await Promise.all([
-      fetchStats(),
+      fetchStats().catch(error => console.error('Error fetching overview figures:', error)),
       isSuperAdminOrHr ? fetchDocumentFollowUps() : Promise.resolve(),
       fetchPendingApprovals(),
       fetchDailyReports(),
@@ -169,7 +177,7 @@ export default function Overview() {
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'contract_approvals' }, () => {
         fetchPendingApprovals();
-        fetchStats();
+        fetchStats().catch(error => console.error('Error fetching overview figures:', error));
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'daily_reports' }, () => fetchDailyReports())
       .on('postgres_changes', { event: '*', schema: 'public', table: 'maintenance_tickets' }, () => fetchMaintenanceTickets())

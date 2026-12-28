@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { Card } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -10,6 +10,8 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 import { Users, Search, Timer, CalendarDays, FileText, Trash2, LayoutGrid, Clock, CalendarCheck } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
+import { changeErrorMessage, deleteRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrgBranch } from '@/contexts/OrgBranchContext';
 
@@ -92,7 +94,10 @@ export default function LeaveAttendanceOverview() {
   }, [selectedMonth, selectedYear]);
 
 
+  const requestRef = useRef(0);
+
   const fetchData = async () => {
+    const request = ++requestRef.current;
     setLoading(true);
     try {
       const monthStart = startOfMonth(new Date(parseInt(selectedYear), parseInt(selectedMonth)));
@@ -100,8 +105,9 @@ export default function LeaveAttendanceOverview() {
       const monthStartStr = format(monthStart, 'yyyy-MM-dd');
       const monthEndStr = format(monthEnd, 'yyyy-MM-dd');
 
-      const [clockInsRes, leaveRes, timesheetRes] = await Promise.all([
-        supabase
+      // Every row of the month, page by page: the hours below are totals.
+      const [clockInRows, leaveRows, timesheetRows] = await Promise.all([
+        fetchAllPages<any>((from, to) => supabase
           .from('clock_ins')
           .select(`
             *,
@@ -109,8 +115,8 @@ export default function LeaveAttendanceOverview() {
           `)
           .gte('clock_in_time', monthStart.toISOString())
           .lte('clock_in_time', monthEnd.toISOString())
-          .order('clock_in_time', { ascending: false }),
-        supabase
+          .order('clock_in_time', { ascending: false }).order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => supabase
           .from('leave_requests')
           .select(`
             *,
@@ -119,8 +125,8 @@ export default function LeaveAttendanceOverview() {
           `)
           .lte('start_date', monthEndStr)
           .gte('end_date', monthStartStr)
-          .order('start_date', { ascending: false }),
-        supabase
+          .order('start_date', { ascending: false }).order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => supabase
           .from('timesheet_entries')
           .select(`
             *,
@@ -131,28 +137,24 @@ export default function LeaveAttendanceOverview() {
           `)
           .gte('entry_date', monthStartStr)
           .lte('entry_date', monthEndStr)
-          .order('entry_date', { ascending: false })
+          .order('entry_date', { ascending: false }).order('id').range(from, to)),
       ]);
 
       // Fetch profile names for clock-ins
-      if (clockInsRes.data) {
-        const userIds = [...new Set(clockInsRes.data.map(c => c.user_id))];
-        const { data: profiles } = await supabase
-          .from('profiles')
-          .select('id, name, display_name')
-          .in('id', userIds);
+      const profiles = await fetchInBatches([...new Set<string>(clockInRows.map(c => c.user_id))], async ids => {
+        const { data, error } = await supabase.from('profiles').select('id, name, display_name').in('id', ids);
+        if (error) throw error;
+        return data || [];
+      });
+      if (request !== requestRef.current) return;
 
-        const clockInsWithProfiles = clockInsRes.data.map(clockIn => ({
-          ...clockIn,
-          profile: profiles?.find(p => p.id === clockIn.user_id)
-        }));
-        setClockIns(clockInsWithProfiles);
-      }
-
-      setLeaveRequests(leaveRes.data || []);
-      setTimesheetEntries(timesheetRes.data || []);
+      const profileById = new Map(profiles.map(p => [p.id, p]));
+      setClockIns(clockInRows.map(clockIn => ({ ...clockIn, profile: profileById.get(clockIn.user_id) })));
+      setLeaveRequests(leaveRows);
+      setTimesheetEntries(timesheetRows);
     } catch (error) {
       console.error('Error fetching data:', error);
+      if (request === requestRef.current) toast.error('Leave and attendance could not be loaded: ' + changeErrorMessage(error, 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -160,8 +162,7 @@ export default function LeaveAttendanceOverview() {
 
   const handleDeleteLeave = async (leave: LeaveRequest) => {
     try {
-      const { error } = await supabase.from('leave_requests').delete().eq('id', leave.id);
-      if (error) throw error;
+      await deleteRecord('leave_requests', leave.id);
 
       toast.success('Leave request deleted');
       setLeaveToDelete(null);

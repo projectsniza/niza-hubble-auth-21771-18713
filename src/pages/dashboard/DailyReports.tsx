@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import EditRecordButton from '@/components/shared/EditRecordButton';
-import { updateRecord } from '@/lib/recordChanges';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { useOrgSetting } from '@/hooks/useOrgSetting';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -377,7 +377,7 @@ export default function DailyReports() {
       setSelectedVendorIds([]);
       setShowUploadDialog(false);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to submit report';
+      const message = changeErrorMessage(error, 'Failed to submit report');
       toast({
         title: "Error",
         description: message,
@@ -458,7 +458,7 @@ export default function DailyReports() {
     } catch (error: unknown) {
       toast({
         title: 'Error',
-        description: error instanceof Error ? error.message : 'Failed to delete file',
+        description: changeErrorMessage(error, 'Failed to delete file'),
         variant: 'destructive',
       });
     } finally {
@@ -519,7 +519,7 @@ export default function DailyReports() {
       setViewingId((prev) => (prev === report.id ? null : prev));
       setReportToDelete(null);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to delete report';
+      const message = changeErrorMessage(error, 'Failed to delete report');
       toast({
         title: 'Error',
         description: message,

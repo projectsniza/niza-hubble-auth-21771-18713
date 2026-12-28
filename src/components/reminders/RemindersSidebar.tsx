@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { format, isToday, isTomorrow, isPast, parseISO, addMinutes, addHours, startOfTomorrow, setHours, setMinutes } from 'date-fns';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { ScrollArea } from '@/components/ui/scroll-area';
@@ -109,16 +110,14 @@ export default function RemindersSidebar({ open, onClose }: RemindersSidebarProp
       : new Date().toISOString();
 
     if (editor.id) {
-      const { error } = await supabase
-        .from('reminders')
-        .update({
+      try {
+        await updateRecord('reminders', editor.id, {
           title,
           description: editor.description.trim() || null,
           reminder_date: when,
-        })
-        .eq('id', editor.id);
-      if (error) {
-        toast.error(error.message || 'Failed to update');
+        });
+      } catch (error) {
+        toast.error(changeErrorMessage(error, 'Failed to update'));
         return;
       }
       toast.success('Reminder updated');
@@ -141,54 +140,37 @@ export default function RemindersSidebar({ open, onClose }: RemindersSidebarProp
     fetchReminders();
   };
 
-  const toggleComplete = async (r: Reminder) => {
-    const { error } = await supabase
-      .from('reminders')
-      .update({ is_completed: !r.is_completed })
-      .eq('id', r.id);
-    if (error) toast.error('Failed to update');
-    else fetchReminders();
-  };
-
-  const acknowledge = async (r: Reminder) => {
-    const { error } = await supabase
-      .from('reminders')
-      .update({ is_dismissed: true, acknowledged_at: new Date().toISOString(), snoozed_until: null })
-      .eq('id', r.id);
-    if (error) toast.error('Failed to acknowledge');
-    else {
-      toast.success('Marked as acknowledged');
+  const changeReminder = async (r: Reminder, patch: Record<string, unknown>, failed: string, done?: string) => {
+    try {
+      await updateRecord('reminders', r.id, patch);
+      if (done) toast.success(done);
       fetchReminders();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, failed));
     }
   };
 
-  const reopen = async (r: Reminder) => {
-    const { error } = await supabase
-      .from('reminders')
-      .update({ is_dismissed: false, acknowledged_at: null })
-      .eq('id', r.id);
-    if (error) toast.error('Failed to reopen');
-    else fetchReminders();
-  };
+  const toggleComplete = (r: Reminder) =>
+    changeReminder(r, { is_completed: !r.is_completed }, 'Failed to update');
 
-  const snooze = async (r: Reminder, until: Date) => {
-    const { error } = await supabase
-      .from('reminders')
-      .update({ snoozed_until: until.toISOString(), is_dismissed: false })
-      .eq('id', r.id);
-    if (error) toast.error('Failed to snooze');
-    else {
-      toast.success(`Snoozed until ${format(until, 'MMM d, HH:mm')}`);
-      fetchReminders();
-    }
-  };
+  const acknowledge = (r: Reminder) =>
+    changeReminder(r, { is_dismissed: true, acknowledged_at: new Date().toISOString(), snoozed_until: null },
+      'Failed to acknowledge', 'Marked as acknowledged');
+
+  const reopen = (r: Reminder) =>
+    changeReminder(r, { is_dismissed: false, acknowledged_at: null }, 'Failed to reopen');
+
+  const snooze = (r: Reminder, until: Date) =>
+    changeReminder(r, { snoozed_until: until.toISOString(), is_dismissed: false },
+      'Failed to snooze', `Snoozed until ${format(until, 'MMM d, HH:mm')}`);
 
   const deleteReminder = async (id: string) => {
-    const { error } = await supabase.from('reminders').delete().eq('id', id);
-    if (error) toast.error('Failed to delete');
-    else {
+    try {
+      await deleteRecord('reminders', id);
       toast.success('Reminder removed');
       fetchReminders();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to delete'));
     }
   };
 

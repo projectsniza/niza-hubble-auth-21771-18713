@@ -1,4 +1,6 @@
 import { supabase } from '@/integrations/supabase/client';
+import { deleteRecord } from '@/lib/recordChanges';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import type { Json } from '@/integrations/supabase/types';
 
 export interface DeletedDocumentRecord {
@@ -162,6 +164,42 @@ export async function moveToRecycleBin(
     throw dbError;
   }
   return true;
+}
+
+/**
+ * Delete a folder and its subfolders. The database would erase the documents inside along with the folder,
+ * so they are moved to the Recycle Bin first; if one cannot be moved, the folder is kept.
+ * Returns how many documents were moved.
+ */
+export async function deleteFolderToRecycleBin(folderId: string, mayDeleteDocuments: boolean, deletedByName?: string): Promise<number> {
+  const { data: top, error } = await supabase.from('folders').select('id, name, path').eq('id', folderId).single();
+  if (error) throw error;
+
+  const folders = new Map<string, { name: string; path: string }>([[top.id, top]]);
+  let level = [folderId];
+  while (level.length > 0) {
+    const children = await fetchInBatches(level, ids => fetchAllPages((from, to) =>
+      supabase.from('folders').select('id, name, path, folder_type, employee_id, is_deletable').in('parent_id', ids).order('id').range(from, to)));
+    const kept = children.find(c => c.employee_id || c.is_deletable === false || ['root', 'organization', 'branch', 'employee'].includes(c.folder_type || ''));
+    if (kept) throw new Error(`This folder contains "${kept.name}", which is kept for compliance, so it cannot be deleted.`);
+    level = children.map(c => c.id).filter(id => !folders.has(id));
+    children.forEach(c => folders.set(c.id, c));
+  }
+
+  const documents = await fetchInBatches([...folders.keys()], ids => fetchAllPages((from, to) =>
+    supabase.from('documents').select('id, folder_id, employee:employees(first_name, last_name)').in('folder_id', ids).order('id').range(from, to)));
+  if (documents.length > 0 && !mayDeleteDocuments) {
+    throw new Error(`This folder contains ${documents.length} document(s). Only a Super Admin can delete documents; move them first or ask a Super Admin.`);
+  }
+  for (const [index, document] of documents.entries()) {
+    try {
+      await moveToRecycleBin(document, deletedByName, folders.get(document.folder_id!));
+    } catch (e) {
+      throw new Error(`The folder was kept: ${index} of ${documents.length} document(s) were moved to the Recycle Bin, then one could not be moved (${(e as { message?: string })?.message || 'unknown error'}).`);
+    }
+  }
+  await deleteRecord('folders', folderId);
+  return documents.length;
 }
 
 /** Restore a document with all its original fields, into its folder (or the root folder if that folder is gone). */

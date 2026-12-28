@@ -22,6 +22,7 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { useDocumentSubmissions } from '@/hooks/useDocumentSubmissions';
 import { toast } from 'sonner';
+import { safeFileName } from '@/lib/safeFileName';
 
 interface Employee {
   id: string;
@@ -122,7 +123,7 @@ export default function DocumentSubmissionsSidebar({ open, onClose }: DocumentSu
 
       // Upload file to storage
       const fileExt = file.name.split('.').pop();
-      const fileName = `${Date.now()}-${documentName.replace(/\s+/g, '-')}.${fileExt}`;
+      const fileName = `${Date.now()}-${safeFileName(`${documentName}.${fileExt}`)}`;
       const filePath = `submissions/${employee.id}/${fileName}`;
 
       const { error: uploadError } = await supabase.storage

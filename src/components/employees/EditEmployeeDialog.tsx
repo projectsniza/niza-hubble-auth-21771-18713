@@ -51,9 +51,9 @@ export default function EditEmployeeDialog({
     status: 'active'
   });
 
-  // Populate form when employee changes
+  // Fill the form each time it opens, so changes that were cancelled are never saved later.
   useEffect(() => {
-    if (employee) {
+    if (open && employee) {
       setFormData({
         first_name: employee.first_name || '',
         last_name: employee.last_name || '',
@@ -72,7 +72,7 @@ export default function EditEmployeeDialog({
         status: employee.status || 'active'
       });
     }
-  }, [employee]);
+  }, [open, employee]);
 
   const handleInputChange = (field: string, value: string) => {
     setFormData(prev => ({ ...prev, [field]: value }));

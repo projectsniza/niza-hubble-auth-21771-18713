@@ -1,6 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
+import { toast } from 'sonner';
+import { changeErrorMessage } from '@/lib/recordChanges';
 import type { Conversation, UserProfile } from '../types';
 
 // The app finds the company-wide chat by this name, so it must not be renamed.
@@ -333,37 +335,41 @@ export function useConversations() {
 
       // Don't allow deleting org chat
       if (conv?.name === ORG_CHAT_NAME) {
+        toast.error('The company-wide chat cannot be deleted');
         return false;
       }
 
-      // For DMs, just remove self from participants (soft delete for user)
-      // Delete all messages in the conversation first
-      await supabase
-        .from('messages')
-        .delete()
-        .eq('conversation_id', conversationId);
-
-      // Delete participants
-      await supabase
-        .from('conversation_participants')
-        .delete()
-        .eq('conversation_id', conversationId);
-
-      // Delete the conversation itself
-      const { error } = await supabase
-        .from('conversations')
-        .delete()
-        .eq('id', conversationId);
-
-      if (error) throw error;
+      if (user.role === 'super_admin') {
+        // Removes the chat for everyone; its messages and members go with it. Where the database keeps the
+        // chat itself (it has no rule for deleting one), taking out every member still removes it from all lists.
+        const { data: gone, error } = await supabase
+          .from('conversations').delete().eq('id', conversationId).select('id');
+        if (error) throw error;
+        if (!gone?.length) {
+          const { data: removed, error: membersError } = await supabase
+            .from('conversation_participants').delete().eq('conversation_id', conversationId).select('id');
+          if (membersError) throw membersError;
+          if (!removed?.length) throw new Error('The conversation could not be deleted.');
+        }
+      } else {
+        // Everyone else only takes the chat off their own list.
+        const { data: left, error } = await supabase
+          .from('conversation_participants')
+          .delete()
+          .eq('conversation_id', conversationId)
+          .eq('user_id', user.id)
+          .select('id');
+        if (error) throw error;
+        if (!left?.length) throw new Error('The conversation could not be removed.');
+      }
 
       await fetchConversations();
       return true;
     } catch (error) {
-      console.error('Error deleting conversation:', error);
+      toast.error(changeErrorMessage(error, 'The conversation could not be deleted'));
       return false;
     }
-  }, [user?.id, fetchConversations]);
+  }, [user?.id, user?.role, fetchConversations]);
 
   const createGroupConversation = useCallback(
     async (groupName: string, participantUserIds: string[]): Promise<string | null> => {

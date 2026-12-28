@@ -20,6 +20,7 @@ import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrgBranch } from '@/contexts/OrgBranchContext';
 import { supabase } from '@/integrations/supabase/client';
+import { deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { format, parseISO, startOfMonth, endOfMonth, eachDayOfInterval, addMonths, subMonths, isSameMonth, addDays, subDays, isToday } from 'date-fns';
@@ -276,11 +277,7 @@ export default function Lottery() {
     mutationFn: async () => {
       if (!effectiveBranchId) throw new Error('Select a single branch first');
       if (monthLock) {
-        const { error } = await supabase
-          .from('lottery_month_locks')
-          .delete()
-          .eq('id', (monthLock as any).id);
-        if (error) throw error;
+        await deleteRecord('lottery_month_locks', (monthLock as any).id);
         return 'unlocked';
       }
       const { error } = await supabase
@@ -711,14 +708,10 @@ export default function Lottery() {
   const updateGameMutation = useMutation({
     mutationFn: async () => {
       if (!editingGame) throw new Error('No game selected');
-      const { error } = await supabase
-        .from('lottery_games')
-        .update({
+      await updateRecord('lottery_games', editingGame.id, {
           game_name: newGame.name.trim() || gameTitle(editingGame),
           game_number: newGame.number.trim() || null,
-        })
-        .eq('id', editingGame.id);
-      if (error) throw error;
+        });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['lottery-games'] });
@@ -781,11 +774,7 @@ export default function Lottery() {
         if (error) throw error;
         return;
       }
-      const { error } = await supabase
-        .from('lottery_games')
-        .update({ is_active: false })
-        .eq('id', gameId);
-      if (error) throw error;
+      await updateRecord('lottery_games', gameId, { is_active: false });
     },
     onSuccess: () => {
       ['lottery-games', 'lottery-slot-assignments'].forEach(k => queryClient.invalidateQueries({ queryKey: [k] }));

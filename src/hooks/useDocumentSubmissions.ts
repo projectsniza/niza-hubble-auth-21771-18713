@@ -2,6 +2,8 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { documentAlertsChanged } from '@/lib/dueDocuments';
 import { markReplaced, uploadDetailColumns, type UploadDetails } from '@/components/documents/DocumentUploadDetails';
 import { supabase } from '@/integrations/supabase/client';
+import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { logActivity } from './useActivityLogs';
@@ -134,7 +136,7 @@ export const useDocumentSubmissions = (status?: string) => {
     },
     onError: (error) => {
       console.error('Submit error:', error);
-      toast.error('Failed to submit document');
+      toast.error(changeErrorMessage(error, 'Failed to submit document'));
     },
   });
 
@@ -154,18 +156,21 @@ export const useDocumentSubmissions = (status?: string) => {
       
       if (fetchError) throw fetchError;
 
-      // Find the employee's folder
-      const { data: employeeFolder, error: folderError } = await supabase
-        .from('folders')
-        .select('id')
-        .eq('employee_id', submission.employee_id)
-        .eq('folder_type', 'employee')
-        .single();
-      
-      if (folderError) {
-        console.error('Folder error:', folderError);
-        throw new Error('Employee folder not found');
+      if (submission.status !== 'pending') throw new Error('This document has already been reviewed. Refresh the page.');
+
+      // The employee's folder, created if they do not have one yet
+      const folderId = await getOrCreateEmployeeFolder(submission.employee_id, undefined, user.id);
+      if (!folderId) {
+        const name = submission.employee ? `${submission.employee.first_name} ${submission.employee.last_name}` : 'This employee';
+        throw new Error(`${name} has no document folder and one could not be created. Check that they have a branch and organisation in Employee Hub.`);
       }
+
+      // Mark it reviewed first, so two people approving at once cannot add the document twice.
+      await updateRecord('document_submissions', submissionId, {
+        status: 'approved',
+        reviewed_by: user.id,
+        reviewed_at: new Date().toISOString(),
+      }, { status: 'pending' });
 
       // Create the document in the documents table
       const newId = crypto.randomUUID();
@@ -179,24 +184,17 @@ export const useDocumentSubmissions = (status?: string) => {
           file_size: submission.file_size,
           file_type: submission.file_type,
           ...uploadDetailColumns(details),
-          folder_id: employeeFolder.id,
+          folder_id: folderId,
           employee_id: submission.employee_id,
           uploaded_by: user.id,
         });
       
-      if (docError) throw docError;
-
-      // Update the submission status
-      const { error: updateError } = await supabase
-        .from('document_submissions')
-        .update({
-          status: 'approved',
-          reviewed_by: user.id,
-          reviewed_at: new Date().toISOString(),
-        })
-        .eq('id', submissionId);
-
-      if (updateError) throw updateError;
+      if (docError) {
+        // The document was not added, so the submission goes back to waiting.
+        await updateRecord('document_submissions', submissionId, { status: 'pending', reviewed_by: null, reviewed_at: null })
+          .catch(() => { throw new Error(`The submission shows as approved, but the document was not added: ${docError.message}`); });
+        throw docError;
+      }
 
       await markReplaced(details.replacesId, newId);
     },
@@ -208,7 +206,7 @@ export const useDocumentSubmissions = (status?: string) => {
     },
     onError: (error) => {
       console.error('Approve error:', error);
-      toast.error('Failed to approve document');
+      toast.error(changeErrorMessage(error, 'Failed to approve document'));
     },
   });
 
@@ -216,17 +214,12 @@ export const useDocumentSubmissions = (status?: string) => {
     mutationFn: async ({ submissionId, reason }: { submissionId: string; reason: string }) => {
       if (!user) throw new Error('Not authenticated');
 
-      const { error } = await supabase
-        .from('document_submissions')
-        .update({
+      await updateRecord('document_submissions', submissionId, {
           status: 'rejected',
           reviewed_by: user.id,
           reviewed_at: new Date().toISOString(),
           rejection_reason: reason,
-        })
-        .eq('id', submissionId);
-      
-      if (error) throw error;
+        });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['document-submissions'] });
@@ -234,7 +227,7 @@ export const useDocumentSubmissions = (status?: string) => {
     },
     onError: (error) => {
       console.error('Reject error:', error);
-      toast.error('Failed to reject submission');
+      toast.error(changeErrorMessage(error, 'Failed to reject submission'));
     },
   });
 

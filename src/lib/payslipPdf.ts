@@ -1,8 +1,9 @@
 import { jsPDF } from 'jspdf';
 import { format } from 'date-fns';
+import { payslipFigures } from '@/lib/payslipLines';
 import nizaLogo from '@/assets/niza-group-logo.png';
 
-/** Payslip PDF used by Payroll and by an employee's My Profile (moved here unchanged from Payroll.tsx). */
+/** Payslip PDF used by Payroll and by an employee's My Profile . */
 export interface PayrollCategory {
   id: string;
   name: string;
@@ -105,15 +106,7 @@ export const generatePayslipPDF = async (
   
   y += 45;
   
-  // Earnings & Deductions from items
-  const additionItems = items.filter(i => {
-    const cat = categories.find(c => c.id === i.category_id);
-    return cat?.category_type === 'addition';
-  });
-  const deductionItems = items.filter(i => {
-    const cat = categories.find(c => c.id === i.category_id);
-    return cat?.category_type === 'deduction';
-  });
+  const figures = payslipFigures(record, items, categories);
   
   doc.setFillColor(...primaryColor);
   doc.roundedRect(15, y, (pageWidth - 35) / 2, 8, 2, 2, 'F');
@@ -128,8 +121,7 @@ export const generatePayslipPDF = async (
   
   y += 15;
   
-  const basicSalary = record.basic_salary || 0;
-  let totalEarnings = basicSalary;
+  const { basic: basicSalary, totalEarnings, totalDeductions } = figures;
   
   const earningsLeft = 20;
   const earningsValueLeft = 75;
@@ -142,28 +134,23 @@ export const generatePayslipPDF = async (
   doc.text(`£${basicSalary.toFixed(2)}`, earningsValueLeft, y, { align: 'right' });
   y += 7;
   
-  additionItems.forEach(item => {
-    const cat = categories.find(c => c.id === item.category_id);
+  figures.additions.forEach(line => {
     doc.setTextColor(...grayColor);
-    doc.text(cat?.name || 'Allowance', earningsLeft, y);
+    doc.text(line.name, earningsLeft, y);
     doc.setTextColor(...darkColor);
-    doc.text(`£${(item.amount || 0).toFixed(2)}`, earningsValueLeft, y, { align: 'right' });
-    totalEarnings += (item.amount || 0);
+    doc.text(`£${line.amount.toFixed(2)}`, earningsValueLeft, y, { align: 'right' });
     y += 7;
   });
   
-  let yDed = y - 7 - (additionItems.length * 7);
+  let yDed = y - 7 - (figures.additions.length * 7);
   const dedLeft = pageWidth / 2 + 7.5;
   const dedValueRight = pageWidth - 25;
-  let totalDeductions = 0;
   
-  deductionItems.forEach(item => {
-    const cat = categories.find(c => c.id === item.category_id);
+  figures.deductions.forEach(line => {
     doc.setTextColor(...grayColor);
-    doc.text(cat?.name || 'Deduction', dedLeft, yDed);
+    doc.text(line.name, dedLeft, yDed);
     doc.setTextColor(...darkColor);
-    doc.text(`£${(item.amount || 0).toFixed(2)}`, dedValueRight, yDed, { align: 'right' });
-    totalDeductions += (item.amount || 0);
+    doc.text(`£${line.amount.toFixed(2)}`, dedValueRight, yDed, { align: 'right' });
     yDed += 7;
   });
   
@@ -187,7 +174,7 @@ export const generatePayslipPDF = async (
   
   y += 20;
   
-  const netSalary = totalEarnings - totalDeductions;
+  const netSalary = figures.net;
   
   doc.setFillColor(...primaryColor);
   doc.roundedRect(15, y, pageWidth - 30, 25, 4, 4, 'F');

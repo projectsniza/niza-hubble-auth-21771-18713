@@ -1,6 +1,8 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { localDateString } from '@/lib/ukDate';
 import { supabase } from '@/integrations/supabase/client';
+import { fetchAllPages } from '@/lib/supabasePagination';
+import { deleteRecord } from '@/lib/recordChanges';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 
@@ -74,42 +76,41 @@ export function useDriveOffs(month?: Date, selectedOrg?: string, selectedBranch?
   const { data: driveOffs = [], isLoading, refetch } = useQuery({
     queryKey: ['drive-offs', selectedOrg, selectedBranch, month?.toISOString()],
     queryFn: async () => {
-      let query = supabase
-        .from('drive_offs')
-        .select('*, branches(name)')
-        .order('drive_off_date', { ascending: false });
+      return fetchAllPages<DriveOff>((from, to) => {
+        let query = supabase
+          .from('drive_offs')
+          .select('*, branches(name)');
 
-      // Apply org/branch filters based on user role
-      if (user?.role === 'super_admin') {
-        if (selectedOrg && selectedOrg !== 'all') {
-          query = query.eq('organization_id', selectedOrg);
-        }
-        if (selectedBranch && selectedBranch !== 'all') {
-          query = query.eq('branch_id', selectedBranch);
-        }
-      } else if (user?.role === 'hr') {
-        if (user.organizationId) {
-          query = query.eq('organization_id', user.organizationId);
-        }
-        if (user.branchId) {
+        // What this login covers
+        if (user?.role === 'hr') {
+          if (user.branchIds?.length) {
+            query = query.in('branch_id', user.branchIds);
+          } else if (user.hrAccessLevel === 'branch' && user.branchId) {
+            query = query.eq('branch_id', user.branchId);
+          } else if (user.hrAccessLevel === 'organization' && user.organizationId) {
+            query = query.eq('organization_id', user.organizationId);
+          }
+        } else if (user?.role === 'manager' && user.branchId) {
           query = query.eq('branch_id', user.branchId);
         }
-      } else if (user?.role === 'manager' && user.branchId) {
-        query = query.eq('branch_id', user.branchId);
-      }
 
-      // Filter by month if provided
-      if (month) {
-        const startOfMonth = new Date(month.getFullYear(), month.getMonth(), 1);
-        const endOfMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0);
-        query = query
-          .gte('drive_off_date', localDateString(startOfMonth))
-          .lte('drive_off_date', localDateString(endOfMonth));
-      }
+        // What was picked in the filters
+        if (user?.role === 'super_admin' || user?.role === 'hr') {
+          if (selectedOrg && selectedOrg !== 'all') query = query.eq('organization_id', selectedOrg);
+          if (selectedBranch && selectedBranch !== 'all') query = query.eq('branch_id', selectedBranch);
+        }
 
-      const { data, error } = await query;
-      if (error) throw error;
-      return data as DriveOff[];
+        // Filter by month if provided
+        if (month) {
+          const startOfMonth = new Date(month.getFullYear(), month.getMonth(), 1);
+          const endOfMonth = new Date(month.getFullYear(), month.getMonth() + 1, 0);
+          query = query
+            .gte('drive_off_date', localDateString(startOfMonth))
+            .lte('drive_off_date', localDateString(endOfMonth));
+        }
+
+        return query.order('drive_off_date', { ascending: false }).order('id').range(from, to) as any;
+      });
     },
     enabled: !!user,
   });
@@ -170,8 +171,7 @@ export function useDriveOffs(month?: Date, selectedOrg?: string, selectedBranch?
 
   const deleteDriveOff = useMutation({
     mutationFn: async (id: string) => {
-      const { error } = await supabase.from('drive_offs').delete().eq('id', id);
-      if (error) throw error;
+      await deleteRecord('drive_offs', id);
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['drive-offs'] });

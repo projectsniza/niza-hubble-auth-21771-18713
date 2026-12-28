@@ -44,7 +44,7 @@ export default function MessagingPanel() {
   const { conversations, loading: convoLoading, fetchConversations, initializeOrgChat, createDirectMessage, createGroupConversation, deleteConversation } =
     useConversations();
 
-  const { messages, pinnedMessages, loading: msgLoading, sending, sendMessage, togglePin, fetchMessages } =
+  const { messages, pinnedMessages, loading: msgLoading, sending, sendMessage, togglePin, fetchMessages, hasOlder, loadOlder } =
     useMessages(selectedConversationId);
 
   const { typingUsers, setTyping } = usePresence(selectedConversationId);
@@ -284,6 +284,8 @@ export default function MessagingPanel() {
           messages={messages}
           pinnedMessages={pinnedMessages}
           loading={msgLoading}
+          hasOlder={hasOlder}
+          onLoadOlder={loadOlder}
           sending={sending}
           typingUsers={showTyping ? typingUsers : []}
           onTyping={showTyping ? setTyping : undefined}

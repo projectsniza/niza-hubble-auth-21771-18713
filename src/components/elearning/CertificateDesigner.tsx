@@ -9,6 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
 import { Plus, Save, Trash2, Eye, Palette, Star } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import CertificatePreview from './CertificatePreview';
 
@@ -58,16 +59,17 @@ export default function CertificateDesigner({ designs, onRefresh }: CertificateD
       const { id, created_at, updated_at, created_by, organization_id, ...data } = editing;
 
       if (id) {
-        await supabase.from('certificate_designs').update(data).eq('id', id);
+        await updateRecord('certificate_designs', id, data);
         toast.success('Design updated');
       } else {
-        await supabase.from('certificate_designs').insert(data);
+        const { error } = await supabase.from('certificate_designs').insert(data);
+        if (error) throw error;
         toast.success('Design created');
       }
       setEditing(null);
       onRefresh();
     } catch (err) {
-      toast.error('Failed to save design');
+      toast.error(changeErrorMessage(err, 'Failed to save design'));
     } finally {
       setSaving(false);
     }
@@ -75,16 +77,25 @@ export default function CertificateDesigner({ designs, onRefresh }: CertificateD
 
   const handleDelete = async (id: string) => {
     if (!confirm('Delete this certificate design?')) return;
-    await supabase.from('certificate_designs').delete().eq('id', id);
-    toast.success('Design deleted');
+    try {
+      await deleteRecord('certificate_designs', id);
+      toast.success('Design deleted');
+    } catch (err) {
+      toast.error(changeErrorMessage(err, 'Failed to delete design'));
+    }
     onRefresh();
   };
 
   const handleSetDefault = async (id: string) => {
-    // Remove default from all, then set this one
-    await supabase.from('certificate_designs').update({ is_default: false }).neq('id', 'none');
-    await supabase.from('certificate_designs').update({ is_default: true }).eq('id', id);
-    toast.success('Default design updated');
+    try {
+      // Set this one first, so there is never a moment with no default, then clear the others
+      await updateRecord('certificate_designs', id, { is_default: true });
+      const { error } = await supabase.from('certificate_designs').update({ is_default: false }).neq('id', id);
+      if (error) throw error;
+      toast.success('Default design updated');
+    } catch (err) {
+      toast.error(changeErrorMessage(err, 'Failed to change the default design'));
+    }
     onRefresh();
   };
 

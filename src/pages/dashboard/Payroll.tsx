@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -15,8 +15,11 @@ import { ScrollArea } from '@/components/ui/scroll-area';
 import { Download, FileText, DollarSign, Users, Settings, Search, AlertCircle, CheckCircle, Loader2, Plus, Trash2, Edit3, PlusCircle, Minus } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { supabase } from '@/integrations/supabase/client';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { toast } from 'sonner';
 import { format } from 'date-fns';
+import { recentMonths } from '@/lib/payslipLines';
+import { fetchAllPages, fetchInBatches } from '@/lib/supabasePagination';
 import { generatePayslipPDF, type PayrollCategory } from '@/lib/payslipPdf';
 import { OrgBranchFilter } from '@/components/filters/OrgBranchFilter';
 
@@ -48,6 +51,12 @@ export default function Payroll() {
   const [selectedMonth, setSelectedMonth] = useState(format(new Date(), 'yyyy-MM'));
   const [activeTab, setActiveTab] = useState('setup');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [itemsError, setItemsError] = useState('');
+  // People on old payslips who have since left; only used for their names.
+  const [formerEmployees, setFormerEmployees] = useState<any[]>([]);
+  const itemsRequest = useRef(0);
+  const adjustmentsRequest = useRef(0);
   const [searchQuery, setSearchQuery] = useState('');
   const [showEditSalary, setShowEditSalary] = useState(false);
   const [selectedEmployee, setSelectedEmployee] = useState<any>(null);
@@ -99,35 +108,78 @@ export default function Payroll() {
   const fetchData = async () => {
     setLoading(true);
     try {
-      let employeesQuery = supabase.from('employees').select('*').in('status', ['active', 'onboarding']);
-      if (user?.role === 'manager' && user.branchId) employeesQuery = employeesQuery.eq('branch_id', user.branchId);
-      if (user?.branchIds?.length) employeesQuery = employeesQuery.in('branch_id', user.branchIds);
+      const buildEmployeesQuery = () => {
+        let query = supabase.from('employees').select('*').in('status', ['active', 'onboarding']);
+        if (user?.role === 'manager' && user.branchId) query = query.eq('branch_id', user.branchId);
+        if (user?.branchIds?.length) query = query.in('branch_id', user.branchIds);
+        return query.order('id');
+      };
 
-      const [employeesRes, salaryRes, payrollRes, categoriesRes] = await Promise.all([
-        employeesQuery,
-        supabase.from('salary_structures').select('*'),
-        supabase.from('payroll_records').select('*').order('month', { ascending: false }),
+      const [employeeRows, salaryRows, recordRows, categoriesRes] = await Promise.all([
+        fetchAllPages<any>((from, to) => buildEmployeesQuery().range(from, to)),
+        fetchAllPages<any>((from, to) => supabase.from('salary_structures').select('*').order('id').range(from, to)),
+        fetchAllPages<any>((from, to) =>
+          supabase.from('payroll_records').select('*').order('month', { ascending: false }).order('id').range(from, to)),
         supabase.from('payroll_categories').select('*').order('name')
       ]);
+      if (categoriesRes.error) throw categoriesRes.error;
 
-      setEmployees(employeesRes.data || []);
-      setSalaryStructures(salaryRes.data || []);
-      setPayrollRecords(payrollRes.data || []);
+      const known = new Set(employeeRows.map(e => e.id));
+      const missing = [...new Set(recordRows.map(r => r.employee_id))].filter(id => id && !known.has(id));
+      const former = await fetchInBatches<string, any>(missing, async ids => {
+        const { data, error } = await supabase.from('employees').select('*').in('id', ids);
+        if (error) throw error;
+        return data || [];
+      });
+
+      setEmployees(employeeRows);
+      setFormerEmployees(former);
+      setSalaryStructures(salaryRows);
+      setPayrollRecords(recordRows);
       setCategories(categoriesRes.data || []);
+      setLoadError('');
     } catch (error) {
       console.error('Error fetching data:', error);
+      setLoadError(changeErrorMessage(error, 'Unknown error'));
     } finally {
       setLoading(false);
     }
   };
 
+  const loadItems = (month: string) =>
+    fetchAllPages<any>((from, to) =>
+      supabase.from('payroll_items').select('*').eq('month', month).order('id').range(from, to));
+
   const fetchPayrollItems = async () => {
-    const monthDate = selectedMonth + '-01';
-    const { data } = await supabase
-      .from('payroll_items')
-      .select('*')
-      .eq('month', monthDate);
-    setPayrollItems(data || []);
+    const request = ++itemsRequest.current;
+    // Never show one month's adjustments under another month.
+    setPayrollItems(prev => prev.filter(i => i.month === selectedMonth + '-01'));
+    try {
+      const rows = await loadItems(selectedMonth + '-01');
+      if (request !== itemsRequest.current) return;
+      setPayrollItems(rows);
+      setItemsError('');
+    } catch (error) {
+      if (request !== itemsRequest.current) return;
+      setItemsError(changeErrorMessage(error, 'Unknown error'));
+    }
+  };
+
+  const findEmployee = (id: string) => employees.find(e => e.id === id) || formerEmployees.find(e => e.id === id);
+
+  // Reads the payslip's own month, whichever month is selected on the page.
+  const downloadPayslip = async (record: any) => {
+    try {
+      const [itemsRes, categoriesRes] = await Promise.all([
+        supabase.from('payroll_items').select('*').eq('employee_id', record.employee_id).eq('month', record.month),
+        supabase.from('payroll_categories').select('*').order('name'),
+      ]);
+      if (itemsRes.error) throw itemsRes.error;
+      if (categoriesRes.error) throw categoriesRes.error;
+      await generatePayslipPDF(record, findEmployee(record.employee_id), null, (categoriesRes.data || []) as PayrollCategory[], itemsRes.data || []);
+    } catch (error) {
+      toast.error('The payslip could not be downloaded: ' + changeErrorMessage(error, 'Unknown error'));
+    }
   };
 
   const handleEditSalary = (employee: any) => {
@@ -145,17 +197,23 @@ export default function Payroll() {
     setIsSaving(true);
     try {
       const existing = salaryStructures.find(s => s.employee_id === selectedEmployee.id);
+      const basicSalary = Number(salaryForm.basicSalary);
+      if (salaryForm.basicSalary.trim() === '' || !Number.isFinite(basicSalary) || basicSalary < 0) {
+        throw new Error('Enter the basic salary');
+      }
       
       const data = {
         employee_id: selectedEmployee.id,
-        basic_salary: parseFloat(salaryForm.basicSalary) || 0,
+        basic_salary: basicSalary,
         created_by: user?.id
       };
 
-      const { error: salaryError } = existing
-        ? await supabase.from('salary_structures').update(data).eq('id', existing.id)
-        : await supabase.from('salary_structures').insert(data);
-      if (salaryError) throw salaryError;
+      if (existing) {
+        await updateRecord('salary_structures', existing.id, data);
+      } else {
+        const { error: salaryError } = await supabase.from('salary_structures').insert(data);
+        if (salaryError) throw salaryError;
+      }
 
       toast.success('Salary structure saved');
       setShowEditSalary(false);
@@ -169,21 +227,26 @@ export default function Payroll() {
   };
 
   const handleOpenAdjustments = async (employee: any) => {
-    setAdjustingEmployee(employee);
-    const monthDate = selectedMonth + '-01';
-    const { data } = await supabase
+    const request = ++adjustmentsRequest.current;
+    const { data, error } = await supabase
       .from('payroll_items')
       .select('*')
       .eq('employee_id', employee.id)
-      .eq('month', monthDate);
+      .eq('month', selectedMonth + '-01');
+    if (request !== adjustmentsRequest.current) return;
+    // Saving replaces the whole month, so the panel must never open on a list that did not load.
+    if (error) {
+      toast.error('The adjustments could not be loaded, so they cannot be edited: ' + error.message);
+      return;
+    }
     
-    const items: PayrollItem[] = (data || []).map(d => ({
+    setAdjustingEmployee(employee);
+    setEmployeeItems((data || []).map(d => ({
       id: d.id,
       category_id: d.category_id,
       amount: d.amount || 0,
       notes: d.notes || ''
-    }));
-    setEmployeeItems(items);
+    })));
     setShowAdjustmentsPanel(true);
   };
 
@@ -217,6 +280,9 @@ export default function Payroll() {
       if (replaceError) throw replaceError;
 
       toast.success('Monthly adjustments saved');
+      if (payrollRecords.some(r => r.employee_id === adjustingEmployee.id && r.month === monthDate)) {
+        toast.info('This month\'s payslip was already generated and keeps its saved figures. To use the new adjustments, delete it and generate it again.');
+      }
       setShowAdjustmentsPanel(false);
       fetchPayrollItems();
     } catch (error: any) {
@@ -229,25 +295,32 @@ export default function Payroll() {
   const handleGeneratePayroll = async () => {
     setIsSaving(true);
     try {
-      const monthDate = new Date(selectedMonth + '-01');
+      const month = selectedMonth + '-01';
       let generated = 0;
-      
-      for (const employee of employees) {
-        const salary = salaryStructures.find(s => s.employee_id === employee.id);
-        if (!salary) continue;
 
-        const existing = payrollRecords.find(
-          p => p.employee_id === employee.id && p.month === monthDate.toISOString().split('T')[0]
-        );
-        if (existing) continue;
+      // Read everything fresh: a payslip must not be made from figures that failed to load or have changed.
+      const [monthItems, salaries, existingRecords, categoriesRes] = await Promise.all([
+        loadItems(month),
+        fetchAllPages<any>((from, to) => supabase.from('salary_structures').select('*').order('id').range(from, to)),
+        fetchAllPages<any>((from, to) => supabase.from('payroll_records').select('employee_id').eq('month', month).order('id').range(from, to)),
+        supabase.from('payroll_categories').select('*'),
+      ]);
+      if (categoriesRes.error) throw categoriesRes.error;
+      const monthCategories = categoriesRes.data || [];
+      const alreadyGenerated = new Set(existingRecords.map(r => r.employee_id));
+      
+      for (const employee of filteredEmployeesList) {
+        const salary = salaries.find(s => s.employee_id === employee.id);
+        if (!salary) continue;
+        if (alreadyGenerated.has(employee.id)) continue;
 
         // Calculate from items
-        const empItems = payrollItems.filter(i => i.employee_id === employee.id);
+        const empItems = monthItems.filter(i => i.employee_id === employee.id);
         let totalAllowances = 0;
         let totalDeductions = 0;
         
         empItems.forEach(item => {
-          const cat = categories.find(c => c.id === item.category_id);
+          const cat = monthCategories.find(c => c.id === item.category_id);
           if (cat?.category_type === 'addition') {
             totalAllowances += (item.amount || 0);
           } else {
@@ -259,7 +332,7 @@ export default function Payroll() {
 
         const { error: insertError } = await supabase.from('payroll_records').insert({
           employee_id: employee.id,
-          month: monthDate.toISOString().split('T')[0],
+          month,
           basic_salary: salary.basic_salary,
           total_allowances: totalAllowances,
           total_deductions: totalDeductions,
@@ -278,11 +351,10 @@ export default function Payroll() {
       } else {
         toast.info('No new payroll to generate');
       }
-      fetchData();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to generate payroll';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to generate payroll'));
     } finally {
+      fetchData();
       setIsSaving(false);
     }
   };
@@ -292,16 +364,18 @@ export default function Payroll() {
     setIsSaving(true);
     try {
       if (deleteTarget.type === 'salary') {
-        const { error } = await supabase.from('salary_structures').delete().eq('id', deleteTarget.id);
-        if (error) throw error;
+        await deleteRecord('salary_structures', deleteTarget.id);
         toast.success('Salary structure deleted');
       } else if (deleteTarget.type === 'payroll') {
-        const { error } = await supabase.from('payroll_records').delete().eq('id', deleteTarget.id);
-        if (error) throw error;
+        await deleteRecord('payroll_records', deleteTarget.id);
         toast.success('Payroll record deleted');
       } else if (deleteTarget.type === 'category') {
-        const { error } = await supabase.from('payroll_categories').delete().eq('id', deleteTarget.id);
-        if (error) throw error;
+        // Deleting a category also deletes its amounts from every month, so a used one is kept.
+        const { count, error: countError } = await supabase
+          .from('payroll_items').select('id', { count: 'exact', head: true }).eq('category_id', deleteTarget.id);
+        if (countError) throw countError;
+        if (count) throw new Error(`"${deleteTarget.name}" is used in ${count} monthly adjustment(s), so it is kept for past payroll. You can rename it instead.`);
+        await deleteRecord('payroll_categories', deleteTarget.id);
         toast.success('Category deleted');
       }
       setDeleteTarget(null);
@@ -321,12 +395,11 @@ export default function Payroll() {
     setIsSaving(true);
     try {
       if (editingCategory) {
-        const { error } = await supabase.from('payroll_categories').update({
+        await updateRecord('payroll_categories', editingCategory.id, {
           name: categoryForm.name,
           category_type: categoryForm.category_type,
           description: categoryForm.description || null
-        }).eq('id', editingCategory.id);
-        if (error) throw error;
+        });
         toast.success('Category updated');
       } else {
         const { error } = await supabase.from('payroll_categories').insert({
@@ -387,9 +460,17 @@ export default function Payroll() {
       })
     : employees;
 
+  const isFiltered = canViewFilters && ((viewMode === 'organization' && !!selectedOrg) || (viewMode === 'branch' && (!!selectedBranch || !!selectedOrg)));
+  const inSelection = (employee: any) => !isFiltered || (!!employee && (
+    viewMode === 'branch' && selectedBranch ? employee.branch_id === selectedBranch : employee.organization_id === selectedOrg));
+  const monthRecords = payrollRecords.filter(p => p.month === selectedMonth + '-01' && inSelection(findEmployee(p.employee_id)));
+
   const configuredEmployeeIds = new Set(salaryStructures.map(s => s.employee_id));
   const unconfiguredEmployees = filteredEmployeesList.filter(e => !configuredEmployeeIds.has(e.id));
   const configuredEmployees = filteredEmployeesList.filter(e => configuredEmployeeIds.has(e.id));
+
+  const generatedIds = new Set(payrollRecords.filter(p => p.month === selectedMonth + '-01').map(p => p.employee_id));
+  const waitingForPayroll = configuredEmployees.filter(e => !generatedIds.has(e.id));
 
   const totalMonthlyPayroll = configuredEmployees.reduce((sum, emp) => {
     const salary = salaryStructures.find(s => s.employee_id === emp.id);
@@ -403,7 +484,7 @@ export default function Payroll() {
       const rows = payrollRecords
         .filter(r => r.month === month)
         .map(r => {
-          const emp = employees.find(e => e.id === r.employee_id);
+          const emp = findEmployee(r.employee_id);
           return {
             Employee: emp ? `${emp.first_name || ''} ${emp.last_name || ''}`.trim() : 'Unknown',
             'Employee ID': emp?.employee_id || '',
@@ -427,14 +508,30 @@ export default function Payroll() {
     }
   };
 
-  const payslipsGenerated = payrollRecords.filter(p => p.month === selectedMonth + '-01').length;
+  const payslipsGenerated = monthRecords.length;
+
+  const loadProblem = (loadError || itemsError) && (
+    <Card className="p-4 border-destructive/40 bg-destructive/5 flex flex-wrap items-center justify-between gap-3" role="alert">
+      <p className="text-sm">
+        {loadError ? 'Payroll could not be loaded' : 'This month\'s adjustments could not be loaded, so the totals below leave them out'}: {loadError || itemsError}
+      </p>
+      <Button size="sm" variant="outline" onClick={() => { fetchData(); fetchPayrollItems(); }}>Try again</Button>
+    </Card>
+  );
+
+  const generateButton = (
+    <Button onClick={handleGeneratePayroll} className="gap-2" disabled={isSaving || !!loadError || waitingForPayroll.length === 0}>
+      {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <DollarSign className="h-4 w-4" />}
+      Generate Payroll ({waitingForPayroll.length})
+    </Button>
+  );
 
   if (user?.role === 'employee') {
     return (
       <div className="p-8">
         <h1 className="text-3xl font-bold text-foreground mb-6">My Payslips</h1>
         
-        {payrollRecords.length === 0 ? (
+        {loadProblem || (loading ? <NizaLoaderInline /> : payrollRecords.length === 0 ? (
           <Card className="p-12 text-center">
             <div className="flex flex-col items-center gap-4">
               <div className="w-16 h-16 rounded-full bg-primary/10 flex items-center justify-center">
@@ -449,8 +546,6 @@ export default function Payroll() {
         ) : (
           <div className="space-y-4">
             {payrollRecords.map(record => {
-              const empForRecord = employees.find(e => e.id === record.employee_id);
-              const items = payrollItems.filter(i => i.employee_id === record.employee_id && i.month === record.month);
               return (
                 <Card key={record.id} className="p-6">
                   <div className="flex items-center justify-between">
@@ -462,7 +557,7 @@ export default function Payroll() {
                       variant="outline" 
                       size="sm" 
                       className="gap-2"
-                      onClick={() => generatePayslipPDF(record, empForRecord, null, categories, items)}
+                      onClick={() => downloadPayslip(record)}
                     >
                       <Download className="h-4 w-4" />
                       Download
@@ -472,7 +567,7 @@ export default function Payroll() {
               );
             })}
           </div>
-        )}
+        ))}
       </div>
     );
   }
@@ -498,9 +593,7 @@ export default function Payroll() {
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              {Array.from({ length: 12 }, (_, i) => {
-                const date = new Date();
-                date.setMonth(date.getMonth() - i);
+              {recentMonths(12).map(date => {
                 const value = format(date, 'yyyy-MM');
                 return (
                   <SelectItem key={value} value={value}>
@@ -512,6 +605,8 @@ export default function Payroll() {
           </Select>
         </div>
       </div>
+
+      {loadProblem}
 
       {canViewFilters && (
         <OrgBranchFilter
@@ -746,7 +841,7 @@ export default function Payroll() {
         </TabsContent>
 
         <TabsContent value="monthly" className="mt-6">
-          {payrollRecords.filter(p => p.month === selectedMonth + '-01').length === 0 ? (
+          {monthRecords.length === 0 ? (
             <Card className="p-12 text-center">
               <div className="flex flex-col items-center gap-4">
                 <div className="w-16 h-16 rounded-full bg-primary/10 flex items-center justify-center">
@@ -754,16 +849,23 @@ export default function Payroll() {
                 </div>
                 <div>
                   <h3 className="text-xl font-semibold text-foreground mb-2">No payroll for {format(new Date(selectedMonth), 'MMMM yyyy')}</h3>
-                  <p className="text-muted-foreground mb-4">Generate payroll for this month</p>
+                  <p className="text-muted-foreground mb-4">
+                    {isFiltered ? 'Generate payroll for the employees in this selection only' : 'Generate payroll for this month'}
+                  </p>
                 </div>
-                <Button onClick={handleGeneratePayroll} className="gap-2" disabled={isSaving}>
-                  {isSaving ? <Loader2 className="h-4 w-4 animate-spin" /> : <DollarSign className="h-4 w-4" />}
-                  Generate Payroll
-                </Button>
+                {generateButton}
               </div>
             </Card>
           ) : (
             <Card>
+              {waitingForPayroll.length > 0 && (
+                <div className="p-4 border-b flex flex-wrap items-center justify-between gap-3">
+                  <p className="text-sm text-muted-foreground">
+                    {waitingForPayroll.length} configured employee(s){isFiltered ? ' in this selection' : ''} have no payslip for this month yet.
+                  </p>
+                  {generateButton}
+                </div>
+              )}
               <Table>
                 <TableHeader>
                   <TableRow>
@@ -776,9 +878,8 @@ export default function Payroll() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {payrollRecords.filter(p => p.month === selectedMonth + '-01').map(record => {
-                    const employee = employees.find(e => e.id === record.employee_id);
-                    const items = payrollItems.filter(i => i.employee_id === record.employee_id && i.month === record.month);
+                  {monthRecords.map(record => {
+                    const employee = findEmployee(record.employee_id);
                     return (
                       <TableRow key={record.id}>
                         <TableCell>
@@ -797,7 +898,7 @@ export default function Payroll() {
                               variant="outline" 
                               size="sm" 
                               className="gap-1"
-                              onClick={() => generatePayslipPDF(record, employee, null, categories, items)}
+                              onClick={() => downloadPayslip(record)}
                             >
                               <Download className="h-4 w-4" />
                               PDF
