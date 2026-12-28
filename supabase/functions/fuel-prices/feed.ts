@@ -69,6 +69,21 @@ export function tokenOf(body: unknown): string | null {
   return typeof token === "string" && token ? token : null;
 }
 
+/** The explanation inside an error reply. The API nests it differently from one error to the next. */
+export function reasonOf(body: unknown): string | null {
+  const found: string[] = [];
+  const look = (v: unknown, depth: number) => {
+    if (!v || typeof v !== "object" || depth > 4) return;
+    for (const [key, value] of Object.entries(v)) {
+      if (typeof value === "string" && /^(message|details|error|error_description)$/.test(key)) {
+        if (value.trim() && !found.includes(value.trim())) found.push(value.trim());
+      } else look(value, depth + 1);
+    }
+  };
+  look(body, 0);
+  return found.length ? found.join("; ").slice(0, 200) : null;
+}
+
 const text = (v: unknown) => String(v ?? "").trim() || null;
 
 const toIso = (v: unknown): string | null => {

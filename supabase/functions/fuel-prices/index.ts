@@ -20,7 +20,7 @@
 // Optional secret:   FUEL_CRON_SECRET (lets a scheduler call "sync" / "refresh" without a user login)
 import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
-import { buildRows, recordsOf, tokenOf, type ApiPrices, type ApiStation } from "./feed.ts";
+import { buildRows, reasonOf, recordsOf, tokenOf, type ApiPrices, type ApiStation } from "./feed.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -95,7 +95,8 @@ function refusal(status: number, body: unknown, what: string): Error {
   if (status === 403 && body === null) {
     return new Error(`Fuel Finder refused the connection. It only answers from the UK, and this ran in ${Deno.env.get("SB_REGION") || "an unknown region"}.`);
   }
-  return new Error(`Fuel Finder could not ${what} (HTTP ${status}).`);
+  const reason = reasonOf(body);
+  return new Error(`Fuel Finder could not ${what} (HTTP ${status}${reason ? `: ${reason}` : ""}).`);
 }
 
 async function getToken(): Promise<string> {
@@ -104,8 +105,8 @@ async function getToken(): Promise<string> {
   }
   const { status, body } = await request(`${API}/oauth/generate_access_token`, {
     method: "POST",
-    headers: { ...BASE_HEADERS, "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ grant_type: "client_credentials", client_id: clientId(), client_secret: clientSecret() }).toString(),
+    headers: { ...BASE_HEADERS, "Content-Type": "application/json" },
+    body: JSON.stringify({ client_id: clientId(), client_secret: clientSecret() }),
   });
   const token = status >= 200 && status < 300 ? tokenOf(body) : null;
   if (!token) throw refusal(status, body, "sign in with the saved keys");

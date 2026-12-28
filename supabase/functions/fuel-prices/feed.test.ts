@@ -1,6 +1,6 @@
 // @ts-expect-error Bun supplies this module when focused tests are run.
 import { describe, expect, test } from 'bun:test';
-import { buildRows, recordsOf, tokenOf, toPence, type ApiStation } from './feed.ts';
+import { buildRows, reasonOf, recordsOf, tokenOf, toPence, type ApiStation } from './feed.ts';
 
 const RUN = '2026-12-28T12:00:00.000Z';
 const AT = '2026-12-28T09:00:00.000Z';
@@ -34,6 +34,12 @@ describe('replies', () => {
     expect(tokenOf({ data: { access_token: 'a' } })).toBe('a');
     expect(tokenOf({ access_token: 'b' })).toBe('b');
     expect(tokenOf({ message: 'no' })).toBeNull();
+  });
+  test('the reason of an error is found wherever it is nested', () => {
+    expect(reasonOf({ success: false, data: { message: 'Missing client_id' }, message: { code: 400, details: 'Error in API call' } }))
+      .toBe('Missing client_id; Error in API call');
+    expect(reasonOf(null)).toBeNull();
+    expect(reasonOf({ success: false })).toBeNull();
   });
 });
 
