@@ -6,10 +6,9 @@ import { Badge } from '@/components/ui/badge';
 import { 
   ArrowLeft, ArrowRight, Check, Upload, FileSignature, 
   FilePen, CheckCircle2, Download, Eye, FileText, AlertCircle, 
-  Printer, ShieldCheck, CheckCircle
+  Printer, ShieldCheck, CheckCircle, Trash2
 } from 'lucide-react';
 import { toast } from 'sonner';
-import { jsPDF } from 'jspdf';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import {
@@ -22,8 +21,13 @@ import {
   getOrCreateEmployeeFolder,
   ensureEmployeeDocuments,
 } from '@/lib/ensureEmployeeDocuments';
-import nizaLogo from '@/assets/niza-group-logo.png';
 import { employeeHasLeft } from '@/lib/employeeLeft';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import { documentIdsForFile, openStoredFile, saveEmployeeDocument } from '@/lib/employeeDocuments';
+import { blankFormData, type OnboardingFormType } from '@/lib/onboardingRules';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { moveToRecycleBin } from '@/lib/recycleBin';
 
 interface PostApprovalOnboardingProps {
   employeeId: string;
@@ -61,79 +65,27 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
   const [downloadingContract, setDownloadingContract] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const [docUploadProgress, setDocUploadProgress] = useState<Record<string, number>>({});
+  // Nothing can be uploaded or activated until the contract and the list of required papers are read
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  // 'contract', or the id of the signed paper being removed
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [isRemoving, setIsRemoving] = useState(false);
+  // Only a Super Admin may delete documents (the database refuses everyone else)
+  const canRemove = user?.role === 'super_admin';
 
   useEffect(() => {
-    fetchEmployee();
-    fetchContractApproval();
-    fetchSignedDocRequirements();
-    fetchFormResponses();
+    loadAll();
   }, [employeeId]);
 
-  const fetchFormResponses = async () => {
-    const { data } = await supabase
-      .from('onboarding_form_responses')
-      .select('form_type, form_data')
-      .eq('employee_id', employeeId);
-
-    if (data) {
-      const map: Record<string, any> = {};
-      data.forEach((r: any) => { map[r.form_type] = r.form_data; });
-      setFormResponses(map);
-    }
-  };
-
-  const getFilledFormForRequirement = (reqName: string): { type: string; data: any } | null => {
+  const getFilledFormForRequirement = (reqName: string): { type: OnboardingFormType; data: any } | null => {
     const n = reqName.toLowerCase();
-    if (n.includes('application')) {
-      const appData = formResponses['application_form'] || {
-        organization_id: employee?.organization_id,
-        branch_id: employee?.branch_id,
-        name: `${employee?.first_name || ''} ${employee?.last_name || ''}`.trim(),
-        position: employee?.job_title || '',
-        phone: employee?.phone || '',
-        email: employee?.email || '',
-        address: employee?.address || '',
-        start_date: employee?.join_date || '',
-        declaration_agreed: true,
-      };
-      return { type: 'application_form', data: appData };
-    }
-    if (n.includes('starter') || n.includes('checklist')) {
-      const appData = formResponses['application_form'] || {};
-      const starterData = formResponses['starter_checklist'] || {
-        first_names: employee?.first_name || appData.name?.split(' ')?.[0] || '',
-        last_name: employee?.last_name || appData.name?.split(' ')?.slice(1)?.join(' ') || '',
-        gender: '',
-        date_of_birth: employee?.date_of_birth || '',
-        address: employee?.address || appData.address || '',
-        postcode: appData.postcode || '',
-        country: 'United Kingdom',
-        national_insurance: employee?.national_insurance_number || '',
-        employment_start_date: employee?.join_date || appData.start_date || '',
-        statement: 'A',
-        has_student_loan: false,
-        repaying_direct: false,
-        declaration_agreed: true,
-      };
-      return { type: 'starter_checklist', data: starterData };
-    }
-    if (n.includes('bank')) {
-      const appData = formResponses['application_form'] || {};
-      const bankData = formResponses['bank_details'] || {
-        your_name: `${employee?.first_name || ''} ${employee?.last_name || ''}`.trim() || appData.name || '',
-        telephone_number: employee?.phone || appData.phone || '',
-        bank_name: '',
-        bank_address: '',
-        bank_telephone: '',
-        sort_code: '',
-        account_number: '',
-        building_society_roll: '',
-        account_holder_name: `${employee?.first_name || ''} ${employee?.last_name || ''}`.trim() || appData.name || '',
-        declaration_agreed: true,
-      };
-      return { type: 'bank_details', data: bankData };
-    }
-    return null;
+    const type: OnboardingFormType | null = n.includes('application') ? 'application_form'
+      : n.includes('starter') || n.includes('checklist') ? 'starter_checklist'
+      : n.includes('bank') ? 'bank_details'
+      : null;
+    if (!type) return null;
+    // A form nobody filled in prints with its questions and declaration blank, to be completed by hand
+    return { type, data: formResponses[type] || blankFormData(type, employee, formResponses['application_form']) };
   };
 
   const handleDownloadFilledForm = async (req: SignedDocRequirement) => {
@@ -164,56 +116,43 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
     }
   };
 
-  const fetchEmployee = async () => {
-    const { data } = await supabase
-      .from('employees')
-      .select('*, organizations(name), branches(name)')
-      .eq('id', employeeId)
-      .single();
-    
-    if (data) {
-      setEmployee(data);
-      ensureEmployeeDocuments(employeeId, null, user?.id).catch(console.error);
-    }
-  };
+  const signedDocTitle = (name?: string) =>
+    !name ? 'Physical Signed Document' : name.toLowerCase().includes('signed') ? name : `${name} (Signed Document)`;
 
-  const fetchContractApproval = async () => {
-    const { data } = await supabase
-      .from('contract_approvals')
-      .select('*')
-      .eq('employee_id', employeeId)
-      .eq('status', 'approved')
-      .maybeSingle();
-    
-    if (data) {
-      setContractApproval(data);
-      if (data.signed_contract_path) {
-        setExistingSignedContract({
-          path: data.signed_contract_path,
-          name: data.signed_contract_path.split('/').pop() || 'Signed Contract'
-        });
-      }
-    }
-  };
+  const loadAll = async () => {
+    setLoadState('loading');
+    try {
+      const [employeeRes, contractRes, formsRes, requirementsRes, uploadsRes, documentsRes] = await Promise.all([
+        supabase.from('employees').select('*, organizations(name), branches(name)').eq('id', employeeId).maybeSingle(),
+        supabase.from('contract_approvals').select('*').eq('employee_id', employeeId).eq('status', 'approved')
+          .order('approved_at', { ascending: false }).limit(1),
+        supabase.from('onboarding_form_responses').select('form_type, form_data').eq('employee_id', employeeId),
+        supabase.from('signed_document_requirements').select('*').eq('enabled', true).order('doc_order'),
+        supabase.from('signed_document_uploads').select('requirement_id, file_name, file_path').eq('employee_id', employeeId),
+        supabase.from('documents').select('title, file_name, file_path').eq('employee_id', employeeId)
+          .is('replaced_by_id', null).order('created_at', { ascending: false }),
+      ]);
+      const failed = [employeeRes, contractRes, formsRes, requirementsRes, uploadsRes, documentsRes].find(r => r.error);
+      if (failed) throw failed.error;
 
-  const fetchSignedDocRequirements = async () => {
-    const { data } = await supabase
-      .from('signed_document_requirements')
-      .select('*')
-      .eq('enabled', true)
-      .order('doc_order');
-    
-    if (data && data.length > 0) {
-      setSignedDocRequirements(data);
-      setHasSignedDocs(true);
+      setEmployee(employeeRes.data);
+      if (employeeRes.data) ensureEmployeeDocuments(employeeId, null, user?.id).catch(console.error);
+      setFormResponses(Object.fromEntries((formsRes.data || []).map((r: any) => [r.form_type, r.form_data])));
 
-      const { data: existingUploads } = await supabase
-        .from('signed_document_uploads')
-        .select('requirement_id, file_name, file_path')
-        .eq('employee_id', employeeId);
+      const contract = contractRes.data?.[0] || null;
+      setContractApproval(contract);
+      setExistingSignedContract(contract?.signed_contract_path
+        ? { path: contract.signed_contract_path, name: contract.signed_contract_path.split('/').pop() || 'Signed Contract' }
+        : null);
 
-      const uploads: SignedDocUpload[] = data.map(req => {
-        const existing = existingUploads?.find(u => u.requirement_id === req.id);
+      const requirements = requirementsRes.data || [];
+      setSignedDocRequirements(requirements);
+      setHasSignedDocs(requirements.length > 0);
+      setSignedDocUploads(requirements.map(req => {
+        // The current paper in Documents comes first: store accounts cannot write the upload list, so
+        // that list may be missing it or still point at a file that has been replaced
+        const existing = documentsRes.data?.find(d => d.title === signedDocTitle(req.name))
+          || uploadsRes.data?.find(u => u.requirement_id === req.id);
         return {
           requirement_id: req.id,
           file: null,
@@ -221,8 +160,11 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
           file_name: existing?.file_name,
           file_path: existing?.file_path,
         };
-      });
-      setSignedDocUploads(uploads);
+      }));
+      setLoadState('ready');
+    } catch (error) {
+      console.error('Could not load the final onboarding steps:', error);
+      setLoadState('failed');
     }
   };
 
@@ -259,24 +201,20 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
   const handleOpenFileUrl = async (filePath?: string) => {
     if (!filePath) return;
     try {
-      const { data, error } = await supabase.storage
-        .from('documents')
-        .createSignedUrl(filePath, 3600);
-      if (error) throw error;
-      if (data?.signedUrl) window.open(data.signedUrl, '_blank');
-    } catch (e: any) {
-      toast.error('Failed to open file: ' + e.message);
+      await openStoredFile(filePath);
+    } catch (error) {
+      toast.error('Failed to open file: ' + changeErrorMessage(error, 'File not found'));
     }
   };
 
-  const handleUploadSignedContract = async () => {
-    if (!signedContractFile && !existingSignedContract) {
-      toast.error('Please select the signed contract file to upload');
-      return;
-    }
+  const warnOldKept = () =>
+    toast.warning('The new file is saved, but the old one could not be marked as replaced in Documents.');
 
-    if (!signedContractFile && existingSignedContract) {
-      setCurrentStep(prev => prev + 1);
+  const handleUploadSignedContract = async () => {
+    if (!contractApproval) return;
+    if (!signedContractFile) {
+      if (existingSignedContract) setCurrentStep(prev => prev + 1);
+      else toast.error('Please select the signed contract file to upload');
       return;
     }
 
@@ -287,59 +225,43 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
     }, 120);
 
     try {
-      const fileName = `signed_contract_${employeeId}_${Date.now()}.${signedContractFile!.name.split('.').pop()}`;
-      const filePath = `employees/${employeeId}/contracts/${fileName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from('documents')
-        .upload(filePath, signedContractFile!);
-
-      if (uploadError) throw uploadError;
-
-      await supabase
-        .from('contract_approvals')
-        .update({
-          signed_contract_path: filePath,
-          signed_contract_uploaded_at: new Date().toISOString(),
-          signed_contract_uploaded_by: user?.id
-        })
-        .eq('id', contractApproval.id);
-
-      const empFolderId = await getOrCreateEmployeeFolder(employeeId, employee, user?.id);
-
-      await supabase.from('documents').insert({
+      const replacesIds = await documentIdsForFile(employeeId, existingSignedContract?.path);
+      const folderId = await getOrCreateEmployeeFolder(employeeId, employee, user?.id);
+      const { document, replaceFailed } = await saveEmployeeDocument({
+        employeeId,
+        folderId,
         title: 'Signed Employment Contract',
-        file_name: signedContractFile!.name,
-        file_path: filePath,
-        file_type: signedContractFile!.type,
-        file_size: signedContractFile!.size,
-        employee_id: employeeId,
-        folder_id: empFolderId,
-        uploaded_by: user?.id,
+        file: signedContractFile,
+        path: `employees/${employeeId}/contracts/signed_contract_${employeeId}_${Date.now()}`,
+        userId: user?.id,
+        replacesIds,
       });
-
-      await supabase
-        .from('employee_onboarding')
-        .update({
-          contract_signed: true,
-          current_step: 5
-        })
-        .eq('employee_id', employeeId);
-
-      clearInterval(interval);
-      setUploadProgress(100);
-      setExistingSignedContract({ path: filePath, name: signedContractFile!.name });
+      const signed = {
+        signed_contract_path: document.file_path,
+        signed_contract_uploaded_at: new Date().toISOString(),
+        signed_contract_uploaded_by: user?.id,
+      };
+      await updateRecord('contract_approvals', contractApproval.id, signed);
+      setContractApproval((prev: any) => ({ ...prev, ...signed }));
+      setExistingSignedContract({ path: document.file_path, name: signedContractFile.name });
       setSignedContractFile(null);
+
+      const { error: stepError } = await supabase
+        .from('employee_onboarding')
+        .update({ contract_signed: true })
+        .eq('employee_id', employeeId);
+      if (stepError) console.error('Could not record the onboarding step:', stepError);
+
+      setUploadProgress(100);
       toast.success('Signed contract uploaded successfully');
+      if (replaceFailed) warnOldKept();
       setTimeout(() => {
         setUploadProgress(0);
-        setCurrentStep(prev => prev + 1);
+        setCurrentStep(prev => (prev === 0 ? 1 : prev));
       }, 400);
     } catch (error: unknown) {
-      clearInterval(interval);
       setUploadProgress(0);
-      const message = error instanceof Error ? error.message : 'Failed to upload signed contract';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to upload signed contract'));
     } finally {
       clearInterval(interval);
       setLoading(false);
@@ -348,11 +270,13 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
 
   const handleSignedDocFileChange = async (requirementId: string, file: File | null) => {
     if (!file) return;
-
-    // Set initial file in state
-    setSignedDocUploads(prev => prev.map(u => 
-      u.requirement_id === requirementId ? { ...u, file, file_name: file.name, uploaded: false } : u
-    ));
+    const previous = signedDocUploads.find(u => u.requirement_id === requirementId);
+    const req = signedDocRequirements.find(r => r.id === requirementId);
+    const clearProgress = () => setDocUploadProgress(prev => {
+      const next = { ...prev };
+      delete next[requirementId];
+      return next;
+    });
 
     // Start progress animation
     setDocUploadProgress(prev => ({ ...prev, [requirementId]: 15 }));
@@ -365,105 +289,100 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
     }, 100);
 
     try {
-      const fileName = `signed_doc_${employeeId}_${requirementId}_${Date.now()}.${file.name.split('.').pop()}`;
-      const filePath = `employees/${employeeId}/signed-documents/${fileName}`;
+      const replacesIds = await documentIdsForFile(employeeId, previous?.file_path);
+      const folderId = await getOrCreateEmployeeFolder(employeeId, employee, user?.id);
+      const { document, replaceFailed } = await saveEmployeeDocument({
+        employeeId,
+        folderId,
+        title: signedDocTitle(req?.name),
+        file,
+        path: `employees/${employeeId}/signed-documents/signed_doc_${employeeId}_${requirementId}_${Date.now()}`,
+        userId: user?.id,
+        replacesIds,
+      });
 
-      const { error: uploadError } = await supabase.storage
-        .from('documents')
-        .upload(filePath, file);
-
-      if (uploadError) throw uploadError;
-
-      await supabase
+      const { error: listError } = await supabase
         .from('signed_document_uploads')
         .upsert({
           employee_id: employeeId,
           requirement_id: requirementId,
           file_name: file.name,
-          file_path: filePath,
+          file_path: document.file_path,
           file_type: file.type,
           file_size: file.size,
           uploaded_by: user?.id,
         }, { onConflict: 'employee_id,requirement_id' });
+      // Not a failure: the paper itself is filed and is found from Documents (store accounts may never
+      // write this list, and trying again would only file the same paper twice)
+      if (listError) console.warn('Could not update the signed document list:', listError);
 
-      const empFolderId = await getOrCreateEmployeeFolder(employeeId, employee, user?.id);
-      const req = signedDocRequirements.find(r => r.id === requirementId);
-      const docTitle = req?.name 
-        ? (req.name.toLowerCase().includes('signed') ? req.name : `${req.name} (Signed Document)`)
-        : 'Physical Signed Document';
-
-      await supabase.from('documents').insert({
-        title: docTitle,
-        file_name: file.name,
-        file_path: filePath,
-        file_type: file.type,
-        file_size: file.size,
-        employee_id: employeeId,
-        folder_id: empFolderId,
-        uploaded_by: user?.id,
-      });
-
-      clearInterval(interval);
-      setDocUploadProgress(prev => ({ ...prev, [requirementId]: 100 }));
-      
       setSignedDocUploads(prev => prev.map(u => 
         u.requirement_id === requirementId 
-          ? { ...u, file: null, uploaded: true, file_name: file.name, file_path: filePath } 
+          ? { ...u, file: null, uploaded: true, file_name: file.name, file_path: document.file_path } 
           : u
       ));
-
+      setDocUploadProgress(prev => ({ ...prev, [requirementId]: 100 }));
       toast.success(`${req?.name || 'Document'} uploaded successfully`);
-      setTimeout(() => {
-        setDocUploadProgress(prev => {
-          const next = { ...prev };
-          delete next[requirementId];
-          return next;
-        });
-      }, 1200);
+      if (replaceFailed) warnOldKept();
+      setTimeout(clearProgress, 1200);
     } catch (error: unknown) {
+      // What was there before is still there
+      clearProgress();
+      toast.error(`${req?.name || 'Document'} was not uploaded. ${changeErrorMessage(error, 'Please try again.')}`);
+    } finally {
       clearInterval(interval);
-      setDocUploadProgress(prev => {
-        const next = { ...prev };
-        delete next[requirementId];
-        return next;
-      });
-      const message = error instanceof Error ? error.message : 'Failed to upload document';
-      toast.error(message);
     }
   };
 
-  const handleUploadSignedDocs = async () => {
-    const mandatoryDocs = signedDocRequirements.filter(r => r.is_mandatory);
-    const missingMandatory = mandatoryDocs.filter(req => {
-      const upload = signedDocUploads.find(u => u.requirement_id === req.id);
-      return !upload?.uploaded && !upload?.file;
-    });
-
-    if (missingMandatory.length > 0) {
-      toast.error(`Please upload all mandatory documents: ${missingMandatory.map(d => d.name).join(', ')}`);
+  const handleUploadSignedDocs = () => {
+    const missing = missingSignedDocs();
+    if (missing.length > 0) {
+      toast.error(`Please upload all mandatory documents: ${missing.map(d => d.name).join(', ')}`);
       return;
     }
+    setCurrentStep(prev => prev + 1);
+  };
 
-    setLoading(true);
+  const handleRemove = async () => {
+    if (!removing) return;
+    setIsRemoving(true);
     try {
-      const pendingUploads = signedDocUploads.filter(u => u.file && !u.uploaded);
-      for (const doc of pendingUploads) {
-        if (doc.file) {
-          await handleSignedDocFileChange(doc.requirement_id, doc.file);
-        }
+      const isContract = removing === 'contract';
+      const path = isContract ? existingSignedContract?.path : signedDocUploads.find(u => u.requirement_id === removing)?.file_path;
+      for (const id of await documentIdsForFile(employeeId, path)) {
+        await moveToRecycleBin({ id }, user?.name || user?.email || undefined);
       }
-
-      toast.success('Physical signed documents confirmed');
-      setCurrentStep(prev => prev + 1);
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to save signed documents';
-      toast.error(message);
+      if (isContract) {
+        const cleared = { signed_contract_path: null, signed_contract_uploaded_at: null, signed_contract_uploaded_by: null };
+        await updateRecord('contract_approvals', contractApproval.id, cleared);
+        await supabase.from('employee_onboarding').update({ contract_signed: false }).eq('employee_id', employeeId);
+        setContractApproval((prev: any) => ({ ...prev, ...cleared }));
+        setExistingSignedContract(null);
+      } else {
+        const { error } = await supabase
+          .from('signed_document_uploads')
+          .delete()
+          .eq('employee_id', employeeId)
+          .eq('requirement_id', removing);
+        if (error) throw error;
+        setSignedDocUploads(prev => prev.map(u => u.requirement_id === removing
+          ? { requirement_id: u.requirement_id, file: null, uploaded: false }
+          : u));
+      }
+      toast.success('File removed. It can be restored from the Recycle Bin for 90 days.');
+      setRemoving(null);
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Could not remove this file'));
     } finally {
-      setLoading(false);
+      setIsRemoving(false);
     }
   };
 
   const handleComplete = async () => {
+    if (!contractApproval || !existingSignedContract || missingSignedDocs().length > 0) {
+      toast.error('Upload the signed contract and every required document first');
+      return;
+    }
     setLoading(true);
     try {
       // Someone who has left must not be made active again by finishing these steps.
@@ -474,29 +393,28 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
         .maybeSingle();
       if (readError) throw readError;
       const hasLeft = employeeHasLeft(current);
+      // Already working (or on leave): only their papers were being updated
+      const alreadyStarted = current?.status === 'active' || current?.status === 'on_leave';
 
-      if (!hasLeft) {
-        const { error: activateError } = await supabase
-          .from('employees')
-          .update({ status: 'active' })
-          .eq('id', employeeId);
-        if (activateError) throw activateError;
-      }
+      if (!hasLeft && !alreadyStarted) await updateRecord('employees', employeeId, { status: 'active' });
 
-      await supabase
+      const { error: completedError } = await supabase
         .from('employee_onboarding')
         .update({ completed_at: new Date().toISOString() })
-        .eq('employee_id', employeeId);
+        .eq('employee_id', employeeId)
+        .is('completed_at', null);
+      if (completedError) console.error('Could not record the completion date:', completedError);
 
       await ensureEmployeeDocuments(employeeId, null, user?.id);
 
       toast.success(hasLeft
         ? 'Documents saved. This person has left, so their status was not changed.'
-        : 'Onboarding process completed. Employee profile is now active.');
+        : alreadyStarted
+          ? 'Signed documents are up to date.'
+          : 'Onboarding process completed. Employee profile is now active.');
       onBack();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to complete onboarding';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to complete onboarding'));
     } finally {
       setLoading(false);
     }
@@ -526,13 +444,32 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
   const progress = ((currentStep + 1) / steps.length) * 100;
   const currentStepId = steps[currentStep]?.id;
 
-  const canProceedSignedDocs = () => {
-    const mandatoryDocs = signedDocRequirements.filter(r => r.is_mandatory);
-    return mandatoryDocs.every(req => {
-      const upload = signedDocUploads.find(u => u.requirement_id === req.id);
-      return upload?.file || upload?.uploaded;
-    });
-  };
+  const missingSignedDocs = () => signedDocRequirements.filter(req =>
+    req.is_mandatory && !signedDocUploads.find(u => u.requirement_id === req.id)?.uploaded);
+  const isUploadingDoc = Object.values(docUploadProgress).some(value => value < 100);
+  const hasLeft = employeeHasLeft(employee);
+  const alreadyStarted = employee?.status === 'active' || employee?.status === 'on_leave';
+
+  if (loadState !== 'ready') {
+    return <FormLoadNotice name="onboarding steps" failed={loadState === 'failed'} onRetry={loadAll} onBack={onBack} />;
+  }
+
+  if (!employee || !contractApproval) {
+    return (
+      <Card className="p-12 text-center space-y-4">
+        <AlertCircle className="h-8 w-8 mx-auto text-amber-600" />
+        <div>
+          <p className="font-semibold">{employee ? 'No approved contract yet' : 'This person was not found'}</p>
+          <p className="text-sm text-muted-foreground mt-1">
+            {employee
+              ? `${employee.first_name} ${employee.last_name} can be activated once the Super Admin has approved their contract.`
+              : 'They may have been deleted, or your account cannot open them.'}
+          </p>
+        </div>
+        <Button variant="outline" size="sm" onClick={onBack}><ArrowLeft className="h-4 w-4 mr-1.5" />Go back</Button>
+      </Card>
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -660,6 +597,12 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                     <Eye className="h-3.5 w-3.5" />
                     View
                   </Button>
+                  {canRemove && (
+                    <Button variant="ghost" size="sm" className="h-8 text-xs gap-1.5 text-destructive hover:bg-destructive/10" onClick={() => setRemoving('contract')}>
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Remove
+                    </Button>
+                  )}
                   <label htmlFor="signed-contract" className="cursor-pointer">
                     <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5" asChild>
                       <span>
@@ -672,18 +615,21 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
               </div>
             )}
 
+            {/* Always on the page, so "Replace File" works too */}
+            <input
+              type="file"
+              id="signed-contract"
+              accept="application/pdf,image/*"
+              disabled={loading}
+              className="hidden"
+              onClick={(e) => { e.currentTarget.value = ''; }}
+              onChange={(e) => { if (e.target.files?.[0]) setSignedContractFile(e.target.files[0]); }}
+            />
+
             {/* File Upload Box */}
             {(!existingSignedContract || signedContractFile) && (
               <div className="max-w-xl mx-auto py-4 space-y-3">
                 <div className="border-2 border-dashed rounded-2xl p-8 text-center hover:bg-slate-50/50 dark:hover:bg-slate-900/30 transition-colors">
-                  <input
-                    type="file"
-                    id="signed-contract"
-                    accept="application/pdf,image/*"
-                    disabled={loading}
-                    className="hidden"
-                    onChange={(e) => setSignedContractFile(e.target.files?.[0] || null)}
-                  />
                   <label htmlFor="signed-contract" className="cursor-pointer space-y-3 block">
                     <div className="w-12 h-12 rounded-2xl bg-primary/10 text-primary flex items-center justify-center mx-auto">
                       <Upload className="h-6 w-6" />
@@ -703,6 +649,14 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                     )}
                   </label>
                 </div>
+
+                {signedContractFile && !loading && (
+                  <div className="text-center">
+                    <Button variant="ghost" size="sm" className="h-8 text-xs" onClick={() => setSignedContractFile(null)}>
+                      {existingSignedContract ? 'Keep the current file' : 'Clear selection'}
+                    </Button>
+                  </div>
+                )}
 
                 {signedContractFile && uploadProgress > 0 && (
                   <div className="p-3 bg-muted/40 rounded-xl border space-y-2">
@@ -732,10 +686,9 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
               {signedDocRequirements.map((req) => {
                 const upload = signedDocUploads.find(u => u.requirement_id === req.id);
                 const isUploaded = upload?.uploaded;
-                const hasFile = upload?.file;
 
                 return (
-                  <Card key={req.id} className={`p-4 border ${isUploaded || hasFile ? 'border-emerald-200 bg-emerald-50/20 dark:border-emerald-900/40 dark:bg-emerald-950/10' : ''}`}>
+                  <Card key={req.id} className={`p-4 border ${isUploaded ? 'border-emerald-200 bg-emerald-50/20 dark:border-emerald-900/40 dark:bg-emerald-950/10' : ''}`}>
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                       <div className="space-y-1 min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
@@ -747,11 +700,6 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                             <Badge className="text-[10px] px-1.5 py-0 h-4 bg-emerald-600 text-white">
                               <Check className="h-2.5 w-2.5 mr-1" />
                               Uploaded
-                            </Badge>
-                          )}
-                          {hasFile && (
-                            <Badge variant="secondary" className="text-[10px] px-1.5 py-0 h-4">
-                              Ready to Save
                             </Badge>
                           )}
                         </div>
@@ -775,6 +723,17 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                             View
                           </Button>
                         )}
+                        {isUploaded && canRemove && (
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-8 text-xs gap-1.5 text-destructive hover:bg-destructive/10"
+                            onClick={() => setRemoving(req.id)}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Remove
+                          </Button>
+                        )}
                         {getFilledFormForRequirement(req.name) && (
                           <Button
                             variant="outline"
@@ -793,11 +752,12 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                           accept="application/pdf,image/*"
                           className="hidden"
                           disabled={docUploadProgress[req.id] !== undefined && docUploadProgress[req.id] > 0 && docUploadProgress[req.id] < 100}
+                          onClick={(e) => { e.currentTarget.value = ''; }}
                           onChange={(e) => handleSignedDocFileChange(req.id, e.target.files?.[0] || null)}
                         />
                         <label htmlFor={`signed-doc-${req.id}`}>
                           <Button 
-                            variant={isUploaded || hasFile ? "outline" : "default"} 
+                            variant={isUploaded ? "outline" : "default"} 
                             size="sm" 
                             className="h-8 text-xs gap-1.5 cursor-pointer" 
                             disabled={docUploadProgress[req.id] !== undefined && docUploadProgress[req.id] > 0 && docUploadProgress[req.id] < 100}
@@ -805,7 +765,7 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                           >
                             <span>
                               <Upload className="h-3.5 w-3.5" />
-                              {isUploaded ? 'Replace' : hasFile ? 'Change' : 'Upload Signed'}
+                              {isUploaded ? 'Replace' : 'Upload Signed'}
                             </span>
                           </Button>
                         </label>
@@ -818,7 +778,7 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
                         <div className="flex items-center justify-between text-xs">
                           <span className="font-medium text-primary flex items-center gap-1.5">
                             <Upload className="h-3 w-3 animate-pulse" />
-                            Uploading scanned copy ({upload?.file_name || upload?.file?.name || req.name})...
+                            Uploading scanned copy ({req.name})...
                           </span>
                           <span className="font-bold text-primary">{docUploadProgress[req.id]}%</span>
                         </div>
@@ -839,16 +799,21 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
               <Check className="h-8 w-8" />
             </div>
             <div>
-              <h3 className="text-xl font-bold tracking-tight">Ready to Activate Employee</h3>
+              <h3 className="text-xl font-bold tracking-tight">{hasLeft ? 'Documents Complete' : alreadyStarted ? 'Signed Documents Up To Date' : 'Ready to Activate Employee'}</h3>
               <p className="text-xs text-muted-foreground mt-2 leading-relaxed">
-                All verification documents, approved contract signatures, and physical signed forms have been validated for{' '}
+                The contract is approved, and the signed contract and every required signed form are uploaded for{' '}
                 <span className="font-semibold text-foreground">{employee?.first_name} {employee?.last_name}</span>.
+                {hasLeft && ' This person has left, so they will not be made active.'}
               </p>
             </div>
-            <div className="pt-2">
+            <div className="pt-2 flex justify-center gap-2 flex-wrap">
+              <Button variant="outline" size="lg" onClick={handlePrevious} disabled={loading} className="gap-2 text-xs h-10">
+                <ArrowLeft className="h-3.5 w-3.5" />
+                Previous Stage
+              </Button>
               <Button onClick={handleComplete} size="lg" className="gap-2 text-xs h-10 px-6 font-semibold" disabled={loading}>
                 <Check className="h-4 w-4" />
-                {loading ? 'Activating Profile...' : 'Complete Onboarding & Activate'}
+                {loading ? 'Saving...' : hasLeft || alreadyStarted ? 'Finish' : 'Complete Onboarding & Activate'}
               </Button>
             </div>
           </div>
@@ -870,9 +835,9 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
             <Button 
               onClick={handleNext} 
               disabled={
-                loading || 
+                loading || isUploadingDoc ||
                 (currentStepId === 'upload' && !signedContractFile && !existingSignedContract) ||
-                (currentStepId === 'signed-docs' && !canProceedSignedDocs())
+                (currentStepId === 'signed-docs' && missingSignedDocs().length > 0)
               } 
               className="gap-2 text-xs h-9 px-5"
             >
@@ -882,6 +847,24 @@ export default function PostApprovalOnboarding({ employeeId, onBack }: PostAppro
           </div>
         )}
       </Card>
+
+      <AlertDialog open={!!removing} onOpenChange={(open) => !open && !isRemoving && setRemoving(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Remove this signed file?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {removing === 'contract' ? 'The signed contract' : signedDocRequirements.find(r => r.id === removing)?.name || 'This file'} will
+              have to be uploaded again. The removed file can be restored from the Recycle Bin for 90 days.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isRemoving}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={isRemoving} onClick={(e) => { e.preventDefault(); handleRemove(); }} className="bg-destructive text-destructive-foreground">
+              {isRemoving ? 'Removing...' : 'Remove'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

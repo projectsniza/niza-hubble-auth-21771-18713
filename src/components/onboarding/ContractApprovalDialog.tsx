@@ -17,6 +17,8 @@ import { Building, User, FileText, CheckCircle, CheckCircle2, FileCheck, Check, 
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
 import { supabase } from '@/integrations/supabase/client';
 import { moveToRecycleBin } from '@/lib/recycleBin';
+import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { openStoredFile, saveEmployeeDocument } from '@/lib/employeeDocuments';
 import { useAuth } from '@/contexts/AuthContext';
 import { useOrganizations, useBranches } from '@/hooks/useOrganizations';
 import { toast } from 'sonner';
@@ -82,6 +84,17 @@ export default function ContractApprovalDialog({
     setEmpEdits({});
     setBaseOverride(null);
     setIsEditing(false);
+    // A signature, reason or file meant for one person must never carry over to the next. They are
+    // kept when saving fails, because the same contract then stays open.
+    setActiveTab('details');
+    setTypedSignature('');
+    setSignatureDate('');
+    setUploadedSignature('');
+    setRejectReason('');
+    setRtwFile(null);
+    setRtwExpiry('');
+    setJustUploadedRtw(false);
+    setShowReplaceRtw(false);
   }, [approval?.id]);
 
   if (!approval) return null;
@@ -223,14 +236,11 @@ export default function ContractApprovalDialog({
 
 
   const handleDownloadContract = async () => {
-    if (approval.contract_file_path) {
-      const { data } = await supabase.storage
-        .from('documents')
-        .createSignedUrl(approval.contract_file_path, 3600);
-      
-      if (data?.signedUrl) {
-        window.open(data.signedUrl, '_blank');
-      }
+    if (!approval.contract_file_path) return;
+    try {
+      await openStoredFile(approval.contract_file_path);
+    } catch (error: any) {
+      toast.error('Could not open the contract file: ' + (error?.message || 'File not found'));
     }
   };
 
@@ -341,47 +351,22 @@ export default function ContractApprovalDialog({
     }, 120);
 
     try {
-      // Get or create employee folder
-      let folderId: string | null = null;
-      const { data: existingFolder } = await supabase
-        .from('folders')
-        .select('id')
-        .eq('employee_id', employee.id)
-        .limit(1)
-        .maybeSingle();
-
-      if (existingFolder) {
-        folderId = existingFolder.id;
-      }
-
-      // Upload RTW document
-      const fileExt = rtwFile.name.split('.').pop() || 'pdf';
-      const fileName = `Right_to_Work_${employee.id}_${Date.now()}.${fileExt}`;
-      const filePath = `employees/${employee.id}/documents/${fileName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from('documents')
-        .upload(filePath, rtwFile);
-
-      if (uploadError) throw uploadError;
-
-      // Save document record
       const previousVerified = showReplaceRtw ? currentVerifiedShareCode() : null;
-      const { data: insertedDoc, error: insertError } = await supabase.from('documents').insert({
+      const { document: insertedDoc } = await saveEmployeeDocument({
+        employeeId: employee.id,
+        folderId: await getOrCreateEmployeeFolder(employee.id, undefined, user?.id),
         title: 'Right to Work (Verified)',
-        file_name: rtwFile.name,
-        file_path: filePath,
-        file_type: rtwFile.type,
-        file_size: rtwFile.size,
-        employee_id: employee.id,
-        folder_id: folderId,
-        expiry_date: rtwExpiry || null,
-        uploaded_by: user?.id,
-        verified_at: new Date().toISOString(),
-        verified_by_name: user?.name || 'Super Admin',
-        verified_by_role: user?.role || 'super_admin'
-      }).select('*').single();
-      if (insertError) throw insertError;
+        file: rtwFile,
+        path: `employees/${employee.id}/documents/Right_to_Work_${employee.id}_${Date.now()}`,
+        userId: user?.id,
+        extra: {
+          expiry_date: rtwExpiry || null,
+          verified_at: new Date().toISOString(),
+          verified_by_name: user?.name || 'Super Admin',
+          verified_by_role: user?.role || 'super_admin',
+        },
+      });
+      const filePath = insertedDoc.file_path;
 
       // A replacement moves the earlier verified share code document(s) to the recycle bin (restorable)
       // and takes them off this list.
@@ -480,9 +465,6 @@ export default function ContractApprovalDialog({
     setIsSubmitting(true);
     await onApprove(finalSignature, signatureType, signatureDate, employerName.trim());
     setIsSubmitting(false);
-    setTypedSignature('');
-    setSignatureDate('');
-    setUploadedSignature('');
   };
 
   const handleReject = async () => {
@@ -493,7 +475,6 @@ export default function ContractApprovalDialog({
     setIsSubmitting(true);
     await onReject(rejectReason);
     setIsSubmitting(false);
-    setRejectReason('');
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {

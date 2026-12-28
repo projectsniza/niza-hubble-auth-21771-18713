@@ -101,18 +101,8 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
   const { branches } = useBranches();
   
   const activeSearch = localSearch.trim();
-  const [debouncedSearch, setDebouncedSearch] = useState(activeSearch);
-
-  // Debounce server-side search to prevent rapid refetches during typing
-  useEffect(() => {
-    const handler = setTimeout(() => {
-      setDebouncedSearch(activeSearch);
-    }, 350);
-    return () => clearTimeout(handler);
-  }, [activeSearch]);
-
   const employeeFilters = useMemo(() => {
-    const filters: any = { searchQuery: debouncedSearch };
+    const filters: any = {};
     const scopedBranchIds = user?.branchIds?.length ? user.branchIds : [];
     
     if (user?.role === 'manager') {
@@ -134,14 +124,16 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
       delete filters.branchIds;
       filters.branchId = branchFilter;
     }
-    if (statusFilter !== 'all') {
+    if (statusFilter === 'inactive') {
+      filters.statuses = ['inactive', 'terminated'];
+    } else if (statusFilter !== 'all') {
       filters.status = statusFilter;
     }
     
     return filters;
-  }, [user, organizationFilter, branchFilter, statusFilter, debouncedSearch]);
+  }, [user, organizationFilter, branchFilter, statusFilter]);
 
-  const { employees: rawEmployees, isLoading, deleteEmployee, fetchEmployees } = useEmployees(employeeFilters);
+  const { employees: rawEmployees, isLoading, error: loadError, deleteEmployee, fetchEmployees } = useEmployees(employeeFilters);
 
   // Instant 0ms client-side multi-field search & sort: active employees first, deactivated at bottom
   const employees = useMemo(() => {
@@ -194,8 +186,8 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
 
   const handleDeleteEmployee = async () => {
     if (deleteEmployeeId) {
-      await deleteEmployee(deleteEmployeeId);
-      setDeleteEmployeeId(null);
+      const { error } = await deleteEmployee(deleteEmployeeId);
+      if (!error) setDeleteEmployeeId(null);
     }
   };
 
@@ -426,6 +418,13 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
 
 
 
+      {loadError && (
+        <Card className="p-4 flex flex-wrap items-center justify-between gap-3 border-destructive/40" role="alert">
+          <p className="text-sm">The employee list could not be loaded, so it may be incomplete.</p>
+          <Button size="sm" variant="outline" onClick={() => fetchEmployees(true)}>Try again</Button>
+        </Card>
+      )}
+
       {employees.length === 0 ? (
         <Card className="p-12 text-center">
           <div className="flex flex-col items-center gap-4">
@@ -595,13 +594,13 @@ export default function EmployeeList({ searchQuery = '' }: EmployeeListProps) {
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Employee</AlertDialogTitle>
             <AlertDialogDescription>
-              This will permanently delete this employee and all their documents.
-              This action cannot be undone.
+              This employee is deleted for good. Their documents stay in Company Documents. Someone who has
+              timesheets is deactivated instead, so their history is kept.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteEmployee} className="bg-destructive text-destructive-foreground">
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); handleDeleteEmployee(); }} className="bg-destructive text-destructive-foreground">
               Delete
             </AlertDialogAction>
           </AlertDialogFooter>

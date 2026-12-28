@@ -10,6 +10,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '
 import { Plus, Trash2, GripVertical, Settings2, Loader2, FileText } from 'lucide-react';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
 import { toast } from 'sonner';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 
@@ -32,6 +34,8 @@ export default function BulkUploadSettings() {
   const [formDescription, setFormDescription] = useState('');
   const [formMandatory, setFormMandatory] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
+  const [toDelete, setToDelete] = useState<BulkDocSetting | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
 
   useEffect(() => {
     fetchSettings();
@@ -77,20 +81,17 @@ export default function BulkUploadSettings() {
     setIsSaving(true);
     try {
       if (editingDoc) {
-        const { error } = await supabase
-          .from('bulk_upload_document_settings')
-          .update({ name: formName, description: formDescription || null, is_mandatory: formMandatory, updated_at: new Date().toISOString() })
-          .eq('id', editingDoc.id);
-        if (error) throw error;
+        await updateRecord('bulk_upload_document_settings', editingDoc.id,
+          { name: formName.trim(), description: formDescription || null, is_mandatory: formMandatory, updated_at: new Date().toISOString() });
         toast.success('Document updated');
       } else {
         const { error } = await supabase
           .from('bulk_upload_document_settings')
           .insert({
-            name: formName,
+            name: formName.trim(),
             description: formDescription || null,
             is_mandatory: formMandatory,
-            doc_order: settings.length,
+            doc_order: Math.max(0, ...settings.map(s => s.doc_order || 0)) + 1,
             created_by: user?.id
           });
         if (error) throw error;
@@ -107,28 +108,25 @@ export default function BulkUploadSettings() {
 
   const handleToggle = async (id: string, enabled: boolean) => {
     try {
-      const { error } = await supabase
-        .from('bulk_upload_document_settings')
-        .update({ enabled, updated_at: new Date().toISOString() })
-        .eq('id', id);
-      if (error) throw error;
+      await updateRecord('bulk_upload_document_settings', id, { enabled, updated_at: new Date().toISOString() });
       setSettings(prev => prev.map(s => s.id === id ? { ...s, enabled } : s));
     } catch (err: any) {
       toast.error(err.message);
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async () => {
+    if (!toDelete) return;
+    setIsDeleting(true);
     try {
-      const { error } = await supabase
-        .from('bulk_upload_document_settings')
-        .delete()
-        .eq('id', id);
-      if (error) throw error;
+      await deleteRecord('bulk_upload_document_settings', toDelete.id);
       toast.success('Document removed');
+      setToDelete(null);
       fetchSettings();
-    } catch (err: any) {
-      toast.error(err.message);
+    } catch (err) {
+      toast.error(changeErrorMessage(err, 'Could not delete this document'));
+    } finally {
+      setIsDeleting(false);
     }
   };
 
@@ -192,7 +190,7 @@ export default function BulkUploadSettings() {
                     <TableCell className="text-right">
                       <div className="flex gap-1 justify-end">
                         <Button variant="outline" size="sm" onClick={() => openEditDialog(doc)}>Edit</Button>
-                        <Button variant="outline" size="sm" className="text-destructive hover:bg-destructive/10" onClick={() => handleDelete(doc.id)}>
+                        <Button variant="outline" size="sm" className="text-destructive hover:bg-destructive/10" onClick={() => setToDelete(doc)} aria-label={`Delete ${doc.name}`}>
                           <Trash2 className="h-4 w-4" />
                         </Button>
                       </div>
@@ -233,6 +231,21 @@ export default function BulkUploadSettings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={!!toDelete} onOpenChange={(open) => !open && !isDeleting && setToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {toDelete?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>It will no longer be asked for. Files already uploaded are kept.</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={isDeleting} onClick={(e) => { e.preventDefault(); handleDelete(); }} className="bg-destructive text-destructive-foreground">
+              {isDeleting ? 'Deleting...' : 'Delete'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

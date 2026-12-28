@@ -1,11 +1,14 @@
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { getErrorMessage } from '@/lib/errorUtils';
+import { fetchAllPages } from '@/lib/supabasePagination';
+import { deleteRecord } from '@/lib/recordChanges';
+import { removeEmployee, REMOVAL_MESSAGE } from '@/lib/employeeRemoval';
 
 // Use any for database types to avoid strict type conflicts with Supabase
-type Employee = any;
+export type Employee = any;
 type EmployeeOnboarding = any;
 type ContractApproval = any;
 
@@ -15,7 +18,8 @@ export function useEmployees(filters?: {
   branchIds?: string[];
   managerId?: string;
   status?: string;
-  searchQuery?: string;
+  /** Several statuses at once */
+  statuses?: string[];
 }) {
   const { user } = useAuth();
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -24,11 +28,10 @@ export function useEmployees(filters?: {
   
   // Track last fetch params to prevent unnecessary refetches
   const lastFetchParamsRef = useRef<string>('');
-  const isFetchingRef = useRef(false);
-  
-  const filterKey = useMemo(() => JSON.stringify(filters || {}), [
-    filters?.organizationId, filters?.branchId, filters?.branchIds, filters?.managerId, filters?.status, filters?.searchQuery
-  ]);
+  // Only the newest request may fill the list (a slow answer for old filters is dropped).
+  const requestRef = useRef(0);
+
+  const filterKey = JSON.stringify(filters || {});
 
   const fetchEmployees = useCallback(async (force = false) => {
     // Prevent duplicate fetches with same params unless forced
@@ -37,11 +40,10 @@ export function useEmployees(filters?: {
       return;
     }
 
-    if (isFetchingRef.current) return;
-    isFetchingRef.current = true;
-    
-    try {
-      setIsLoading(true);
+    const request = ++requestRef.current;
+    const active: NonNullable<typeof filters> = JSON.parse(filterKey);
+
+    const load = () => fetchAllPages<Employee>((from, to) => {
       let query = supabase
         .from('employees')
         .select(`
@@ -52,53 +54,45 @@ export function useEmployees(filters?: {
           branch:branches(id, name),
           team:teams(id, name),
           onboarding:employee_onboarding(id, current_step, completed_at, contract_approved, contract_submitted_for_approval),
-          contract_approval:contract_approvals(id, status)
+          contract_approval:contract_approvals(id, status, created_at, rejection_reason)
         `)
         .order('created_at', { ascending: false })
-        .limit(200);
+        .order('id')
+        .range(from, to);
 
       // Only show active + deactivated employees unless a specific status filter is set
-      if (filters?.status) {
-        query = query.eq('status', filters.status);
-      } else {
-        query = query.in('status', ['active', 'inactive', 'terminated']);
-      }
+      if (active.statuses?.length) query = query.in('status', active.statuses);
+      else if (active.status) query = query.eq('status', active.status);
+      else query = query.in('status', ['active', 'on_leave', 'inactive', 'terminated']);
 
-      if (filters?.organizationId) {
-        query = query.eq('organization_id', filters.organizationId);
-      }
-      if (filters?.branchIds && filters.branchIds.length > 0) {
-        query = query.in('branch_id', filters.branchIds);
-      } else if (filters?.branchId) {
-        query = query.eq('branch_id', filters.branchId);
-      }
-      if (filters?.managerId) {
-        query = query.eq('manager_id', filters.managerId);
-      }
-      if (filters?.searchQuery) {
-        query = query.or(`first_name.ilike.%${filters.searchQuery}%,last_name.ilike.%${filters.searchQuery}%,email.ilike.%${filters.searchQuery}%`);
-      }
+      if (active.organizationId) query = query.eq('organization_id', active.organizationId);
+      if (active.branchIds && active.branchIds.length > 0) query = query.in('branch_id', active.branchIds);
+      else if (active.branchId) query = query.eq('branch_id', active.branchId);
+      if (active.managerId) query = query.eq('manager_id', active.managerId);
+      return query;
+    });
 
-      const { data, error } = await query;
-
-      if (error) {
-        // Retry on transient errors
-        if (error.message?.includes('fetch') || error.message?.includes('503')) {
-          isFetchingRef.current = false;
-          await new Promise(r => setTimeout(r, 1500));
-          return fetchEmployees(true);
-        }
-        throw error;
+    setIsLoading(true);
+    try {
+      let data: Employee[];
+      try {
+        data = await load();
+      } catch (firstError) {
+        // One retry for a dropped connection
+        const message = getErrorMessage(firstError);
+        if (!message.includes('fetch') && !message.includes('503')) throw firstError;
+        await new Promise(r => setTimeout(r, 1500));
+        data = await load();
       }
-      setEmployees(data || []);
+      if (request !== requestRef.current) return;
+      setEmployees(data);
+      setError(null);
       lastFetchParamsRef.current = filterKey;
     } catch (err: unknown) {
-      const message = getErrorMessage(err);
-      setError(message);
       console.error('Error fetching employees:', err);
+      if (request === requestRef.current) setError(getErrorMessage(err));
     } finally {
-      setIsLoading(false);
-      isFetchingRef.current = false;
+      if (request === requestRef.current) setIsLoading(false);
     }
   }, [filterKey]);
 
@@ -171,50 +165,18 @@ export function useEmployees(filters?: {
 
   const deleteEmployee = useCallback(async (id: string) => {
     try {
-      // Timesheets are deleted together with the employee, which would wipe their pay history.
-      // So someone who has timesheets is deactivated instead: gone from scheduling, history kept.
-      const { count: timesheetCount } = await supabase
-        .from('timesheets')
-        .select('id', { count: 'exact', head: true })
-        .eq('employee_id', id);
-
-      if ((timesheetCount ?? 0) > 0) {
-        const { data: emp } = await supabase
-          .from('employees')
-          .select('user_id, email, leaving_date')
-          .eq('id', id)
-          .maybeSingle();
-        const { error: updateError } = await supabase
-          .from('employees')
-          .update({ status: 'terminated', leaving_date: emp?.leaving_date || new Date().toISOString().slice(0, 10) } as any)
-          .eq('id', id);
-        if (updateError) throw updateError;
-
-        // Block the login too, like deactivating does.
-        if (emp?.user_id) await supabase.from('profiles').update({ is_active: false }).eq('id', emp.user_id);
-        else if (emp?.email) await supabase.from('profiles').update({ is_active: false }).eq('email', emp.email);
-
-        setEmployees(prev => prev.map(e => (e.id === id ? { ...e, status: 'terminated' } : e)));
-        toast.success('This employee has timesheet records, so they were deactivated instead of deleted. Their history is kept.');
-        return { error: null };
-      }
-
-      const { error } = await supabase
-        .from('employees')
-        .delete()
-        .eq('id', id);
-
-      if (error) throw error;
-      
-      setEmployees(prev => prev.filter(emp => emp.id !== id));
-      toast.success('Employee deleted');
+      const result = await removeEmployee(id, user?.id);
+      setEmployees(prev => result === 'deleted'
+        ? prev.filter(emp => emp.id !== id)
+        : prev.map(emp => (emp.id === id ? { ...emp, status: 'terminated' } : emp)));
+      toast.success(REMOVAL_MESSAGE[result]);
       return { error: null };
     } catch (err: unknown) {
       const message = getErrorMessage(err);
       toast.error(message);
       return { error: message };
     }
-  }, []);
+  }, [user?.id]);
 
   useEffect(() => {
     if (user) {
@@ -261,11 +223,14 @@ export function usePendingApprovals() {
       // Fetch documents for each employee in parallel
       const approvalsWithDocs = await Promise.all((data || []).map(async (approval) => {
         if (approval.employee?.id) {
-          const { data: docs } = await supabase
+          const { data: docs, error: docsError } = await supabase
             .from('documents')
             .select('*')
             .eq('employee_id', approval.employee.id)
+            .is('replaced_by_id', null)
             .order('created_at', { ascending: false });
+          // Without this a failed load looks like "no documents uploaded" to the person signing.
+          if (docsError) throw docsError;
           
           return { ...approval, documents: docs || [] };
         }
@@ -273,6 +238,7 @@ export function usePendingApprovals() {
       }));
       
       setPendingApprovals(approvalsWithDocs);
+      setError(null);
     } catch (err: unknown) {
       const message = getErrorMessage(err);
       setError(message);
@@ -324,12 +290,7 @@ export function usePendingApprovals() {
 
   const dismissDuplicateApproval = useCallback(async (approvalId: string) => {
     try {
-      const { error } = await supabase
-        .from('contract_approvals')
-        .delete()
-        .eq('id', approvalId);
-
-      if (error) throw error;
+      await deleteRecord('contract_approvals', approvalId, { status: 'pending' });
 
       setPendingApprovals(prev => prev.filter(a => a.id !== approvalId));
       toast.success('Duplicate submission removed successfully');

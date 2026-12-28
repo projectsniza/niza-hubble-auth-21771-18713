@@ -30,8 +30,11 @@ import StarterChecklist from '@/components/onboarding/StarterChecklist';
 import BankDetailsForm from '@/components/onboarding/BankDetailsForm';
 import ContractTemplate from '@/components/onboarding/ContractTemplate';
 import DocumentUploadStep, { DocumentUploadStepRef } from '@/components/onboarding/DocumentUploadStep';
-import { logActivity } from '@/hooks/useActivityLogs';
-import { ensureEmployeeDocuments } from '@/lib/ensureEmployeeDocuments';
+import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { carryCorrections, escapeLike, isFormComplete, type OnboardingFormType } from '@/lib/onboardingRules';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { fetchAllPages } from '@/lib/supabasePagination';
+import { NizaLoaderInline } from '@/components/ui/niza-loader';
 
 interface FormSettings {
   application: boolean;
@@ -79,8 +82,13 @@ interface Department {
   is_active: boolean;
 }
 
+// Each person gets a fresh screen, so nothing typed for one can end up on another.
 export default function AddEmployee() {
-  const { id: employeeId } = useParams();
+  const { id } = useParams();
+  return <OnboardingWizard key={id || 'new'} employeeId={id} />;
+}
+
+function OnboardingWizard({ employeeId }: { employeeId?: string }) {
   const navigate = useNavigate();
   const { user } = useAuth();
   const [currentStep, setCurrentStep] = useState(0);
@@ -90,8 +98,12 @@ export default function AddEmployee() {
   const [managers, setManagers] = useState<any[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [employeeRecord, setEmployeeRecord] = useState<any>(null);
+  // Furthest stage reached: every stage up to it can be opened again from the stepper.
+  const [furthestStep, setFurthestStep] = useState(0);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [lastSavedTime, setLastSavedTime] = useState<string | null>(null);
   const documentUploadRef = useRef<DocumentUploadStepRef>(null);
+  const organizationRef = useRef('');
 
   // Duplicate candidate warning state
   const [duplicateWarningOpen, setDuplicateWarningOpen] = useState(false);
@@ -152,6 +164,7 @@ export default function AddEmployee() {
   }, [employeeId]);
 
   useEffect(() => {
+    organizationRef.current = formData.organizationId;
     if (formData.organizationId) {
       fetchBranches(formData.organizationId);
       fetchDepartments(formData.organizationId);
@@ -165,9 +178,10 @@ export default function AddEmployee() {
   }, [formData.branchId]);
 
   const fetchFormSettings = async () => {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('onboarding_form_settings')
       .select('*');
+    if (error) toast.error('Could not load the onboarding settings: all stages are shown.');
     
     if (data) {
       const settings: FormSettings = {
@@ -189,15 +203,25 @@ export default function AddEmployee() {
   };
 
   const fetchEmployee = async (id: string, loadedSettings?: FormSettings) => {
-    const { data } = await supabase
-      .from('employees')
-      .select('*, employee_onboarding(*)')
-      .eq('id', id)
-      .single();
-    
-    if (data) {
+    setLoadError(null);
+    try {
+      const { data, error } = await supabase
+        .from('employees')
+        .select('*, employee_onboarding(*)')
+        .eq('id', id)
+        .maybeSingle();
+      if (error) throw error;
+      if (!data) throw new Error('This person was not found, or your account cannot open them.');
+
+      const [formsRes, contractRes, docsRes] = await Promise.all([
+        supabase.from('onboarding_form_responses').select('form_type, form_data').eq('employee_id', id),
+        supabase.from('contract_approvals').select('id, status').eq('employee_id', id).limit(1),
+        supabase.from('documents').select('id', { count: 'exact', head: true }).eq('employee_id', id),
+      ]);
+      const failed = formsRes.error || contractRes.error || docsRes.error;
+      if (failed) throw failed;
+
       setEmployeeRecord(data);
-      setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       setFormData({
         firstName: data.first_name || '',
         lastName: data.last_name || '',
@@ -221,83 +245,57 @@ export default function AddEmployee() {
         rightToWorkDocument: null,
         additionalDocuments: [{ title: '', file: null, expiryDate: '' }]
       });
-      
-      const onboarding = data.employee_onboarding?.[0];
-      
-      const { data: formResponses } = await supabase
-        .from('onboarding_form_responses')
-        .select('form_type')
-        .eq('employee_id', id);
-      
-      const completedForms = new Set((formResponses || []).map((r: any) => r.form_type));
-      
-      const { data: contractApproval } = await supabase
-        .from('contract_approvals')
-        .select('id, status')
-        .eq('employee_id', id)
-        .maybeSingle();
 
-      const { count: docCount } = await supabase
-        .from('documents')
-        .select('*', { count: 'exact', head: true })
-        .eq('employee_id', id);
-      
-      const activeSettings = loadedSettings || formSettings;
-      const getStepsForSettings = (s: FormSettings) => {
-        return BASE_STEPS.filter(step => {
-          if (step.id === 'application') return s.application;
-          if (step.id === 'checklist') return s.checklist;
-          if (step.id === 'bank_details') return s.bank_details;
-          return true;
-        });
+      const settings = loadedSettings || formSettings;
+      const steps = BASE_STEPS.filter(step => {
+        if (step.id === 'application') return settings.application;
+        if (step.id === 'checklist') return settings.checklist;
+        if (step.id === 'bank_details') return settings.bank_details;
+        return true;
+      });
+      const storedStep = Math.min((data.employee_onboarding?.[0]?.current_step || 1) - 1, steps.length - 1);
+      // A saved draft is not a finished form
+      const formDone = (type: OnboardingFormType) =>
+        (formsRes.data || []).some(r => r.form_type === type && isFormComplete(type, r.form_data));
+
+      const isDone = (stepId: string, index: number) => {
+        if (stepId === 'basic') return true;
+        if (stepId === 'application') return formDone('application_form');
+        if (stepId === 'checklist') return formDone('starter_checklist');
+        if (stepId === 'bank_details') return formDone('bank_details');
+        if (stepId === 'documents') return !!docsRes.count && storedStep > index;
+        return !!contractRes.data?.length;
       };
-      
-      const determineStep = () => {
-        const steps = getStepsForSettings(activeSettings);
-        
-        for (let i = 0; i < steps.length; i++) {
-          const stepId = steps[i].id;
-          if (stepId === 'basic') continue;
-          if (stepId === 'application' && !completedForms.has('application_form')) return i;
-          if (stepId === 'checklist' && !completedForms.has('starter_checklist')) return i;
-          if (stepId === 'bank_details' && !completedForms.has('bank_details')) return i;
-          if (stepId === 'documents') {
-            if (!docCount || docCount === 0) return i;
-            if (onboarding) {
-              const storedStep = onboarding.current_step || 1;
-              const docsStepIndex = steps.findIndex(s => s.id === 'documents');
-              if (storedStep - 1 <= docsStepIndex) return i;
-            }
-            continue;
-          }
-          if (stepId === 'contract') {
-            if (!contractApproval) return i;
-            continue;
-          }
-        }
-        return steps.length - 1;
-      };
-      
-      setCurrentStep(determineStep());
+      const firstOpen = steps.findIndex((step, index) => !isDone(step.id, index));
+      const step = firstOpen === -1 ? steps.length - 1 : firstOpen;
+      setCurrentStep(step);
+      setFurthestStep(Math.max(step, storedStep));
+    } catch (err) {
+      console.error('Could not load the employee:', err);
+      setLoadError(changeErrorMessage(err, 'Could not load this person. Please try again.'));
     }
   };
 
   const fetchOrganizations = async () => {
-    const { data } = await supabase.from('organizations').select('*').order('name');
+    const { data, error } = await supabase.from('organizations').select('*').order('name');
+    if (error) toast.error('Could not load the organizations. Refresh the page and try again.');
     if (data) setOrganizations(data);
   };
 
   const fetchBranches = async (orgId: string) => {
-    const { data } = await supabase.from('branches').select('*').eq('organization_id', orgId).order('name');
-    if (data) setBranches(data);
+    const { data, error } = await supabase.from('branches').select('*').eq('organization_id', orgId).order('name');
+    if (error) toast.error('Could not load the branches. Refresh the page and try again.');
+    // The organization may have been changed again while this was loading
+    if (data && orgId === organizationRef.current) setBranches(data);
   };
 
   const fetchManagers = async (branchId: string) => {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('profiles')
       .select('id, name, email')
       .eq('branch_id', branchId)
       .eq('is_active', true);
+    if (error) toast.error('Could not load the managers. Refresh the page and try again.');
     if (data) setManagers(data);
   };
 
@@ -326,76 +324,49 @@ export default function AddEmployee() {
   };
 
   const checkForDuplicateEmployee = async (): Promise<{ isDuplicate: boolean; matchReason?: string; existingEmployee?: any }> => {
-    try {
-      const email = formData.email?.trim();
-      const nino = formData.nationalInsuranceNumber?.trim().replace(/\s/g, '').toUpperCase();
-      const firstName = formData.firstName?.trim();
-      const lastName = formData.lastName?.trim();
-      const branchId = formData.branchId;
+    const columns = 'id, first_name, last_name, email, national_insurance_number, status, branch_id, branches(name)';
+    const email = formData.email.trim();
+    const nino = formData.nationalInsuranceNumber.replace(/\s/g, '').toUpperCase();
+    const firstName = formData.firstName.trim();
+    const lastName = formData.lastName.trim();
+    const branchId = formData.branchId;
 
-      // Check 1: Email match
-      if (email) {
-        const { data: emailMatch } = await supabase
-          .from('employees')
-          .select('id, first_name, last_name, email, national_insurance_number, status, branch_id, branches(name)')
-          .ilike('email', email)
-          .limit(1)
-          .maybeSingle();
-
-        if (emailMatch) {
-          return {
-            isDuplicate: true,
-            matchReason: `An employee profile with email "${email}" already exists.`,
-            existingEmployee: emailMatch,
-          };
-        }
-      }
-
-      // Check 2: NINO match
-      if (nino && nino.length >= 6) {
-        const { data: allNino } = await supabase
-          .from('employees')
-          .select('id, first_name, last_name, email, national_insurance_number, status, branch_id, branches(name)')
-          .not('national_insurance_number', 'is', null)
-          .limit(100);
-
-        const ninoMatch = allNino?.find(e => 
-          e.national_insurance_number && 
-          e.national_insurance_number.replace(/\s/g, '').toUpperCase() === nino
-        );
-
-        if (ninoMatch) {
-          return {
-            isDuplicate: true,
-            matchReason: `An employee profile with National Insurance Number "${formData.nationalInsuranceNumber}" already exists.`,
-            existingEmployee: ninoMatch,
-          };
-        }
-      }
-
-      // Check 3: Same First + Last Name in same Branch
-      if (firstName && lastName && branchId) {
-        const { data: nameMatch } = await supabase
-          .from('employees')
-          .select('id, first_name, last_name, email, national_insurance_number, status, branch_id, branches(name)')
-          .ilike('first_name', firstName)
-          .ilike('last_name', lastName)
-          .eq('branch_id', branchId)
-          .limit(1)
-          .maybeSingle();
-
-        if (nameMatch) {
-          return {
-            isDuplicate: true,
-            matchReason: `An employee named "${firstName} ${lastName}" is already registered in this branch.`,
-            existingEmployee: nameMatch,
-          };
-        }
-      }
-    } catch (err) {
-      console.warn('Duplicate employee check error:', err);
+    // Check 1: Email match
+    const { data: emailMatch, error: emailError } = await supabase
+      .from('employees').select(columns).ilike('email', escapeLike(email)).limit(1);
+    if (emailError) throw emailError;
+    if (emailMatch?.length) {
+      return { isDuplicate: true, matchReason: `An employee profile with email "${email}" already exists.`, existingEmployee: emailMatch[0] };
     }
 
+    // Check 2: NINO match (saved with and without spaces, so compared here)
+    if (nino.length >= 6) {
+      const numbers = await fetchAllPages<{ id: string; national_insurance_number: string | null }>((from, to) =>
+        supabase.from('employees').select('id, national_insurance_number')
+          .not('national_insurance_number', 'is', null).order('id').range(from, to));
+      const match = numbers.find(e => (e.national_insurance_number || '').replace(/\s/g, '').toUpperCase() === nino);
+      if (match) {
+        const { data: existing, error } = await supabase.from('employees').select(columns).eq('id', match.id).maybeSingle();
+        if (error) throw error;
+        return {
+          isDuplicate: true,
+          matchReason: `An employee profile with National Insurance Number "${formData.nationalInsuranceNumber}" already exists.`,
+          existingEmployee: existing,
+        };
+      }
+    }
+
+    // Check 3: Same First + Last Name in same Branch
+    const { data: nameMatch, error: nameError } = await supabase
+      .from('employees').select(columns)
+      .ilike('first_name', escapeLike(firstName))
+      .ilike('last_name', escapeLike(lastName))
+      .eq('branch_id', branchId)
+      .limit(1);
+    if (nameError) throw nameError;
+    if (nameMatch?.length) {
+      return { isDuplicate: true, matchReason: `An employee named "${firstName} ${lastName}" is already registered in this branch.`, existingEmployee: nameMatch[0] };
+    }
     return { isDuplicate: false };
   };
 
@@ -414,125 +385,200 @@ export default function AddEmployee() {
     }
   };
 
+  /** Open a stage. The furthest one reached is remembered, so going back never loses progress. */
+  const openStep = async (step: number, record = employeeRecord) => {
+    setCurrentStep(step);
+    window.scrollTo(0, 0);
+    const furthest = Math.max(step, furthestStep);
+    if (record && furthest > furthestStep) {
+      setFurthestStep(furthest);
+      await saveOnboardingStep(record.id, furthest + 1);
+    }
+  };
+
+  const basicDetailsProblem = () => {
+    if (!formData.firstName.trim() || !formData.lastName.trim() || !formData.email.trim() || !formData.organizationId || !formData.branchId) {
+      return 'Please fill in all required fields (Name, Email, Organization, Branch)';
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email.trim())) return 'Enter a valid email address';
+    if (!formData.nationalInsuranceNumber.trim()) return 'National Insurance Number is required';
+    if (!formData.emergencyContactName.trim() || !formData.emergencyContactPhone.trim()) return 'Emergency contact name and phone are required';
+    if (formData.phone && formData.phone.replace(/\s/g, '') === formData.emergencyContactPhone.replace(/\s/g, '')) {
+      return 'Emergency contact phone cannot be the same as employee phone';
+    }
+    return null;
+  };
+
+  /** Save the first stage. Gives back the saved person, or null when nothing was saved. */
+  const saveBasicStage = async () => {
+    const problem = basicDetailsProblem();
+    if (problem) {
+      toast.error(problem);
+      return null;
+    }
+    if (employeeRecord) return updateBasicDetails();
+
+    setLoading(true);
+    try {
+      const dupCheck = await checkForDuplicateEmployee();
+      if (dupCheck.isDuplicate) {
+        setDuplicateEmployeeData(dupCheck.existingEmployee);
+        setDuplicateMatchReason(dupCheck.matchReason || 'Possible duplicate employee detected.');
+        setDuplicateWarningOpen(true);
+        return null;
+      }
+    } catch (err) {
+      console.error('Duplicate employee check failed:', err);
+      toast.error('Could not check whether this person already exists, so nothing was saved. Please try again.');
+      return null;
+    } finally {
+      setLoading(false);
+    }
+    return saveBasicDetails();
+  };
+
+  /** After the first save, a refresh must come back to this person instead of an empty form. */
+  const continueWithNewPerson = async (record: any) => {
+    await openStep(1, record);
+    navigate(`/dashboard/onboarding/${record.id}`, { replace: true });
+  };
+
   const handleNext = async () => {
     const currentStepId = STEPS[currentStep]?.id;
     
     if (currentStepId === 'basic') {
-      if (!formData.firstName || !formData.lastName || !formData.email || !formData.organizationId || !formData.branchId) {
-        toast.error('Please fill in all required fields (Name, Email, Organization, Branch)');
-        return;
-      }
-      if (!formData.nationalInsuranceNumber) {
-        toast.error('National Insurance Number is required');
-        return;
-      }
-      if (!formData.emergencyContactName || !formData.emergencyContactPhone) {
-        toast.error('Emergency contact name and phone are required');
-        return;
-      }
-      
-      if (formData.phone && formData.emergencyContactPhone && 
-          formData.phone.replace(/\s/g, '') === formData.emergencyContactPhone.replace(/\s/g, '')) {
-        toast.error('Emergency contact phone cannot be the same as employee phone');
-        return;
-      }
-      
-      if (!employeeRecord) {
-        setLoading(true);
-        const dupCheck = await checkForDuplicateEmployee();
-        setLoading(false);
-        if (dupCheck.isDuplicate) {
-          setDuplicateEmployeeData(dupCheck.existingEmployee);
-          setDuplicateMatchReason(dupCheck.matchReason || 'Possible duplicate employee detected.');
-          setDuplicateWarningOpen(true);
-          return;
-        }
-        await saveBasicDetails();
-      } else {
-        await updateBasicDetails();
-      }
+      const isNew = !employeeRecord;
+      const record = await saveBasicStage();
+      if (!record) return;
+      if (isNew) await continueWithNewPerson(record);
+      else await openStep(currentStep + 1, record);
+      return;
     }
 
-    if ((currentStepId === 'application' || currentStepId === 'checklist' || currentStepId === 'bank_details') && employeeRecord) {
-      const formType = currentStepId === 'application' ? 'application_form' : currentStepId === 'checklist' ? 'starter_checklist' : 'bank_details';
-      const { data: formResponse } = await supabase
-        .from('onboarding_form_responses')
-        .select('id')
-        .eq('employee_id', employeeRecord.id)
-        .eq('form_type', formType)
-        .maybeSingle();
-      
-      if (!formResponse) {
-        toast.error(`Please save the ${STEPS[currentStep]?.name} before continuing`);
-        return;
-      }
-    }
-
-    if (currentStepId === 'documents' && documentUploadRef.current) {
-      if (!documentUploadRef.current.hasAllMandatoryDocuments()) {
-        toast.error('Please upload all mandatory documents');
-        return;
-      }
+    if (currentStepId === 'documents') {
+      if (!documentUploadRef.current) return;
       const success = await documentUploadRef.current.saveDocuments();
       if (!success) return;
     }
 
-    if (currentStep < STEPS.length - 1) {
-      const nextStep = currentStep + 1;
-      setCurrentStep(nextStep);
-      if (employeeRecord) {
-        await saveOnboardingStep(employeeRecord.id, nextStep + 1);
-      }
-      window.scrollTo(0, 0);
-    }
+    if (currentStep < STEPS.length - 1) await openStep(currentStep + 1);
   };
 
-  const handlePrevious = async () => {
-    if (currentStep > 0) {
-      const prevStep = currentStep - 1;
-      setCurrentStep(prevStep);
-      if (employeeRecord) {
-        await saveOnboardingStep(employeeRecord.id, prevStep + 1);
-      }
-      window.scrollTo(0, 0);
-    }
+  const handlePrevious = () => {
+    if (currentStep > 0) openStep(currentStep - 1);
   };
+
+  const handleStepClick = async (index: number) => {
+    if (!employeeRecord || index === currentStep || index > furthestStep) return;
+    // Corrections typed on the first stage are saved, not dropped, when jumping ahead
+    if (STEPS[currentStep]?.id === 'basic' && !(await saveBasicStage())) return;
+    await openStep(index);
+  };
+
+  const basicColumns = () => ({
+    first_name: formData.firstName.trim(),
+    last_name: formData.lastName.trim(),
+    email: formData.email.trim(),
+    phone: formData.phone,
+    date_of_birth: formData.dateOfBirth || null,
+    address: formData.address,
+    job_title: formData.jobTitle,
+    department: formData.department,
+    join_date: formData.joinDate || null,
+    national_insurance_number: formData.nationalInsuranceNumber.trim().toUpperCase(),
+    emergency_contact_name: formData.emergencyContactName,
+    emergency_contact_phone: formData.emergencyContactPhone,
+    emergency_contact_relationship: formData.emergencyContactRelationship || null,
+    organization_id: formData.organizationId,
+    branch_id: formData.branchId,
+    manager_id: formData.managerId || null
+  });
 
   const updateBasicDetails = async () => {
-    if (!employeeRecord) return;
+    if (!employeeRecord) return null;
     
     setLoading(true);
     try {
-      const { error } = await supabase
+      const { data: saved, error } = await supabase
         .from('employees')
-        .update({
-          first_name: formData.firstName,
-          last_name: formData.lastName,
-          email: formData.email,
-          phone: formData.phone,
-          date_of_birth: formData.dateOfBirth || null,
-          address: formData.address,
-          job_title: formData.jobTitle,
-          department: formData.department,
-          join_date: formData.joinDate || null,
-          national_insurance_number: formData.nationalInsuranceNumber,
-          emergency_contact_name: formData.emergencyContactName,
-          emergency_contact_phone: formData.emergencyContactPhone,
-          emergency_contact_relationship: formData.emergencyContactRelationship || null,
-          organization_id: formData.organizationId,
-          branch_id: formData.branchId,
-          manager_id: formData.managerId || null
-        })
-        .eq('id', employeeRecord.id);
+        .update(basicColumns())
+        .eq('id', employeeRecord.id)
+        .select('*')
+        .maybeSingle();
 
       if (error) throw error;
+      if (!saved) throw new Error('Nothing was saved: your account cannot change this person.');
+      try {
+        await followCorrections(employeeRecord, saved);
+      } catch (copyError) {
+        console.error('Could not update the saved forms:', copyError);
+        toast.warning('The details are saved, but the forms already filled in may still show the old ones. Please check them.');
+      }
+      // Later stages read these details, so they must be the saved ones
+      setEmployeeRecord((prev: any) => ({ ...prev, ...saved }));
       setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       toast.success('Basic details updated');
+      return saved;
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to update details';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to update details'));
+      return null;
     } finally {
       setLoading(false);
+    }
+  };
+
+  /** Forms and the draft contract hold copies of these details; a correction here must reach them too. */
+  const followCorrections = async (before: any, after: any) => {
+    const fullName = (e: any) => `${e.first_name || ''} ${e.last_name || ''}`.trim();
+    const change = (key: string, keys: string[]) => ({ keys, from: before[key], to: after[key] });
+    const name = (keys: string[]) => ({ keys, from: fullName(before), to: fullName(after) });
+
+    const branchMoved = before.branch_id !== after.branch_id;
+    if (branchMoved) await getOrCreateEmployeeFolder(after.id, undefined, user?.id);
+    const addresses: Record<string, string | null> = {};
+    if (branchMoved) {
+      const { data, error } = await supabase.from('branches').select('id, address').in('id', [before.branch_id, after.branch_id].filter(Boolean));
+      if (error) throw error;
+      (data || []).forEach(b => { addresses[b.id] = b.address; });
+    }
+    const workplace = (keys: string[]) => ({ keys, from: addresses[before.branch_id], to: addresses[after.branch_id] });
+
+    const { data: forms, error: formsError } = await supabase
+      .from('onboarding_form_responses').select('id, form_type, form_data, signature').eq('employee_id', after.id);
+    if (formsError) throw formsError;
+    const formChanges: Record<string, { keys: string[]; from: unknown; to: unknown }[]> = {
+      application_form: [
+        name(['name']), change('address', ['address']), change('phone', ['phone']), change('email', ['email']),
+        change('job_title', ['position']), change('join_date', ['start_date']),
+        change('organization_id', ['organization_id']), change('branch_id', ['branch_id']), workplace(['branch_address']),
+      ],
+      starter_checklist: [
+        change('first_name', ['first_names']), change('last_name', ['last_name']), change('date_of_birth', ['date_of_birth']),
+        change('address', ['address']), change('national_insurance_number', ['national_insurance']), change('join_date', ['employment_start_date']),
+      ],
+      bank_details: [name(['your_name']), change('phone', ['telephone_number'])],
+    };
+    for (const form of forms || []) {
+      // A form that has been signed stays exactly as it was signed
+      if (form.signature) continue;
+      const next = carryCorrections(form.form_data as any, formChanges[form.form_type] || []);
+      if (next) await updateRecord('onboarding_form_responses', form.id, { form_data: next });
+    }
+
+    const { data: contracts, error: contractsError } = await supabase
+      .from('contract_approvals').select('id, contract_content').eq('employee_id', after.id).in('status', ['draft', 'rejected']);
+    if (contractsError) throw contractsError;
+    for (const contract of contracts || []) {
+      const next = carryCorrections(contract.contract_content as any, [
+        name(['employee_name']), change('address', ['employee_address']), change('join_date', ['commencement_date']),
+        change('job_title', ['job_title']), change('organization_id', ['organization_id']), workplace(['place_of_work']),
+      ]);
+      if (!next) continue;
+      // A different employer: its registered details are filled in again from the organization
+      if (next.organization_id !== (contract.contract_content as any)?.organization_id) {
+        Object.assign(next, { registered_number: '', registered_office: '', vat_number: '' });
+      }
+      await updateRecord('contract_approvals', contract.id, { contract_content: next });
     }
   };
 
@@ -542,22 +588,7 @@ export default function AddEmployee() {
       const { data: employee, error: empError } = await supabase
         .from('employees')
         .insert({
-          first_name: formData.firstName,
-          last_name: formData.lastName,
-          email: formData.email,
-          phone: formData.phone,
-          date_of_birth: formData.dateOfBirth || null,
-          address: formData.address,
-          job_title: formData.jobTitle,
-          department: formData.department,
-          join_date: formData.joinDate || null,
-          national_insurance_number: formData.nationalInsuranceNumber,
-          emergency_contact_name: formData.emergencyContactName,
-          emergency_contact_phone: formData.emergencyContactPhone,
-          emergency_contact_relationship: formData.emergencyContactRelationship || null,
-          organization_id: formData.organizationId,
-          branch_id: formData.branchId,
-          manager_id: formData.managerId || null,
+          ...basicColumns(),
           created_by: user?.id,
           status: 'onboarding'
         })
@@ -568,28 +599,58 @@ export default function AddEmployee() {
       setEmployeeRecord(employee);
       setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       toast.success('Basic details saved');
+      return employee;
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to save details';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to save details'));
+      return null;
     } finally {
       setLoading(false);
     }
   };
 
   const addDocument = () => {
-    updateFormData({
-      additionalDocuments: [...formData.additionalDocuments, { title: '', file: null, expiryDate: '' }]
-    });
+    setFormData(prev => ({
+      ...prev,
+      additionalDocuments: [...prev.additionalDocuments, { title: '', file: null, expiryDate: '' }]
+    }));
   };
 
   const updateDocument = (index: number, updates: Partial<typeof formData.additionalDocuments[0]>) => {
-    const docs = [...formData.additionalDocuments];
-    docs[index] = { ...docs[index], ...updates };
-    updateFormData({ additionalDocuments: docs });
+    // From the latest state: several rows can be cleared one after another while saving
+    setFormData(prev => ({
+      ...prev,
+      additionalDocuments: prev.additionalDocuments.map((doc, i) => (i === index ? { ...doc, ...updates } : doc))
+    }));
+  };
+
+  const removeDocument = (index: number) => {
+    setFormData(prev => ({ ...prev, additionalDocuments: prev.additionalDocuments.filter((_, i) => i !== index) }));
   };
 
   const progress = ((currentStep + 1) / STEPS.length) * 100;
   const currentStepId = STEPS[currentStep]?.id;
+
+  // Opening an existing person: never show the empty "new person" form, or saving would add them twice.
+  if (employeeId && employeeRecord?.id !== employeeId) {
+    return (
+      <div className="p-6 lg:p-10 max-w-5xl mx-auto">
+        <Card className="p-12 text-center space-y-4">
+          {loadError ? (
+            <>
+              <AlertTriangle className="h-8 w-8 mx-auto text-destructive" />
+              <p className="text-sm font-medium">{loadError}</p>
+              <div className="flex justify-center gap-2">
+                <Button variant="outline" size="sm" onClick={() => navigate('/dashboard/employees')}>Back to Employee Hub</Button>
+                <Button size="sm" onClick={() => fetchEmployee(employeeId, formSettings)}>Try again</Button>
+              </div>
+            </>
+          ) : (
+            <NizaLoaderInline />
+          )}
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-slate-50/50 dark:bg-background p-6 lg:p-10">
@@ -623,7 +684,7 @@ export default function AddEmployee() {
               </div>
             )}
             {employeeRecord && currentStep > 0 && (
-              <Button variant="outline" size="sm" onClick={() => setCurrentStep(0)} className="h-8 text-xs gap-1.5">
+              <Button variant="outline" size="sm" onClick={() => openStep(0)} className="h-8 text-xs gap-1.5">
                 <Edit className="h-3 w-3" />
                 Edit Profile
               </Button>
@@ -643,23 +704,22 @@ export default function AddEmployee() {
             <div className="grid grid-cols-2 md:grid-cols-6 gap-2 pt-2">
               {STEPS.map((step, index) => {
                 const isCurrent = index === currentStep;
-                const isCompleted = index < currentStep;
+                const isCompleted = index !== currentStep && index < furthestStep;
+                const isReachable = !!employeeRecord && index <= furthestStep;
 
                 return (
                   <button
                     key={step.id}
                     type="button"
-                    onClick={() => {
-                      if (employeeRecord && index <= currentStep) {
-                        setCurrentStep(index);
-                      }
-                    }}
-                    disabled={!employeeRecord && index > 0}
+                    onClick={() => handleStepClick(index)}
+                    disabled={loading || index > furthestStep}
                     className={`flex items-center gap-2.5 p-2.5 rounded-xl text-left transition-all border ${
                       isCurrent 
                         ? 'bg-primary text-primary-foreground border-primary shadow-sm ring-2 ring-primary/20' 
                         : isCompleted
                         ? 'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-950/20 dark:border-emerald-900/40 dark:text-emerald-400'
+                        : isReachable
+                        ? 'bg-background text-foreground border-border'
                         : 'bg-muted/40 text-muted-foreground border-border/40 opacity-70 cursor-not-allowed'
                     }`}
                   >
@@ -737,7 +797,7 @@ export default function AddEmployee() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div className="space-y-1.5">
                   <Label className="text-xs font-medium">Organization *</Label>
-                  <Select value={formData.organizationId} onValueChange={(v) => updateFormData({ organizationId: v, branchId: '' })}>
+                  <Select value={formData.organizationId} onValueChange={(v) => updateFormData({ organizationId: v, branchId: '', managerId: '' })}>
                     <SelectTrigger className="h-9 text-sm"><SelectValue placeholder="Select organization" /></SelectTrigger>
                     <SelectContent>
                       {organizations.map(org => (
@@ -748,7 +808,7 @@ export default function AddEmployee() {
                 </div>
                 <div className="space-y-1.5">
                   <Label className="text-xs font-medium">Branch Location *</Label>
-                  <Select value={formData.branchId} onValueChange={(v) => updateFormData({ branchId: v })} disabled={!formData.organizationId}>
+                  <Select value={formData.branchId} onValueChange={(v) => updateFormData({ branchId: v, managerId: '' })} disabled={!formData.organizationId}>
                     <SelectTrigger className="h-9 text-sm"><SelectValue placeholder="Select branch" /></SelectTrigger>
                     <SelectContent>
                       {branches.map(branch => (
@@ -852,6 +912,7 @@ export default function AddEmployee() {
               additionalDocuments={formData.additionalDocuments}
               onUpdateDocument={updateDocument}
               onAddDocument={addDocument}
+              onRemoveDocument={removeDocument}
               onDocumentsSaved={() => setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }))}
             />
           )}
@@ -940,8 +1001,10 @@ export default function AddEmployee() {
                 className="text-xs border-amber-500/30 text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/20"
                 onClick={async () => {
                   setDuplicateWarningOpen(false);
-                  await saveBasicDetails();
+                  const record = await saveBasicDetails();
+                  if (record) await continueWithNewPerson(record);
                 }}
+                disabled={loading}
               >
                 Create Profile Anyway
               </Button>

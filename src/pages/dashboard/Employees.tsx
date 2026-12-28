@@ -9,7 +9,7 @@ import { Badge } from '@/components/ui/badge';
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { 
   UserPlus, Search, Upload, FileSignature, Users, 
-  UserCog, Settings, FileCheck, FileUp, Trash2, PlayCircle, Loader2, Settings2, X
+  UserCog, Settings, FileCheck, FileUp, Loader2, Settings2, X
 } from 'lucide-react';
 import EmployeeList from '@/components/employees/EmployeeList';
 import TeamManagement from '@/components/employees/TeamManagement';
@@ -19,22 +19,12 @@ import BulkUploadDialog from '@/components/employees/BulkUploadDialog';
 import BulkUploadedEmployees from '@/components/employees/BulkUploadedEmployees';
 import BulkUploadSettings from '@/components/employees/BulkUploadSettings';
 import OnboardingSettings from '@/components/employees/OnboardingSettings';
+import OnboardingManagement from '@/components/onboarding/OnboardingManagement';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
 import { NizaLoaderInline } from '@/components/ui/niza-loader';
-import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
 import { useNotificationCounts } from '@/hooks/useNotificationCounts';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { toast } from 'sonner';
 
 // Pending Accounts - shows only pending employee accounts
@@ -174,178 +164,6 @@ function PendingAccountsOnly() {
         </TableBody>
       </Table>
     </Card>
-  );
-}
-
-// Pending Onboardings - shows employees in onboarding
-function PendingOnboardings() {
-  const navigate = useNavigate();
-  const { user } = useAuth();
-  const [onboardingEmployees, setOnboardingEmployees] = useState<any[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
-  const [deleteId, setDeleteId] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetchOnboarding();
-  }, []);
-
-  const fetchOnboarding = async (retryCount = 0) => {
-    setIsLoading(true);
-    try {
-      const { data, error } = await supabase
-        .from('employees')
-        .select(`id, first_name, last_name, email, status, organization_id, branch_id, organization:organizations(name), branch:branches(name), onboarding:employee_onboarding(id, current_step, completed_at, contract_approved, contract_submitted_for_approval), contract_approval:contract_approvals(id, status)`)
-        .in('status', ['onboarding', 'awaiting_signature', 'awaiting_approval'])
-        .order('created_at', { ascending: false });
-      if (error) {
-        // Retry on transient errors
-        if (retryCount < 2 && (error.message?.includes('fetch') || error.message?.includes('503'))) {
-          await new Promise(r => setTimeout(r, 1000 * (retryCount + 1)));
-          return fetchOnboarding(retryCount + 1);
-        }
-        throw error;
-      }
-      // Approved contracts move to Approved Contracts. A contract still waiting for Super Admin approval
-      // stays here (labelled), otherwise the store would not see the person anywhere until it is approved.
-      const filtered = (data || []).filter(emp => {
-        const onb = emp.onboarding?.[0];
-        if (onb?.contract_approved) return false;
-        if ((emp.contract_approval || []).some((c: any) => c?.status === 'approved')) return false;
-        return true;
-      });
-      setOnboardingEmployees(filtered);
-    } catch (error: any) {
-      console.error('Failed to load pending onboardings:', error);
-      // Only show toast on final failure, not on every retry
-      if (onboardingEmployees.length === 0) {
-        toast.error('Failed to load pending onboardings. Please refresh the page.');
-      }
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  const handleDelete = async () => {
-    if (!deleteId) return;
-    try {
-      const { data: emp } = await supabase
-        .from('employees')
-        .select('*, organizations(id, name), branches(id, name)')
-        .eq('id', deleteId)
-        .maybeSingle();
-
-      if (emp) {
-        await getOrCreateEmployeeFolder(emp.id, emp, user?.id);
-      }
-
-      const { error } = await supabase.from('employees').delete().eq('id', deleteId);
-      if (error) throw error;
-      toast.success('Employee deleted. Folder preserved in Company Documents.');
-      setDeleteId(null);
-      fetchOnboarding();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
-  const isAwaitingApproval = (emp: any) =>
-    emp.status === 'awaiting_approval' ||
-    !!emp.onboarding?.[0]?.contract_submitted_for_approval ||
-    (emp.contract_approval || []).some((c: any) => c?.status === 'pending');
-
-  const getStepLabel = (emp: any) => {
-    if (isAwaitingApproval(emp)) return 'Contract sent: awaiting Super Admin approval';
-    const onb = emp.onboarding?.[0];
-    if (!onb) return 'Step 1: Basic Details';
-    if (emp.status === 'awaiting_approval') return 'Awaiting Contract Approval';
-    if (emp.status === 'awaiting_signature') return 'Awaiting Signature';
-    
-    const step = onb.current_step || 1;
-    const stepNames: Record<number, string> = {
-      1: 'Basic Details',
-      2: 'Application Form',
-      3: 'Starter Checklist',
-      4: 'Bank Details',
-      5: 'Verification Docs',
-      6: 'Contract'
-    };
-    return `Step ${step} of 6: ${stepNames[step] || 'In Progress'}`;
-  };
-
-  if (isLoading) return <div className="flex items-center justify-center py-12"><NizaLoaderInline /></div>;
-
-  if (onboardingEmployees.length === 0) {
-    return (
-      <Card className="p-12 text-center">
-        <Users className="h-12 w-12 mx-auto text-muted-foreground mb-4" />
-        <h3 className="text-lg font-semibold">No Pending Onboardings</h3>
-        <p className="text-muted-foreground">All employees have completed onboarding</p>
-      </Card>
-    );
-  }
-
-  return (
-    <>
-      <Card>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Employee</TableHead>
-              <TableHead>Branch</TableHead>
-              <TableHead>Progress</TableHead>
-              <TableHead>Actions</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {onboardingEmployees.map(emp => (
-              <TableRow key={emp.id}>
-                <TableCell>
-                  <div className="flex items-center gap-3">
-                    <Avatar><AvatarFallback className="bg-amber-500/10 text-amber-600">{emp.first_name?.charAt(0)}{emp.last_name?.charAt(0)}</AvatarFallback></Avatar>
-                    <div>
-                      <p className="font-medium">{emp.first_name} {emp.last_name}</p>
-                      <p className="text-sm text-muted-foreground">{emp.email}</p>
-                    </div>
-                  </div>
-                </TableCell>
-                <TableCell>{emp.branch?.name || '-'}</TableCell>
-                <TableCell>
-                  <Badge variant="secondary" className="bg-amber-500/10 text-amber-600">{getStepLabel(emp)}</Badge>
-                </TableCell>
-                <TableCell>
-                  {isAwaitingApproval(emp) ? (
-                    // Nothing for the store to do until the contract is approved or rejected
-                    <span className="text-xs text-muted-foreground">Waiting for approval</span>
-                  ) : (
-                  <div className="flex gap-1">
-                    <Button size="sm" variant="default" onClick={() => navigate(`/dashboard/onboarding/${emp.id}`)}>
-                      <PlayCircle className="h-3.5 w-3.5 mr-1" />Continue
-                    </Button>
-                    <Button size="sm" variant="outline" className="text-destructive hover:bg-destructive/10" onClick={() => setDeleteId(emp.id)}>
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                  )}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      </Card>
-
-      <AlertDialog open={!!deleteId} onOpenChange={() => setDeleteId(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete Employee?</AlertDialogTitle>
-            <AlertDialogDescription>This will permanently delete this employee and all their onboarding data.</AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground">Delete</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
-    </>
   );
 }
 
@@ -502,7 +320,7 @@ export default function Employees() {
         </TabsContent>
 
         <TabsContent value="pending-onboarding" className="mt-6">
-          <PendingOnboardings />
+          <OnboardingManagement showHeader={false} />
         </TabsContent>
 
         {showContractApprovals && (

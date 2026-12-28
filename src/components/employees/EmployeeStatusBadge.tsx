@@ -98,6 +98,14 @@ export const STATUS_CONFIG: Record<string, {
     borderColor: 'border-green-500/20',
     icon: CheckCircle
   },
+  on_leave: {
+    label: 'On Leave',
+    description: 'Employed, currently on leave',
+    color: 'text-sky-600',
+    bgColor: 'bg-sky-500/10',
+    borderColor: 'border-sky-500/20',
+    icon: Clock
+  },
   inactive: {
     label: 'Deactivated',
     description: 'Account deactivated',
@@ -143,5 +151,6 @@ export default function EmployeeStatusBadge({ status, size = 'default' }: Employ
 export const EMPLOYEE_STATUSES = [
   { value: 'all', label: 'All Status' },
   { value: 'active', label: 'Active' },
+  { value: 'on_leave', label: 'On Leave' },
   { value: 'inactive', label: 'Deactivated' },
 ];

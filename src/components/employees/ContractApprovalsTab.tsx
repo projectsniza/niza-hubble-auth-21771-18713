@@ -25,19 +25,22 @@ import { usePendingApprovals } from '@/hooks/useEmployees';
 import ContractApprovalDialog from '@/components/onboarding/ContractApprovalDialog';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/integrations/supabase/client';
+import { looksLikeSamePerson, missingContractFields } from '@/lib/onboardingRules';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 
 export default function ContractApprovalsTab() {
   const { user } = useAuth();
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedApproval, setSelectedApproval] = useState<any>(null);
-  const [awaitingCount, setAwaitingCount] = useState(0);
-  const [completedCount, setCompletedCount] = useState(0);
+  const [awaitingCount, setAwaitingCount] = useState<number | null>(null);
+  const [completedCount, setCompletedCount] = useState<number | null>(null);
+  const [resubmittingId, setResubmittingId] = useState<string | null>(null);
   const [approvalToDismiss, setApprovalToDismiss] = useState<any>(null);
   const [dismissing, setDismissing] = useState(false);
   const [editingContract, setEditingContract] = useState<any>(null);
   const [rejected, setRejected] = useState<any[]>([]);
   
-  const { pendingApprovals, isLoading, approveContract, rejectContract, dismissDuplicateApproval, refetch } = usePendingApprovals();
+  const { pendingApprovals, isLoading, error: loadError, approveContract, rejectContract, dismissDuplicateApproval, refetch } = usePendingApprovals();
 
   useEffect(() => {
     fetchStats();
@@ -59,40 +62,45 @@ export default function ContractApprovalsTab() {
   };
 
   const handleResubmit = async (approval: any) => {
-    const { error } = await supabase
-      .from('contract_approvals')
-      .update({ status: 'pending', rejection_reason: null, submitted_at: new Date().toISOString(), approved_by: null, approved_at: null })
-      .eq('id', approval.id);
-    if (error) {
-      toast.error('Could not resubmit: ' + error.message);
+    const missing = missingContractFields(approval.contract_content);
+    if (missing.length > 0) {
+      toast.error(`Use "Fix" to fill in first: ${missing.join(', ')}`);
       return;
     }
-    await supabase.from('employee_onboarding').update({ contract_submitted_for_approval: true }).eq('employee_id', approval.employee_id);
-    await supabase.from('employees').update({ status: 'awaiting_approval' }).eq('id', approval.employee_id);
-    toast.success('Contract is back in the pending list');
-    fetchRejected();
-    refetch?.();
+    setResubmittingId(approval.id);
+    try {
+      await updateRecord('contract_approvals', approval.id,
+        { status: 'pending', rejection_reason: null, submitted_at: new Date().toISOString(), approved_by: null, approved_at: null },
+        { status: 'rejected' });
+      const { error: stepError } = await supabase.from('employee_onboarding')
+        .update({ contract_submitted_for_approval: true }).eq('employee_id', approval.employee_id);
+      // Someone already working keeps their status
+      const { error: statusError } = await supabase.from('employees')
+        .update({ status: 'awaiting_approval' }).eq('id', approval.employee_id).in('status', ['pending', 'onboarding']);
+      if (stepError || statusError) throw stepError || statusError;
+      toast.success('Contract is back in the pending list');
+    } catch (error) {
+      toast.error('Could not resubmit: ' + changeErrorMessage(error, 'please try again'));
+    } finally {
+      setResubmittingId(null);
+      fetchRejected();
+      refetch?.();
+    }
   };
 
   const fetchStats = async () => {
-    try {
-      const { count: awaiting } = await supabase
-        .from('contract_approvals')
-        .select('*', { count: 'exact', head: true })
-        .eq('status', 'approved')
-        .is('signed_contract_path', null);
-
-      const { count: completed } = await supabase
-        .from('contract_approvals')
-        .select('*', { count: 'exact', head: true })
-        .eq('status', 'approved')
-        .not('signed_contract_path', 'is', null);
-
-      setAwaitingCount(awaiting || 0);
-      setCompletedCount(completed || 0);
-    } catch (e) {
-      console.error('Error fetching approval stats:', e);
-    }
+    const approved = () => supabase
+      .from('contract_approvals')
+      .select('*', { count: 'exact', head: true })
+      .eq('status', 'approved');
+    const [awaiting, completed] = await Promise.all([
+      approved().is('signed_contract_path', null),
+      approved().not('signed_contract_path', 'is', null),
+    ]);
+    if (awaiting.error || completed.error) console.error('Error fetching approval stats:', awaiting.error || completed.error);
+    // A dash, not 0, when a number is not known
+    setAwaitingCount(awaiting.error ? null : awaiting.count ?? 0);
+    setCompletedCount(completed.error ? null : completed.count ?? 0);
   };
 
   const handleApprove = async (signature: string, signatureType: string, signatureDate: string, employerName: string) => {
@@ -120,9 +128,18 @@ export default function ContractApprovalsTab() {
     if (!approvalToDismiss) return;
     setDismissing(true);
     try {
-      await dismissDuplicateApproval(approvalToDismiss.id);
+      if (approvalToDismiss.status === 'rejected') {
+        await deleteRecord('contract_approvals', approvalToDismiss.id, { status: 'rejected' });
+        toast.success('Rejected contract deleted');
+        fetchRejected();
+      } else {
+        const { success } = await dismissDuplicateApproval(approvalToDismiss.id);
+        if (!success) return; // keep the question open; the reason is on screen
+      }
       setApprovalToDismiss(null);
       fetchStats();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Could not delete this contract'));
     } finally {
       setDismissing(false);
     }
@@ -130,33 +147,12 @@ export default function ContractApprovalsTab() {
 
   const duplicateApprovalIds = useMemo(() => {
     const ids = new Set<string>();
-    for (let i = 0; i < pendingApprovals.length; i++) {
-      for (let j = i + 1; j < pendingApprovals.length; j++) {
-        const a = pendingApprovals[i];
-        const b = pendingApprovals[j];
-        const aFirst = (a.employee?.first_name || '').trim().toLowerCase();
-        const aLast = (a.employee?.last_name || '').trim().toLowerCase();
-        const bFirst = (b.employee?.first_name || '').trim().toLowerCase();
-        const bLast = (b.employee?.last_name || '').trim().toLowerCase();
-
-        const exactNameMatch = aFirst && bFirst && aFirst === bFirst && aLast && bLast && aLast === bLast;
-        const matchingLastNameAndBranch = Boolean(
-          aLast && bLast && aLast === bLast && 
-          a.employee?.branch?.name && b.employee?.branch?.name && 
-          a.employee.branch.name === b.employee.branch.name
-        );
-        const nameContained = Boolean(
-          (aLast.includes(bLast) || bLast.includes(aLast)) &&
-          a.employee?.branch?.name && b.employee?.branch?.name &&
-          a.employee.branch.name === b.employee.branch.name
-        );
-
-        if (exactNameMatch || matchingLastNameAndBranch || nameContained) {
-          ids.add(a.id);
-          ids.add(b.id);
-        }
+    pendingApprovals.forEach((a, i) => pendingApprovals.slice(i + 1).forEach(b => {
+      if (looksLikeSamePerson(a.employee, b.employee)) {
+        ids.add(a.id);
+        ids.add(b.id);
       }
-    }
+    }));
     return ids;
   }, [pendingApprovals]);
 
@@ -164,7 +160,7 @@ export default function ContractApprovalsTab() {
     const employee = approval.employee;
     if (!employee) return false;
     const fullName = `${employee.first_name} ${employee.last_name}`.toLowerCase();
-    return fullName.includes(searchQuery.toLowerCase());
+    return fullName.includes(searchQuery.trim().toLowerCase());
   });
 
   // Only Super Admin can see this tab
@@ -205,7 +201,7 @@ export default function ContractApprovalsTab() {
           <div className="flex items-center justify-between">
             <div>
               <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Approved & Awaiting Upload</p>
-              <p className="text-2xl font-bold mt-1 text-foreground">{awaitingCount}</p>
+              <p className="text-2xl font-bold mt-1 text-foreground">{awaitingCount ?? '-'}</p>
             </div>
             <div className="h-10 w-10 rounded-xl bg-blue-500/10 flex items-center justify-center text-blue-600">
               <FileSignature className="h-5 w-5" />
@@ -216,7 +212,7 @@ export default function ContractApprovalsTab() {
           <div className="flex items-center justify-between">
             <div>
               <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider">Fully Executed</p>
-              <p className="text-2xl font-bold mt-1 text-foreground">{completedCount}</p>
+              <p className="text-2xl font-bold mt-1 text-foreground">{completedCount ?? '-'}</p>
             </div>
             <div className="h-10 w-10 rounded-xl bg-emerald-500/10 flex items-center justify-center text-emerald-600">
               <CheckCircle2 className="h-5 w-5" />
@@ -239,7 +235,14 @@ export default function ContractApprovalsTab() {
       </div>
 
       {/* Approvals List */}
-      {filteredApprovals.length === 0 ? (
+      {loadError ? (
+        <Card className="p-12 text-center border space-y-3" role="alert">
+          <p className="text-sm font-semibold">Contracts waiting for approval could not be loaded</p>
+          <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+        </Card>
+      ) : filteredApprovals.length === 0 && searchQuery.trim() ? (
+        <Card className="p-12 text-center border text-sm text-muted-foreground">No contract waiting for approval matches "{searchQuery.trim()}"</Card>
+      ) : filteredApprovals.length === 0 ? (
         <Card className="p-12 text-center border">
           <Check className="h-10 w-10 mx-auto text-emerald-600 mb-3 bg-emerald-50 dark:bg-emerald-950/40 rounded-full p-2" />
           <h3 className="text-base font-semibold mb-1">All Approvals Clear</h3>
@@ -348,7 +351,10 @@ export default function ContractApprovalsTab() {
                   <Button variant="outline" size="sm" className="h-8 text-xs gap-1.5" onClick={() => setEditingContract(r)}>
                     <Pencil className="h-3.5 w-3.5" /> Fix
                   </Button>
-                  <Button size="sm" className="h-8 text-xs gap-1.5" onClick={() => handleResubmit(r)}>
+                  <Button variant="ghost" size="sm" className="h-8 text-xs text-destructive hover:bg-destructive/10" onClick={() => setApprovalToDismiss(r)} aria-label="Delete rejected contract">
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                  <Button size="sm" className="h-8 text-xs gap-1.5" disabled={resubmittingId === r.id} onClick={() => handleResubmit(r)}>
                     <RotateCcw className="h-3.5 w-3.5" /> Resubmit
                   </Button>
                 </div>
@@ -379,11 +385,11 @@ export default function ContractApprovalsTab() {
           <AlertDialogHeader>
             <div className="flex items-center gap-2 text-destructive">
               <Trash2 className="h-5 w-5" />
-              <AlertDialogTitle>Dismiss Duplicate Submission?</AlertDialogTitle>
+              <AlertDialogTitle>{approvalToDismiss?.status === 'rejected' ? 'Delete Rejected Contract?' : 'Dismiss Duplicate Submission?'}</AlertDialogTitle>
             </div>
             <AlertDialogDescription className="space-y-2 pt-1 text-left text-xs">
               <p className="text-foreground font-medium">
-                Are you sure you want to dismiss this contract approval submission for{' '}
+                Are you sure you want to {approvalToDismiss?.status === 'rejected' ? 'delete the rejected contract' : 'dismiss this contract approval submission'} for{' '}
                 <strong>
                   {approvalToDismiss?.employee?.first_name ? `${approvalToDismiss.employee.first_name} ` : ''}
                   {approvalToDismiss?.employee?.last_name || 'Employee'}
@@ -391,7 +397,7 @@ export default function ContractApprovalsTab() {
                 ?
               </p>
               <p className="text-muted-foreground">
-                This will delete the redundant approval request. The candidate's primary profile and active submissions will not be affected.
+                This contract is deleted for good. The employee's profile, forms and other contracts are not affected.
               </p>
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -402,15 +408,15 @@ export default function ContractApprovalsTab() {
             <AlertDialogAction
               disabled={dismissing}
               className="bg-destructive hover:bg-destructive/90 text-white font-medium"
-              onClick={handleDismissDuplicate}
+              onClick={(e) => { e.preventDefault(); handleDismissDuplicate(); }}
             >
               {dismissing ? (
                 <>
                   <Loader2 className="h-3.5 w-3.5 animate-spin mr-1.5" />
-                  Dismissing...
+                  Please wait...
                 </>
               ) : (
-                'Yes, Dismiss Duplicate'
+                approvalToDismiss?.status === 'rejected' ? 'Yes, Delete' : 'Yes, Dismiss Duplicate'
               )}
             </AlertDialogAction>
           </AlertDialogFooter>

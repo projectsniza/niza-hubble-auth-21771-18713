@@ -19,24 +19,13 @@ import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
 import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { parseEmployeeCsv } from '@/lib/employeeCsv';
+import { fetchAllPages } from '@/lib/supabasePagination';
 
 interface BulkUploadDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onSuccess: () => void;
-}
-
-interface ParsedEmployee {
-  first_name: string;
-  last_name: string;
-  email: string;
-  phone?: string;
-  job_title?: string;
-  department?: string;
-  date_of_birth?: string;
-  join_date?: string;
-  emergency_contact_name?: string;
-  emergency_contact_phone?: string;
 }
 
 export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: BulkUploadDialogProps) {
@@ -62,38 +51,13 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
-      if (!file.name.endsWith('.csv')) {
+      if (!file.name.toLowerCase().endsWith('.csv')) {
         toast.error('Please upload a CSV file');
         return;
       }
       setSelectedFile(file);
       setUploadResult(null);
     }
-  };
-
-  const parseCSV = (content: string): ParsedEmployee[] => {
-    const lines = content.split('\n').filter(line => line.trim());
-    if (lines.length < 2) return [];
-
-    const headers = lines[0].split(',').map(h => h.trim().toLowerCase().replace(/\s+/g, '_'));
-    const employees: ParsedEmployee[] = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const values = lines[i].split(',').map(v => v.trim().replace(/^"|"$/g, ''));
-      const employee: any = {};
-      
-      headers.forEach((header, index) => {
-        if (values[index]) {
-          employee[header] = values[index];
-        }
-      });
-
-      if (employee.first_name && employee.last_name && employee.email) {
-        employees.push(employee as ParsedEmployee);
-      }
-    }
-
-    return employees;
   };
 
   const handleUpload = async () => {
@@ -103,26 +67,45 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
     }
 
     setIsUploading(true);
-    const errors: string[] = [];
     let successCount = 0;
     let failedCount = 0;
 
     try {
       const content = await selectedFile.text();
-      const employees = parseCSV(content);
+      const parsed = parseEmployeeCsv(content);
+      const errors = parsed.problems;
+
+      // Someone already in the system is not added a second time
+      const known = parsed.employees.length === 0 ? [] : await fetchAllPages<{ id: string; email: string | null }>((from, to) =>
+        supabase.from('employees').select('id, email').order('id').range(from, to));
+      const knownEmails = new Set(known.map(e => (e.email || '').trim().toLowerCase()));
+      const employees = parsed.employees.filter(emp => {
+        if (!knownEmails.has(emp.email.toLowerCase())) return true;
+        errors.push(`${emp.first_name} ${emp.last_name}: ${emp.email} is already in the system`);
+        return false;
+      });
+      failedCount = errors.length;
 
       if (employees.length === 0) {
-        toast.error('No valid employees found in CSV');
-        setIsUploading(false);
+        setUploadResult({ success: 0, failed: failedCount, errors });
+        toast.error('Nobody was imported: no usable rows in this file');
         return;
       }
+
+      // Without these settings we do not know whether documents are needed before someone is active
+      const { data: enabledDocSettings, error: settingsError } = await supabase
+        .from('bulk_upload_document_settings')
+        .select('id')
+        .eq('enabled', true)
+        .limit(1);
+      if (settingsError) throw settingsError;
 
       // Create bulk upload record
       const { data: bulkUpload, error: bulkError } = await supabase
         .from('bulk_uploads')
         .insert({
           file_name: selectedFile.name,
-          total_records: employees.length,
+          total_records: employees.length + failedCount,
           uploaded_by: user?.id,
           organization_id: organizationId,
           branch_id: branchId,
@@ -133,13 +116,6 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
 
       if (bulkError) throw bulkError;
 
-      // Check if any bulk upload document settings are enabled
-      const { data: enabledDocSettings } = await supabase
-        .from('bulk_upload_document_settings')
-        .select('id')
-        .eq('enabled', true)
-        .limit(1);
-      
       const docsRequired = (enabledDocSettings && enabledDocSettings.length > 0);
       const employeeStatus = docsRequired ? 'pending' : 'active';
 
@@ -188,21 +164,26 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
       }
 
       // Update bulk upload record
-      await supabase
+      const { error: recordError } = await supabase
         .from('bulk_uploads')
         .update({
           processed_records: successCount,
           failed_records: failedCount,
-          status: failedCount === employees.length ? 'failed' : 'completed',
+          status: successCount === 0 ? 'failed' : 'completed',
           error_log: errors
         })
         .eq('id', bulkUpload.id);
+      if (recordError) console.error('Could not update the bulk upload record:', recordError);
 
       setUploadResult({ success: successCount, failed: failedCount, errors });
       
       if (successCount > 0) {
         toast.success(`Successfully imported ${successCount} employees`);
-        onSuccess();
+        // With rejected rows the window stays open, so the reasons can be read first
+        if (errors.length === 0) {
+          resetForm();
+          onSuccess();
+        }
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Unknown error';
@@ -223,12 +204,19 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
     URL.revokeObjectURL(url);
   };
 
-  const handleClose = () => {
+  const resetForm = () => {
     setSelectedFile(null);
     setUploadResult(null);
     setOrganizationId('');
     setBranchId('');
-    onOpenChange(false);
+  };
+
+  const handleClose = () => {
+    if (isUploading) return;
+    const imported = (uploadResult?.success || 0) > 0;
+    resetForm();
+    if (imported) onSuccess();
+    else onOpenChange(false);
   };
 
   return (
@@ -305,6 +293,7 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
                 type="file"
                 accept=".csv"
                 className="hidden"
+                onClick={(e) => { e.stopPropagation(); e.currentTarget.value = ''; }}
                 onChange={handleFileChange}
               />
             </Card>
@@ -324,12 +313,9 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
                   </p>
                   {uploadResult.errors.length > 0 && (
                     <ul className="mt-2 text-sm list-disc list-inside max-h-32 overflow-auto">
-                      {uploadResult.errors.slice(0, 5).map((err, i) => (
+                      {uploadResult.errors.map((err, i) => (
                         <li key={i}>{err}</li>
                       ))}
-                      {uploadResult.errors.length > 5 && (
-                        <li>...and {uploadResult.errors.length - 5} more errors</li>
-                      )}
                     </ul>
                   )}
                 </AlertDescription>
@@ -339,12 +325,12 @@ export default function BulkUploadDialog({ open, onOpenChange, onSuccess }: Bulk
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={handleClose}>
-            Cancel
+          <Button variant="outline" onClick={handleClose} disabled={isUploading}>
+            {uploadResult ? 'Close' : 'Cancel'}
           </Button>
           <Button 
             onClick={handleUpload} 
-            disabled={!selectedFile || !organizationId || !branchId || isUploading}
+            disabled={!selectedFile || !organizationId || !branchId || isUploading || !!uploadResult}
           >
             {isUploading ? (
               <>

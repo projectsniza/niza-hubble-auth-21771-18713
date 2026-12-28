@@ -49,6 +49,8 @@ import { useAuth } from '@/contexts/AuthContext';
 import { buildCompleteContractPdf } from '@/lib/onboardingPdfs';
 import ContractApprovalDialog from '@/components/onboarding/ContractApprovalDialog';
 import { employeeHasLeft } from '@/lib/employeeLeft';
+import { looksLikeSamePerson } from '@/lib/onboardingRules';
+import { deleteRecord } from '@/lib/recordChanges';
 import PostApprovalOnboarding from '@/components/onboarding/PostApprovalOnboarding';
 
 interface PendingApprovalItem {
@@ -127,6 +129,7 @@ export default function ContractWorkflowPopup() {
         .from('documents')
         .select('*')
         .eq('employee_id', employeeId)
+        .is('replaced_by_id', null)
         .order('created_at', { ascending: false });
       if (docError) throw docError;
       setSelectedApprovalForSign({ ...full, documents: docs || [] });
@@ -144,33 +147,12 @@ export default function ContractWorkflowPopup() {
   // Detect duplicate candidates in pending approvals list
   const duplicateApprovalIds = useMemo(() => {
     const ids = new Set<string>();
-    for (let i = 0; i < pendingApprovals.length; i++) {
-      for (let j = i + 1; j < pendingApprovals.length; j++) {
-        const a = pendingApprovals[i];
-        const b = pendingApprovals[j];
-        const aFirst = (a.employee?.first_name || '').trim().toLowerCase();
-        const aLast = (a.employee?.last_name || '').trim().toLowerCase();
-        const bFirst = (b.employee?.first_name || '').trim().toLowerCase();
-        const bLast = (b.employee?.last_name || '').trim().toLowerCase();
-
-        const exactNameMatch = aFirst && bFirst && aFirst === bFirst && aLast && bLast && aLast === bLast;
-        const matchingLastNameAndBranch = Boolean(
-          aLast && bLast && aLast === bLast && 
-          a.employee?.branch?.name && b.employee?.branch?.name && 
-          a.employee.branch.name === b.employee.branch.name
-        );
-        const nameContained = Boolean(
-          (aLast.includes(bLast) || bLast.includes(aLast)) &&
-          a.employee?.branch?.name && b.employee?.branch?.name &&
-          a.employee.branch.name === b.employee.branch.name
-        );
-
-        if (exactNameMatch || matchingLastNameAndBranch || nameContained) {
-          ids.add(a.id);
-          ids.add(b.id);
-        }
+    pendingApprovals.forEach((a, i) => pendingApprovals.slice(i + 1).forEach(b => {
+      if (looksLikeSamePerson(a.employee, b.employee)) {
+        ids.add(a.id);
+        ids.add(b.id);
       }
-    }
+    }));
     return ids;
   }, [pendingApprovals]);
 
@@ -178,12 +160,7 @@ export default function ContractWorkflowPopup() {
     if (!approvalToDismiss) return;
     setDismissing(true);
     try {
-      const { error } = await supabase
-        .from('contract_approvals')
-        .delete()
-        .eq('id', approvalToDismiss.id);
-
-      if (error) throw error;
+      await deleteRecord('contract_approvals', approvalToDismiss.id, { status: 'pending' });
 
       setPendingApprovals(prev => prev.filter(item => item.id !== approvalToDismiss.id));
       toast.success('Duplicate approval submission dismissed.');
@@ -311,7 +288,7 @@ export default function ContractWorkflowPopup() {
         // Exclude people who have left; completing their steps would make them active again
         if (employeeHasLeft(emp)) return false;
         // Exclude already active employees (completed all 3 stages)
-        return emp.status !== 'active';
+        return emp.status !== 'active' && emp.status !== 'on_leave';
       });
 
       setApprovedContracts(list);

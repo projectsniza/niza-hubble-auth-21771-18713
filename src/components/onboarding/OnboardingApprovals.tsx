@@ -13,7 +13,7 @@ export default function OnboardingApprovals() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedApproval, setSelectedApproval] = useState<any>(null);
   
-  const { pendingApprovals, isLoading, approveContract, rejectContract } = usePendingApprovals();
+  const { pendingApprovals, isLoading, error: loadError, refetch, approveContract, rejectContract } = usePendingApprovals();
 
   const handleApprove = async (signature: string, signatureType: string, signatureDate: string, employerName?: string) => {
     if (selectedApproval) {
@@ -34,7 +34,7 @@ export default function OnboardingApprovals() {
     const employee = approval.employee;
     if (!employee) return false;
     const fullName = `${employee.first_name} ${employee.last_name}`.toLowerCase();
-    return fullName.includes(searchQuery.toLowerCase());
+    return fullName.includes(searchQuery.trim().toLowerCase());
   });
 
   if (isLoading) {
@@ -64,7 +64,7 @@ export default function OnboardingApprovals() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-6 mb-8">
+      <div className="max-w-md mb-8">
         <Card className="p-6">
           <div className="flex items-center justify-between">
             <div>
@@ -77,20 +77,16 @@ export default function OnboardingApprovals() {
           </div>
         </Card>
 
-        <Card className="p-6">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-sm text-muted-foreground mb-1">Awaiting Signature</p>
-              <p className="text-3xl font-bold">{pendingApprovals.length}</p>
-            </div>
-            <div className="h-12 w-12 rounded-full bg-primary/10 flex items-center justify-center">
-              <Clock className="h-6 w-6 text-primary" />
-            </div>
-          </div>
-        </Card>
       </div>
 
-      {filteredApprovals.length === 0 ? (
+      {loadError ? (
+        <Card className="p-12 text-center space-y-3" role="alert">
+          <p className="font-semibold">Contracts waiting for approval could not be loaded</p>
+          <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+        </Card>
+      ) : filteredApprovals.length === 0 && searchQuery.trim() ? (
+        <Card className="p-12 text-center text-muted-foreground">No contract waiting for approval matches "{searchQuery.trim()}"</Card>
+      ) : filteredApprovals.length === 0 ? (
         <Card className="p-12 text-center">
           <CheckCircle className="h-12 w-12 mx-auto text-green-500 mb-4" />
           <h3 className="text-lg font-semibold mb-2">All caught up!</h3>

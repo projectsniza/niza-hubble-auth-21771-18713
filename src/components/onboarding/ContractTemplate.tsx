@@ -8,13 +8,17 @@ import { Textarea } from '@/components/ui/textarea';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { Download, Save, Send, PenTool, Upload, Type, ArrowLeft } from 'lucide-react';
+import { Download, Save, Send, PenTool, Upload, Type, ArrowLeft, Undo2 } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import { buildCompleteContractPdf } from '@/lib/onboardingPdfs';
 import { useAuth } from '@/contexts/AuthContext';
 import nizaLogo from '@/assets/niza-group-logo.png';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { missingContractFields } from '@/lib/onboardingRules';
+import { withdrawContract } from '@/lib/employeeRemoval';
 
 interface ContractTemplateProps {
   employeeId: string;
@@ -67,7 +71,7 @@ export default function ContractTemplate({
   onSave,
   onSubmit,
   onBack,
-  readOnly = false,
+  readOnly: viewOnly = false,
   isApprovalMode = false,
   contractApproval
 }: ContractTemplateProps) {
@@ -76,6 +80,11 @@ export default function ContractTemplate({
   const employeeCanvasRef = useRef<HTMLCanvasElement>(null);
   const [loading, setLoading] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
+  // Saving is only allowed once the saved contract was read: otherwise blanks would replace it.
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [savedContract, setSavedContract] = useState<{ status: string; rejection_reason: string | null } | null>(null);
+  // With the Super Admin, or approved: the terms are shown but cannot be typed over.
+  const readOnly = viewOnly || savedContract?.status === 'pending' || savedContract?.status === 'approved';
   const [showSignatureDialog, setShowSignatureDialog] = useState(false);
   const [signatureType, setSignatureType] = useState<'typed' | 'drawn' | 'uploaded'>('typed');
   const [typedSignature, setTypedSignature] = useState('');
@@ -109,6 +118,7 @@ export default function ContractTemplate({
 
   // Auto-fill organization details when organization changes
   useEffect(() => {
+    if (readOnly || loadState !== 'ready') return;
     if (selectedOrg?.vat_number && !contractData.vat_number) {
       setContractData(prev => ({ ...prev, vat_number: selectedOrg.vat_number || '' }));
     }
@@ -118,16 +128,17 @@ export default function ContractTemplate({
     if (selectedOrg?.address && !contractData.registered_office) {
       setContractData(prev => ({ ...prev, registered_office: selectedOrg.address || '' }));
     }
-  }, [selectedOrg]);
+  }, [selectedOrg, loadState, readOnly]);
 
   // Auto-fill place of work from branch address
   useEffect(() => {
+    if (readOnly || loadState !== 'ready') return;
     if (selectedBranch?.address) {
       if (!contractData.place_of_work) {
         setContractData(prev => ({ ...prev, place_of_work: selectedBranch.address || '' }));
       }
     }
-  }, [selectedBranch]);
+  }, [selectedBranch, loadState, readOnly]);
 
   useEffect(() => {
     loadSavedData();
@@ -137,40 +148,63 @@ export default function ContractTemplate({
     if (contractApproval?.contract_content) {
       setContractData(prev => ({ ...prev, ...(contractApproval.contract_content as unknown as ContractData) }));
       setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-    } else {
-      const { data } = await supabase
-        .from('contract_approvals')
-        .select('*')
-        .eq('employee_id', employeeId)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-
-      if (data?.contract_content) {
-        setContractData(prev => ({ ...prev, ...(data.contract_content as unknown as ContractData) }));
-        setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-        return;
-      }
-
-      // If no saved contract, try to auto-populate from Application Form
-      const { data: applicationData } = await supabase
-        .from('onboarding_form_responses')
-        .select('*')
-        .eq('employee_id', employeeId)
-        .eq('form_type', 'application_form')
-        .maybeSingle();
-
-      if (applicationData?.form_data) {
-        const appForm = applicationData.form_data as any;
-        setContractData(prev => ({
-          ...prev,
-          // Auto-populate address from Application Form if not already set
-          employee_address: prev.employee_address || appForm.address || '',
-          commencement_date: prev.commencement_date || appForm.start_date || '',
-          job_title: prev.job_title || appForm.position || '',
-        }));
-      }
+      setLoadState('ready');
+      return;
     }
+
+    setLoadState('loading');
+    const { data, error } = await supabase
+      .from('contract_approvals')
+      .select('*')
+      .eq('employee_id', employeeId)
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      console.error('Could not load the contract:', error);
+      setLoadState('failed');
+      return;
+    }
+    setSavedContract(data ? { status: data.status || 'draft', rejection_reason: data.rejection_reason } : null);
+
+    if (data?.contract_content) {
+      setContractData(prev => ({ ...prev, ...(data.contract_content as unknown as ContractData) }));
+      setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+      setLoadState('ready');
+      return;
+    }
+
+    // If no saved contract, try to auto-populate from Application Form
+    const { data: applicationData } = await supabase
+      .from('onboarding_form_responses')
+      .select('*')
+      .eq('employee_id', employeeId)
+      .eq('form_type', 'application_form')
+      .maybeSingle();
+
+    if (applicationData?.form_data) {
+      const appForm = applicationData.form_data as any;
+      setContractData(prev => ({
+        ...prev,
+        // Auto-populate address from Application Form if not already set
+        employee_address: prev.employee_address || appForm.address || '',
+        commencement_date: prev.commencement_date || appForm.start_date || '',
+        job_title: prev.job_title || appForm.position || '',
+      }));
+    }
+    setLoadState('ready');
+  };
+
+  // The contract names the employer, so its registered details follow the organization chosen.
+  const changeOrganization = (orgId: string) => {
+    const org = organizations.find(o => o.id === orgId);
+    setContractData(prev => ({
+      ...prev,
+      organization_id: orgId,
+      registered_number: org?.registration_number || '',
+      registered_office: org?.address || '',
+      vat_number: org?.vat_number || '',
+    }));
   };
 
   const updateField = (field: keyof ContractData, value: string) => {
@@ -199,13 +233,12 @@ export default function ContractTemplate({
     setLoading(true);
     try {
       const existing = await findEditableContract();
+      if (existing?.status === 'pending') {
+        throw new Error('This contract is with the Super Admin. Take it back first to change it.');
+      }
 
       if (existing) {
-        const { error } = await supabase
-          .from('contract_approvals')
-          .update({ contract_content: contractData as any })
-          .eq('id', existing.id);
-        if (error) throw error;
+        await updateRecord('contract_approvals', existing.id, { contract_content: contractData });
       } else {
         const { error } = await supabase
           .from('contract_approvals')
@@ -216,35 +249,40 @@ export default function ContractTemplate({
             status: 'draft'
           } as any);
         if (error) throw error;
+        setSavedContract({ status: 'draft', rejection_reason: null });
       }
 
       toast.success('Contract draft saved successfully');
       setSavedAt(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       onSave();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to save contract';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to save contract'));
     } finally {
       setLoading(false);
     }
   };
 
   const handleSubmitForApproval = async () => {
+    const missing = missingContractFields(contractData);
+    if (missing.length > 0) {
+      toast.error(`Please fill in before sending: ${missing.join(', ')}`);
+      return;
+    }
     setLoading(true);
     try {
       const existing = await findEditableContract();
 
-      if (existing) {
-        const { error } = await supabase
-          .from('contract_approvals')
-          .update({
-            contract_content: contractData as any,
-            status: 'pending',
-            rejection_reason: null,
-            submitted_at: new Date().toISOString()
-          })
-          .eq('id', existing.id);
-        if (error) throw error;
+      if (existing?.status === 'pending') {
+        // Already with the Super Admin (an earlier try stopped half way): the terms being reviewed stay
+        // as they are and only the steps below are finished.
+      } else if (existing) {
+        await updateRecord('contract_approvals', existing.id, {
+          contract_content: contractData,
+          status: 'pending',
+          rejection_reason: null,
+          submitted_by: user?.id,
+          submitted_at: new Date().toISOString()
+        });
       } else {
         const { error } = await supabase
           .from('contract_approvals')
@@ -264,19 +302,32 @@ export default function ContractTemplate({
         .eq('employee_id', employeeId);
       if (onbError) throw onbError;
 
+      // Someone already working keeps their status, or they would disappear from scheduling.
       const { error: empError } = await supabase
         .from('employees')
         .update({ status: 'awaiting_approval' })
-        .eq('id', employeeId);
+        .eq('id', employeeId)
+        .in('status', ['pending', 'onboarding']);
       if (empError) throw empError;
 
-      toast.success('Contract submitted for approval');
       onSubmit();
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Failed to submit for approval';
-      toast.error(message);
+      toast.error(changeErrorMessage(error, 'Failed to submit for approval'));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTakeBack = async () => {
+    setLoading(true);
+    try {
+      await withdrawContract(employeeId);
+      toast.success('The contract is back with you. Change it and send it again.');
+    } catch (error: unknown) {
+      toast.error(changeErrorMessage(error, 'Could not take the contract back'));
+    } finally {
+      setLoading(false);
+      loadSavedData();
     }
   };
 
@@ -422,6 +473,10 @@ export default function ContractTemplate({
     ctx.clearRect(0, 0, canvas.width, canvas.height);
   };
 
+  if (loadState !== 'ready') {
+    return <FormLoadNotice name="contract" failed={loadState === 'failed'} onRetry={loadSavedData} onBack={onBack} />;
+  }
+
   const handleDownloadPDF = async () => {
     try {
       toast.info('Generating complete contract PDF...');
@@ -471,6 +526,25 @@ export default function ContractTemplate({
 
   return (
     <div className="space-y-6">
+      {!viewOnly && savedContract?.status === 'rejected' && (
+        <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-4 text-sm" role="alert">
+          <p className="font-semibold text-destructive">The Super Admin sent this contract back</p>
+          <p className="mt-1"><span className="font-medium">Reason:</span> {savedContract.rejection_reason || 'No reason recorded'}</p>
+          <p className="mt-1 text-xs text-muted-foreground">Correct it below, then submit it again.</p>
+        </div>
+      )}
+      {!viewOnly && savedContract?.status === 'pending' && (
+        <div className="rounded-xl border border-amber-300 bg-amber-500/5 p-4 text-sm">
+          <p className="font-semibold">Waiting for Super Admin approval</p>
+          <p className="mt-1 text-xs text-muted-foreground">To change anything, use "Take back to edit" at the bottom, then submit it again.</p>
+        </div>
+      )}
+      {!viewOnly && savedContract?.status === 'approved' && (
+        <div className="rounded-xl border border-emerald-300 bg-emerald-500/5 p-4 text-sm">
+          <p className="font-semibold">This contract is approved</p>
+          <p className="mt-1 text-xs text-muted-foreground">Continue under Approved Contracts. Only a Super Admin can change its terms.</p>
+        </div>
+      )}
       {/* Guidance Banner */}
       {!isApprovalMode && (
         <div className="bg-slate-50 dark:bg-slate-900/50 border rounded-xl p-5">
@@ -525,7 +599,7 @@ export default function ContractTemplate({
               ) : (
                 <Select
                   value={contractData.organization_id}
-                  onValueChange={(v) => updateField('organization_id', v)}
+                  onValueChange={changeOrganization}
                 >
                   <SelectTrigger className="inline-flex w-auto min-w-[200px] h-7">
                     <SelectValue placeholder="Select organization" />
@@ -897,7 +971,7 @@ export default function ContractTemplate({
         </section>
 
         {/* Actions */}
-        {!readOnly && !isApprovalMode && (
+        {!viewOnly && !isApprovalMode && (
           <div className="flex flex-wrap justify-between items-center gap-4 mt-8 pt-6 border-t print:hidden">
             <div className="flex items-center gap-2">
               {onBack && (
@@ -912,14 +986,24 @@ export default function ContractTemplate({
               </Button>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="outline" size="sm" onClick={handleSave} disabled={loading} className="gap-2 text-xs h-9">
-                <Save className="h-3.5 w-3.5" />
-                Save Draft
-              </Button>
-              <Button size="sm" onClick={handleSubmitForApproval} disabled={loading} className="gap-2 text-xs h-9 px-5">
-                <Send className="h-3.5 w-3.5" />
-                {loading ? 'Submitting...' : 'Submit for Admin Approval'}
-              </Button>
+              {savedContract?.status === 'pending' && (
+                <Button variant="outline" size="sm" onClick={handleTakeBack} disabled={loading} className="gap-2 text-xs h-9">
+                  <Undo2 className="h-3.5 w-3.5" />
+                  Take back to edit
+                </Button>
+              )}
+              {savedContract?.status !== 'pending' && savedContract?.status !== 'approved' && (
+                <>
+                  <Button variant="outline" size="sm" onClick={handleSave} disabled={loading} className="gap-2 text-xs h-9">
+                    <Save className="h-3.5 w-3.5" />
+                    Save Draft
+                  </Button>
+                  <Button size="sm" onClick={handleSubmitForApproval} disabled={loading} className="gap-2 text-xs h-9 px-5">
+                    <Send className="h-3.5 w-3.5" />
+                    {loading ? 'Submitting...' : 'Submit for Admin Approval'}
+                  </Button>
+                </>
+              )}
             </div>
           </div>
         )}

@@ -18,6 +18,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import { changeErrorMessage, deleteRecord, updateRecord } from '@/lib/recordChanges';
 
 // Field types for form builder
 const fieldTypes = [
@@ -128,6 +130,24 @@ export default function OnboardingSettings() {
   const [signedDocMandatory, setSignedDocMandatory] = useState(true);
 
   const [isSaving, setIsSaving] = useState(false);
+  const [editingTemplate, setEditingTemplate] = useState<ContractTemplate | null>(null);
+  const [toDelete, setToDelete] = useState<{ table: string; id: string; name: string; note: string } | null>(null);
+  const [isDeleting, setIsDeleting] = useState(false);
+
+  const handleDelete = async () => {
+    if (!toDelete) return;
+    setIsDeleting(true);
+    try {
+      await deleteRecord(toDelete.table, toDelete.id);
+      toast.success(`${toDelete.name} deleted`);
+      setToDelete(null);
+      fetchData();
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Could not delete this'));
+    } finally {
+      setIsDeleting(false);
+    }
+  };
 
   // Fetch all data
   useEffect(() => {
@@ -138,10 +158,12 @@ export default function OnboardingSettings() {
     setIsLoading(true);
     try {
       // Fetch form settings
-      const { data: settings } = await supabase
+      const { data: settings, error: settingsError } = await supabase
         .from('onboarding_form_settings')
         .select('*')
         .order('form_order');
+      // A failed read is not an empty list: adding the defaults now would store them twice
+      if (settingsError) throw settingsError;
       
       // Create default settings if none exist
       if (!settings || settings.length === 0) {
@@ -174,11 +196,12 @@ export default function OnboardingSettings() {
       
       // Fetch fields for each page
       const pagesWithFields = await Promise.all((pages || []).map(async (page) => {
-        const { data: fields } = await supabase
+        const { data: fields, error: fieldsError } = await supabase
           .from('onboarding_page_fields')
           .select('*')
           .eq('page_id', page.id)
           .order('field_order');
+        if (fieldsError) throw fieldsError;
         return { ...page, fields: fields || [] };
       }));
       
@@ -222,11 +245,7 @@ export default function OnboardingSettings() {
       const existing = formSettings.find(s => s.form_type === formType && s.id);
       // Saves must be checked: a rejected save used to show "enabled" while nothing was stored.
       if (existing) {
-        const { error } = await supabase
-          .from('onboarding_form_settings')
-          .update({ enabled })
-          .eq('id', existing.id);
-        if (error) throw error;
+        await updateRecord('onboarding_form_settings', existing.id, { enabled });
       } else {
         const { data: created, error } = await supabase
           .from('onboarding_form_settings')
@@ -254,12 +273,7 @@ export default function OnboardingSettings() {
     setIsSaving(true);
     try {
       if (editingPage) {
-        const { error } = await supabase
-          .from('onboarding_custom_pages')
-          .update({ name: pageName, description: pageDescription })
-          .eq('id', editingPage.id);
-        
-        if (error) throw error;
+        await updateRecord('onboarding_custom_pages', editingPage.id, { name: pageName, description: pageDescription });
         toast.success('Page updated');
       } else {
         const maxOrder = Math.max(0, ...customPages.map(p => p.page_order));
@@ -283,29 +297,9 @@ export default function OnboardingSettings() {
     }
   };
 
-  const handleDeletePage = async (id: string) => {
-    try {
-      const { error } = await supabase
-        .from('onboarding_custom_pages')
-        .delete()
-        .eq('id', id);
-      
-      if (error) throw error;
-      toast.success('Page deleted');
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
   const handleTogglePage = async (id: string, enabled: boolean) => {
     try {
-      const { error } = await supabase
-        .from('onboarding_custom_pages')
-        .update({ enabled })
-        .eq('id', id);
-      
-      if (error) throw error;
+      await updateRecord('onboarding_custom_pages', id, { enabled });
       setCustomPages(pages => pages.map(p => p.id === id ? { ...p, enabled } : p));
     } catch (error: any) {
       toast.error(error.message);
@@ -316,15 +310,9 @@ export default function OnboardingSettings() {
     if (index === 0) return;
     const prevPage = customPages[index - 1];
     try {
-      await supabase
-        .from('onboarding_custom_pages')
-        .update({ page_order: prevPage.page_order })
-        .eq('id', page.id);
+      await updateRecord('onboarding_custom_pages', page.id, { page_order: prevPage.page_order });
       
-      await supabase
-        .from('onboarding_custom_pages')
-        .update({ page_order: page.page_order })
-        .eq('id', prevPage.id);
+      await updateRecord('onboarding_custom_pages', prevPage.id, { page_order: page.page_order });
       
       fetchData();
     } catch (error: any) {
@@ -336,15 +324,9 @@ export default function OnboardingSettings() {
     if (index === customPages.length - 1) return;
     const nextPage = customPages[index + 1];
     try {
-      await supabase
-        .from('onboarding_custom_pages')
-        .update({ page_order: nextPage.page_order })
-        .eq('id', page.id);
+      await updateRecord('onboarding_custom_pages', page.id, { page_order: nextPage.page_order });
       
-      await supabase
-        .from('onboarding_custom_pages')
-        .update({ page_order: page.page_order })
-        .eq('id', nextPage.id);
+      await updateRecord('onboarding_custom_pages', nextPage.id, { page_order: page.page_order });
       
       fetchData();
     } catch (error: any) {
@@ -362,17 +344,12 @@ export default function OnboardingSettings() {
     setIsSaving(true);
     try {
       if (editingField) {
-        const { error } = await supabase
-          .from('onboarding_page_fields')
-          .update({ 
+        await updateRecord('onboarding_page_fields', editingField.id, { 
             field_label: fieldLabel, 
             field_type: fieldType,
             is_required: fieldRequired,
             placeholder: fieldPlaceholder 
-          })
-          .eq('id', editingField.id);
-        
-        if (error) throw error;
+          });
         toast.success('Field updated');
       } else {
         const pageFields = selectedPageForFields.fields || [];
@@ -402,21 +379,6 @@ export default function OnboardingSettings() {
     }
   };
 
-  const handleDeleteField = async (id: string) => {
-    try {
-      const { error } = await supabase
-        .from('onboarding_page_fields')
-        .delete()
-        .eq('id', id);
-      
-      if (error) throw error;
-      toast.success('Field deleted');
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
   const resetFieldForm = () => {
     setFieldLabel('');
     setFieldType('text');
@@ -434,16 +396,20 @@ export default function OnboardingSettings() {
     
     setIsSaving(true);
     try {
-      const { error } = await supabase
-        .from('contract_templates')
-        .insert({ 
-          name: templateName, 
-          contract_type: templateType,
-          is_default: contractTemplates.length === 0
-        });
-      
-      if (error) throw error;
-      toast.success('Template created');
+      if (editingTemplate) {
+        await updateRecord('contract_templates', editingTemplate.id, { name: templateName.trim(), contract_type: templateType });
+        toast.success('Template updated');
+      } else {
+        const { error } = await supabase
+          .from('contract_templates')
+          .insert({ 
+            name: templateName.trim(), 
+            contract_type: templateType,
+            is_default: contractTemplates.length === 0
+          });
+        if (error) throw error;
+        toast.success('Template created');
+      }
       
       setIsTemplateDialogOpen(false);
       setTemplateName('');
@@ -499,21 +465,6 @@ export default function OnboardingSettings() {
     if (win) win.location.href = data.signedUrl; else window.location.href = data.signedUrl;
   };
 
-  const handleDeleteTemplate = async (id: string) => {
-    try {
-      const { error } = await supabase
-        .from('contract_templates')
-        .delete()
-        .eq('id', id);
-      
-      if (error) throw error;
-      toast.success('Template deleted');
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
   // Document Requirement CRUD
   const handleSaveDocument = async () => {
     if (!docName.trim()) {
@@ -524,18 +475,13 @@ export default function OnboardingSettings() {
     setIsSaving(true);
     try {
       if (editingDocument) {
-        const { error } = await supabase
-          .from('document_requirements')
-          .update({ 
+        await updateRecord('document_requirements', editingDocument.id, { 
             name: docName, 
             description: docDescription, 
             is_mandatory: docMandatory,
             requires_esignature: docRequiresEsignature,
             verification_message: docRequiresEsignature ? docVerificationMessage : null
-          })
-          .eq('id', editingDocument.id);
-        
-        if (error) throw error;
+          });
         toast.success('Document requirement updated');
       } else {
         const maxOrder = Math.max(0, ...documentRequirements.map(d => d.doc_order));
@@ -569,29 +515,9 @@ export default function OnboardingSettings() {
     }
   };
 
-  const handleDeleteDocument = async (id: string) => {
-    try {
-      const { error } = await supabase
-        .from('document_requirements')
-        .delete()
-        .eq('id', id);
-      
-      if (error) throw error;
-      toast.success('Document requirement removed');
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
   const handleToggleDocument = async (id: string, enabled: boolean) => {
     try {
-      const { error } = await supabase
-        .from('document_requirements')
-        .update({ enabled })
-        .eq('id', id);
-      
-      if (error) throw error;
+      await updateRecord('document_requirements', id, { enabled });
       setDocumentRequirements(docs => docs.map(d => d.id === id ? { ...d, enabled } : d));
     } catch (error: any) {
       toast.error(error.message);
@@ -608,16 +534,11 @@ export default function OnboardingSettings() {
     setIsSaving(true);
     try {
       if (editingSignedDoc) {
-        const { error } = await supabase
-          .from('signed_document_requirements')
-          .update({ 
+        await updateRecord('signed_document_requirements', editingSignedDoc.id, { 
             name: signedDocName, 
             description: signedDocDescription, 
             is_mandatory: signedDocMandatory
-          })
-          .eq('id', editingSignedDoc.id);
-        
-        if (error) throw error;
+          });
         toast.success('Signed document requirement updated');
       } else {
         const maxOrder = Math.max(0, ...signedDocRequirements.map(d => d.doc_order));
@@ -647,29 +568,9 @@ export default function OnboardingSettings() {
     }
   };
 
-  const handleDeleteSignedDoc = async (id: string) => {
-    try {
-      const { error } = await supabase
-        .from('signed_document_requirements')
-        .delete()
-        .eq('id', id);
-      
-      if (error) throw error;
-      toast.success('Signed document requirement removed');
-      fetchData();
-    } catch (error: any) {
-      toast.error(error.message);
-    }
-  };
-
   const handleToggleSignedDoc = async (id: string, enabled: boolean) => {
     try {
-      const { error } = await supabase
-        .from('signed_document_requirements')
-        .update({ enabled })
-        .eq('id', id);
-      
-      if (error) throw error;
+      await updateRecord('signed_document_requirements', id, { enabled });
       setSignedDocRequirements(docs => docs.map(d => d.id === id ? { ...d, enabled } : d));
     } catch (error: any) {
       toast.error(error.message);
@@ -864,7 +765,7 @@ export default function OnboardingSettings() {
                           variant="ghost"
                           size="sm"
                           className="h-5 w-5 p-0 text-destructive"
-                          onClick={() => handleDeleteField(field.id)}
+                          onClick={() => setToDelete({ table: 'onboarding_page_fields', id: field.id, name: field.field_label, note: 'The field is removed from its page.' })}
                         >
                           <Trash2 className="h-3 w-3" />
                         </Button>
@@ -928,7 +829,7 @@ export default function OnboardingSettings() {
                   variant="outline"
                   size="sm"
                   className="text-destructive hover:text-destructive"
-                  onClick={() => handleDeletePage(page.id)}
+                  onClick={() => setToDelete({ table: 'onboarding_custom_pages', id: page.id, name: page.name, note: 'The page and all its fields are deleted for good.' })}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>
@@ -964,7 +865,7 @@ export default function OnboardingSettings() {
             Manage contract templates with merge fields for auto-population
           </p>
         </div>
-        <Button onClick={() => { setTemplateName(''); setTemplateType('full_time'); setIsTemplateDialogOpen(true); }} className="gap-2">
+        <Button onClick={() => { setEditingTemplate(null); setTemplateName(''); setTemplateType('full_time'); setIsTemplateDialogOpen(true); }} className="gap-2">
           <Plus className="h-4 w-4" />
           Add Template
         </Button>
@@ -1028,12 +929,25 @@ export default function OnboardingSettings() {
                   <Eye className="h-4 w-4 mr-1" />
                   Preview
                 </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setEditingTemplate(template);
+                    setTemplateName(template.name);
+                    setTemplateType(template.contract_type);
+                    setIsTemplateDialogOpen(true);
+                  }}
+                >
+                  <Edit className="h-4 w-4 mr-1" />
+                  Edit
+                </Button>
                 {!template.is_default && (
                   <Button
                     variant="outline"
                     size="sm"
                     className="text-destructive hover:text-destructive"
-                    onClick={() => handleDeleteTemplate(template.id)}
+                    onClick={() => setToDelete({ table: 'contract_templates', id: template.id, name: template.name, note: 'The template is deleted for good.' })}
                   >
                     <Trash2 className="h-4 w-4" />
                   </Button>
@@ -1050,7 +964,7 @@ export default function OnboardingSettings() {
             <Button 
               variant="outline" 
               className="mt-4"
-              onClick={() => { setTemplateName(''); setTemplateType('full_time'); setIsTemplateDialogOpen(true); }}
+              onClick={() => { setEditingTemplate(null); setTemplateName(''); setTemplateType('full_time'); setIsTemplateDialogOpen(true); }}
             >
               Add your first template
             </Button>
@@ -1135,7 +1049,7 @@ export default function OnboardingSettings() {
                       variant="outline"
                       size="sm"
                       className="text-destructive hover:text-destructive"
-                      onClick={() => handleDeleteDocument(doc.id)}
+                      onClick={() => setToDelete({ table: 'document_requirements', id: doc.id, name: doc.name, note: 'It will no longer be asked for. Files already uploaded are kept.' })}
                     >
                       <Trash2 className="h-4 w-4" />
                     </Button>
@@ -1231,7 +1145,7 @@ export default function OnboardingSettings() {
                   variant="outline"
                   size="sm"
                   className="text-destructive hover:text-destructive"
-                  onClick={() => handleDeleteSignedDoc(doc.id)}
+                  onClick={() => setToDelete({ table: 'signed_document_requirements', id: doc.id, name: doc.name, note: 'It will no longer be asked for, and the record of who uploaded it is deleted. The files stay in Documents. To only stop asking for it, switch it off instead.' })}
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>
@@ -1403,7 +1317,7 @@ export default function OnboardingSettings() {
       <Dialog open={isTemplateDialogOpen} onOpenChange={setIsTemplateDialogOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Add Contract Template</DialogTitle>
+            <DialogTitle>{editingTemplate ? 'Edit Contract Template' : 'Add Contract Template'}</DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
@@ -1433,7 +1347,7 @@ export default function OnboardingSettings() {
             <Button variant="outline" onClick={() => setIsTemplateDialogOpen(false)}>Cancel</Button>
             <Button onClick={handleSaveTemplate} disabled={isSaving}>
               {isSaving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : null}
-              Create
+              {editingTemplate ? 'Update' : 'Create'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -1453,6 +1367,9 @@ export default function OnboardingSettings() {
                 value={docName}
                 onChange={(e) => setDocName(e.target.value)}
               />
+              {editingDocument && docName.trim() !== editingDocument.name && (
+                <p className="text-xs text-amber-600">People still in onboarding who uploaded this under the old name will be asked for it again.</p>
+              )}
             </div>
             <div className="space-y-2">
               <Label>Description (optional)</Label>
@@ -1544,6 +1461,21 @@ export default function OnboardingSettings() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={!!toDelete} onOpenChange={(open) => !open && !isDeleting && setToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {toDelete?.name}?</AlertDialogTitle>
+            <AlertDialogDescription>{toDelete?.note}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={isDeleting} onClick={(e) => { e.preventDefault(); handleDelete(); }} className="bg-destructive text-destructive-foreground">
+              {isDeleting ? 'Deleting...' : 'Delete'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

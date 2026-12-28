@@ -16,6 +16,8 @@ import OnboardingManagement from '@/components/onboarding/OnboardingManagement';
 import PostApprovalOnboarding from '@/components/onboarding/PostApprovalOnboarding';
 import EditApprovedContractDialog from '@/components/onboarding/EditApprovedContractDialog';
 import { buildCompleteContractPdf } from '@/lib/onboardingPdfs';
+import { deleteRecord } from '@/lib/recordChanges';
+import { employeeHasLeft } from '@/lib/employeeLeft';
 import {
   AlertDialog,
   AlertDialogAction,
@@ -40,6 +42,8 @@ interface ApprovedContract {
     first_name: string;
     last_name: string;
     status: string;
+    deactivation_reason?: string | null;
+    leaving_date?: string | null;
     address?: string | null;
     job_title?: string | null;
     join_date?: string | null;
@@ -56,6 +60,7 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
   const [isDeleting, setIsDeleting] = useState(false);
   const [contracts, setContracts] = useState<ApprovedContract[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     fetchApprovedContracts();
@@ -63,6 +68,7 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
 
   const fetchApprovedContracts = async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       const { data, error } = await supabase
         .from('contract_approvals')
@@ -80,6 +86,8 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
             first_name,
             last_name,
             status,
+            deactivation_reason,
+            leaving_date,
             address,
             job_title,
             join_date,
@@ -96,7 +104,7 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
       setContracts(data || []);
     } catch (error) {
       console.error('Error fetching contracts:', error);
-      toast.error('Could not load approved contracts');
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -106,11 +114,7 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
     if (!deletingContract) return;
     setIsDeleting(true);
     try {
-      const { error } = await supabase
-        .from('contract_approvals')
-        .delete()
-        .eq('id', deletingContract.id);
-      if (error) throw error;
+      await deleteRecord('contract_approvals', deletingContract.id);
       toast.success('Approved contract deleted');
       setDeletingContract(null);
       fetchApprovedContracts();
@@ -143,6 +147,15 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
     return (
       <div className="flex items-center justify-center py-8">
         <NizaLoaderInline />
+      </div>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <div className="text-center py-8 space-y-3" role="alert">
+        <p className="text-sm font-medium">Approved contracts could not be loaded</p>
+        <Button size="sm" variant="outline" onClick={fetchApprovedContracts}>Try again</Button>
       </div>
     );
   }
@@ -184,7 +197,9 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
               }
             </TableCell>
             <TableCell>
-              {contract.employee?.status === 'active' ? (
+              {employeeHasLeft(contract.employee) ? (
+                <Badge variant="outline">Left</Badge>
+              ) : contract.employee?.status === 'active' || contract.employee?.status === 'on_leave' ? (
                 <Badge className="bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400">
                   <CheckCircle2 className="h-3 w-3 mr-1" />
                   Completed
@@ -216,13 +231,14 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
                   <Download className="h-4 w-4 mr-1" />
                   Download
                 </Button>
-                {contract.employee?.status !== 'active' && (
+                {contract.employee && !employeeHasLeft(contract.employee) && (
                   <Button 
                     size="sm"
+                    variant={contract.employee.status === 'active' || contract.employee.status === 'on_leave' ? 'outline' : 'default'}
                     onClick={() => onSelectEmployee(contract.employee_id)}
                   >
                     <Upload className="h-4 w-4 mr-1" />
-                    Continue
+                    {contract.employee.status === 'active' || contract.employee.status === 'on_leave' ? 'Signed files' : 'Continue'}
                   </Button>
                 )}
                 {isSuperAdmin && (
@@ -258,8 +274,8 @@ function ApprovedContractsList({ onSelectEmployee }: { onSelectEmployee: (id: st
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction onClick={handleDeleteContract} disabled={isDeleting}>
+          <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={(e) => { e.preventDefault(); handleDeleteContract(); }} disabled={isDeleting}>
             {isDeleting ? 'Deleting...' : 'Delete'}
           </AlertDialogAction>
         </AlertDialogFooter>

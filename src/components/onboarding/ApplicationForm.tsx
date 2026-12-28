@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Checkbox } from '@/components/ui/checkbox';
 import { Download, Save, Plus, Trash2, ArrowLeft, AlertCircle } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import nizaLogo from '@/assets/niza-group-logo.png';
@@ -92,6 +93,8 @@ export default function ApplicationForm({
   const formRef = useRef<HTMLDivElement>(null);
   const [loading, setLoading] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
+  // Saving is only allowed once the saved answers were read: otherwise a blank form would replace them.
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [formData, setFormData] = useState<FormData>({
     organization_id: employeeData.organization_id,
@@ -145,12 +148,19 @@ export default function ApplicationForm({
   }, [employeeId]);
 
   const loadSavedData = async () => {
-    const { data } = await supabase
+    setLoadState('loading');
+    const { data, error: loadError } = await supabase
       .from('onboarding_form_responses')
       .select('*')
       .eq('employee_id', employeeId)
       .eq('form_type', 'application_form')
       .maybeSingle();
+    if (loadError) {
+      console.error('Could not load the saved application form:', loadError);
+      setLoadState('failed');
+      return;
+    }
+    setLoadState('ready');
 
     if (data?.form_data) {
       const savedData = data.form_data as unknown as FormData;
@@ -199,7 +209,8 @@ export default function ApplicationForm({
     }
   };
 
-  const validateForm = (): boolean => {
+  /** The first field that needs attention, or null when the form is complete. */
+  const validateForm = (): string | null => {
     const newErrors: ValidationErrors = {};
 
     // Section 1: Position - mandatory
@@ -261,7 +272,7 @@ export default function ApplicationForm({
     // Signature fields are optional - to be signed by employee while uploading
 
     setErrors(newErrors);
-    return Object.keys(newErrors).length === 0;
+    return Object.keys(newErrors)[0] || null;
   };
 
   const selectedOrg = organizations.find(o => o.id === formData.organization_id);
@@ -324,10 +335,10 @@ export default function ApplicationForm({
   };
 
   const handleSaveAndContinue = async () => {
-    if (!validateForm()) {
+    const firstErrorKey = validateForm();
+    if (firstErrorKey) {
       toast.error('Please fill in all required fields');
       // Scroll to first error
-      const firstErrorKey = Object.keys(errors)[0];
       const errorElement = document.querySelector(`[data-field="${firstErrorKey}"]`);
       if (errorElement) {
         errorElement.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -350,6 +361,10 @@ export default function ApplicationForm({
     const year = date.getFullYear();
     return `${day}/${month}/${year}`;
   };
+
+  if (loadState !== 'ready') {
+    return <FormLoadNotice name="application form" failed={loadState === 'failed'} onRetry={loadSavedData} onBack={onBack} />;
+  }
 
   const handleDownloadPDF = async () => {
     const doc = new jsPDF();

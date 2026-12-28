@@ -13,7 +13,7 @@ import {
 import { Avatar, AvatarFallback } from '@/components/ui/avatar';
 import { 
   Upload, FileText, Check, X, Loader2, User, Building, MapPin, 
-  Calendar, AlertCircle, CheckCircle2, Trash2
+  Calendar, AlertCircle, CheckCircle2, Trash2, Pencil, Eye
 } from 'lucide-react';
 import {
   AlertDialog,
@@ -30,7 +30,12 @@ import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
 import { format } from 'date-fns';
 import { useAuth } from '@/contexts/AuthContext';
+import EditEmployeeDialog from '@/components/employees/EditEmployeeDialog';
 import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { openStoredFile, saveEmployeeDocument } from '@/lib/employeeDocuments';
+import { removeEmployee, REMOVAL_MESSAGE } from '@/lib/employeeRemoval';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { chunkValues } from '@/lib/supabasePagination';
 
 interface BulkEmployee {
   id: string;
@@ -64,7 +69,6 @@ interface UploadedDoc {
   uploaded: boolean;
   document_id?: string;
   expiry_date: string;
-  follow_up_date: string;
 }
 
 export default function BulkUploadedEmployees() {
@@ -81,6 +85,9 @@ export default function BulkUploadedEmployees() {
   const [isActivatingAll, setIsActivatingAll] = useState(false);
 
   const [docsEnabled, setDocsEnabled] = useState<boolean | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [editingEmployee, setEditingEmployee] = useState<any>(null);
 
   useEffect(() => {
     fetchData();
@@ -88,13 +95,15 @@ export default function BulkUploadedEmployees() {
 
   const fetchData = async () => {
     setIsLoading(true);
+    setLoadFailed(false);
     try {
       // Fetch document requirements from bulk upload settings FIRST
       // so we know the mode before rendering
-      const { data: allSettings } = await supabase
+      const { data: allSettings, error: settingsError } = await supabase
         .from('bulk_upload_document_settings')
         .select('*')
         .order('doc_order');
+      if (settingsError) throw settingsError;
 
       const enabledSettings = (allSettings || []).filter(d => d.enabled === true);
       setDocsEnabled(enabledSettings.length > 0);
@@ -122,79 +131,98 @@ export default function BulkUploadedEmployees() {
       if (empError) throw empError;
       setEmployees(empData || []);
     } catch (error: any) {
+      setLoadFailed(true);
       toast.error('Failed to load data: ' + error.message);
     } finally {
       setIsLoading(false);
     }
   };
 
+  /** Only people still waiting are changed; gives back how many really were. */
+  const activate = async (ids: string[]) => {
+    let changed = 0;
+    for (const batch of chunkValues(ids)) {
+      const { data, error } = await supabase
+        .from('employees')
+        .update({ status: 'active' })
+        .in('id', batch)
+        .eq('status', 'pending')
+        .select('id');
+      if (error) throw error;
+      changed += data?.length || 0;
+    }
+    if (changed === 0) throw new Error('nobody was changed. Your account may not be allowed to, or they are already active.');
+    return changed;
+  };
+
   const handleActivateAll = async () => {
     if (employees.length === 0) return;
     setIsActivatingAll(true);
     try {
-      const ids = employees.map(e => e.id);
-      const { error } = await supabase
-        .from('employees')
-        .update({ status: 'active' })
-        .in('id', ids);
-      if (error) throw error;
-      toast.success(`${ids.length} employees activated and moved to Pending Accounts`);
-      fetchData();
+      const changed = await activate(employees.map(e => e.id));
+      if (changed < employees.length) toast.warning(`${changed} of ${employees.length} employees activated`);
+      else toast.success(`${changed} employees activated and moved to Pending Accounts`);
     } catch (error: any) {
       toast.error('Failed to activate: ' + error.message);
     } finally {
       setIsActivatingAll(false);
+      fetchData();
     }
   };
 
   const handleActivateSingle = async (employeeId: string) => {
+    setBusyId(employeeId);
     try {
-      const { error } = await supabase
-        .from('employees')
-        .update({ status: 'active' })
-        .eq('id', employeeId);
-      if (error) throw error;
+      await activate([employeeId]);
       toast.success('Employee activated and moved to Pending Accounts');
       fetchData();
     } catch (error: any) {
       toast.error('Failed to activate: ' + error.message);
+    } finally {
+      setBusyId(null);
     }
   };
 
   const handleDeleteEmployee = async () => {
     if (!deleteId) return;
+    setBusyId(deleteId);
     try {
-      // 1. Fetch employee to ensure their folder exists in Company Documents before deleting
-      const { data: emp } = await supabase
-        .from('employees')
-        .select('*, organizations(id, name), branches(id, name)')
-        .eq('id', deleteId)
-        .maybeSingle();
-
-      if (emp) {
-        await getOrCreateEmployeeFolder(emp.id, emp, user?.id);
-      }
-
-      // 2. Delete employee record; folder and documents are preserved permanently in Company Documents with "Deleted Employee" badge
-      const { error } = await supabase.from('employees').delete().eq('id', deleteId);
-      if (error) throw error;
-      toast.success('Employee deleted. Folder preserved in Company Documents.');
+      toast.success(REMOVAL_MESSAGE[await removeEmployee(deleteId, user?.id)]);
       setDeleteId(null);
       fetchData();
     } catch (error: any) {
       toast.error('Failed to delete: ' + error.message);
+    } finally {
+      setBusyId(null);
     }
   };
 
+  const openEditDialog = async (employeeId: string) => {
+    setBusyId(employeeId);
+    const { data, error } = await supabase.from('employees').select('*').eq('id', employeeId).maybeSingle();
+    setBusyId(null);
+    if (error || !data) {
+      toast.error('Could not open this employee. Please try again.');
+      return;
+    }
+    setEditingEmployee(data);
+  };
+
   const openUploadDialog = async (employee: BulkEmployee) => {
-    setSelectedEmployee(employee);
-    
-    // Fetch existing documents for this employee
-    const { data: existingDocuments } = await supabase
+    setBusyId(employee.id);
+    // Current documents, newest first (replaced ones are history)
+    const { data: existingDocuments, error } = await supabase
       .from('documents')
       .select('*')
-      .eq('employee_id', employee.id);
-    
+      .eq('employee_id', employee.id)
+      .is('replaced_by_id', null)
+      .order('created_at', { ascending: false });
+    setBusyId(null);
+    if (error) {
+      toast.error('Could not load the documents already uploaded. Please try again.');
+      return;
+    }
+    setSelectedEmployee(employee);
     setExistingDocs(existingDocuments || []);
     
     // Initialize upload state
@@ -206,16 +234,22 @@ export default function BulkUploadedEmployees() {
         uploaded: !!existing,
         document_id: existing?.id,
         expiry_date: existing?.expiry_date || '',
-        follow_up_date: existing?.follow_up_date || ''
       };
     }));
     
     setIsDialogOpen(true);
   };
 
+  const existingFor = (doc: UploadedDoc) => existingDocs.find(d => d.id === doc.document_id);
+  const isChanged = (doc: UploadedDoc) =>
+    !!doc.file || (doc.uploaded && doc.expiry_date !== (existingFor(doc)?.expiry_date || ''));
+
   const handleFileSelect = (requirementId: string, file: File | null) => {
     setUploadedDocs(prev => prev.map(doc => 
-      doc.requirement_id === requirementId ? { ...doc, file } : doc
+      // The old document's date does not belong to its replacement; without a new file it comes back
+      doc.requirement_id === requirementId
+        ? { ...doc, file, expiry_date: doc.uploaded ? (file ? '' : existingFor(doc)?.expiry_date || '') : doc.expiry_date }
+        : doc
     ));
   };
 
@@ -227,86 +261,69 @@ export default function BulkUploadedEmployees() {
 
   const handleUploadDocuments = async () => {
     if (!selectedEmployee) return;
-    
-    const filesToUpload = uploadedDocs.filter(d => d.file && !d.uploaded);
-    if (filesToUpload.length === 0) {
-      toast.info('No new files to upload');
+    const changes = uploadedDocs.filter(isChanged);
+    const missing = documentRequirements.filter(r => r.is_mandatory
+      && !uploadedDocs.some(d => d.requirement_id === r.id && (d.uploaded || d.file)));
+    if (changes.length === 0 && missing.length > 0) {
+      toast.info(`Still needed: ${missing.map(r => r.name).join(', ')}`);
       return;
     }
 
     setIsUploading(true);
     try {
-      // Find the employee's folder
-      const { data: folderData } = await supabase
-        .from('folders')
-        .select('id')
-        .eq('employee_id', selectedEmployee.id)
-        .eq('folder_type', 'employee')
-        .maybeSingle();
+      const folderId = changes.some(d => d.file)
+        ? await getOrCreateEmployeeFolder(selectedEmployee.id, undefined, user?.id)
+        : null;
 
-      const folderId = folderData?.id || null;
-
-      for (const doc of filesToUpload) {
-        if (!doc.file) continue;
-        
+      for (const doc of changes) {
         const requirement = documentRequirements.find(r => r.id === doc.requirement_id);
         if (!requirement) continue;
-
-        // Upload file to storage
-        const fileExt = doc.file.name.split('.').pop();
-        const filePath = `employees/${selectedEmployee.id}/documents/${requirement.name.replace(/\s+/g, '_')}_${Date.now()}.${fileExt}`;
-        
-        const { error: uploadError } = await supabase.storage
-          .from('documents')
-          .upload(filePath, doc.file);
-
-        if (uploadError) throw uploadError;
-
-        // Create document record linked to employee folder
-        const { error: docError } = await supabase
-          .from('documents')
-          .insert({
+        let saved: any;
+        if (doc.file) {
+          const result = await saveEmployeeDocument({
+            employeeId: selectedEmployee.id,
+            folderId,
             title: requirement.name,
-            file_name: doc.file.name,
-            file_path: filePath,
-            file_type: doc.file.type,
-            file_size: doc.file.size,
-            employee_id: selectedEmployee.id,
-            folder_id: folderId,
-            expiry_date: doc.expiry_date || null
+            file: doc.file,
+            path: `employees/${selectedEmployee.id}/documents/${requirement.name.replace(/[^a-z0-9]/gi, '_')}_${Date.now()}`,
+            userId: user?.id,
+            replacesIds: doc.document_id ? [doc.document_id] : [],
+            extra: { expiry_date: doc.expiry_date || null },
           });
-
-        if (docError) throw docError;
+          if (result.replaceFailed) toast.warning(`The new ${requirement.name} is saved, but the old one could not be marked as replaced.`);
+          saved = result.document;
+        } else {
+          await updateRecord('documents', doc.document_id!, { expiry_date: doc.expiry_date || null });
+          saved = { ...existingFor(doc), expiry_date: doc.expiry_date || null };
+        }
+        // Marked as done straight away, so a retry after an error never uploads it twice
+        setExistingDocs(prev => [saved, ...prev.filter(d => d.id !== saved.id)]);
+        setUploadedDocs(prev => prev.map(d => d.requirement_id === doc.requirement_id
+          ? { ...d, file: null, uploaded: true, document_id: saved.id, expiry_date: saved.expiry_date || '' }
+          : d));
       }
 
-      toast.success('Documents uploaded successfully');
-      
-      // Check if all mandatory docs are uploaded
-      const mandatoryReqs = documentRequirements.filter(r => r.is_mandatory);
-      const { data: allDocs } = await supabase
-        .from('documents')
-        .select('title')
-        .eq('employee_id', selectedEmployee.id);
-      
-      const uploadedTitles = new Set(allDocs?.map(d => d.title) || []);
-      const allMandatoryUploaded = mandatoryReqs.every(r => uploadedTitles.has(r.name));
-      
-      if (allMandatoryUploaded) {
-        // Update employee status to active
-        await supabase
-          .from('employees')
-          .update({ status: 'active' })
-          .eq('id', selectedEmployee.id);
-        
+      if (missing.length === 0) {
+        await activate([selectedEmployee.id]);
         toast.success('All mandatory documents uploaded. Employee is now active!');
+      } else {
+        toast.success(`Saved. Still needed: ${missing.map(r => r.name).join(', ')}`);
       }
 
       setIsDialogOpen(false);
       fetchData();
     } catch (error: any) {
-      toast.error('Upload failed: ' + error.message);
+      toast.error('Could not finish: ' + error.message);
     } finally {
       setIsUploading(false);
+    }
+  };
+
+  const handleViewDocument = async (filePath: string) => {
+    try {
+      await openStoredFile(filePath);
+    } catch (error) {
+      toast.error('Could not open document: ' + changeErrorMessage(error, 'File not found'));
     }
   };
 
@@ -341,7 +358,7 @@ export default function BulkUploadedEmployees() {
                   : 'Employees added via bulk upload — no document requirements configured, activate to move to Pending Accounts'}
               </CardDescription>
             </div>
-            {employees.length > 0 && !docsEnabled && (
+            {employees.length > 0 && docsEnabled === false && (
               <Button onClick={handleActivateAll} disabled={isActivatingAll} className="gap-2">
                 {isActivatingAll ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
                 Activate All ({employees.length})
@@ -350,7 +367,12 @@ export default function BulkUploadedEmployees() {
           </div>
         </CardHeader>
         <CardContent>
-          {employees.length === 0 ? (
+          {loadFailed ? (
+            <div className="text-center py-12 space-y-3" role="alert">
+              <p className="font-medium">Bulk uploaded employees could not be loaded</p>
+              <Button size="sm" variant="outline" onClick={fetchData}>Try again</Button>
+            </div>
+          ) : employees.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground">
               <CheckCircle2 className="h-12 w-12 mx-auto mb-4 opacity-50" />
               <p className="text-lg font-medium">No pending bulk uploads</p>
@@ -376,7 +398,7 @@ export default function BulkUploadedEmployees() {
                       <div className="flex items-center gap-3">
                         <Avatar className="h-9 w-9">
                           <AvatarFallback className="bg-primary/10 text-primary">
-                            {employee.first_name[0]}{employee.last_name[0]}
+                            {employee.first_name?.[0]}{employee.last_name?.[0]}
                           </AvatarFallback>
                         </Avatar>
                         <div>
@@ -413,17 +435,21 @@ export default function BulkUploadedEmployees() {
                     <TableCell className="text-right">
                       <div className="flex gap-2 justify-end">
                         {docsEnabled ? (
-                          <Button size="sm" onClick={() => openUploadDialog(employee)}>
+                          <Button size="sm" disabled={busyId === employee.id} onClick={() => openUploadDialog(employee)}>
                             <Upload className="h-4 w-4 mr-2" />
                             Upload Docs
                           </Button>
                         ) : (
-                          <Button size="sm" onClick={() => handleActivateSingle(employee.id)}>
+                          <Button size="sm" disabled={busyId === employee.id} onClick={() => handleActivateSingle(employee.id)}>
                             <CheckCircle2 className="h-4 w-4 mr-2" />
                             Activate
                           </Button>
                         )}
-                        <Button size="sm" variant="outline" className="text-destructive hover:bg-destructive/10" onClick={() => setDeleteId(employee.id)}>
+                        <Button size="sm" variant="outline" disabled={busyId === employee.id} onClick={() => openEditDialog(employee.id)}>
+                          <Pencil className="h-4 w-4 mr-2" />
+                          Edit
+                        </Button>
+                        <Button size="sm" variant="outline" className="text-destructive hover:bg-destructive/10" onClick={() => setDeleteId(employee.id)} aria-label="Delete employee">
                           <Trash2 className="h-4 w-4" />
                         </Button>
                       </div>
@@ -481,16 +507,20 @@ export default function BulkUploadedEmployees() {
                         </div>
                         
                         <div className="flex items-center gap-2">
-                          {status === 'uploaded' ? (
-                            <Button variant="outline" size="sm" disabled>
-                              <Check className="h-4 w-4 mr-1" />
-                              Done
-                            </Button>
-                          ) : (
                             <div className="flex flex-col gap-3 w-full">
                               <div className="flex items-center gap-2 justify-end">
+                                {existingFor(docState!) && !docState?.file && (
+                                  <Button type="button" variant="outline" size="sm" onClick={() => handleViewDocument(existingFor(docState!).file_path)}>
+                                    <Eye className="h-4 w-4 mr-2" />
+                                    View
+                                  </Button>
+                                )}
+                                {docState?.file && (
+                                  <Button type="button" variant="ghost" size="sm" onClick={() => handleFileSelect(requirement.id, null)}>Clear</Button>
+                                )}
                                 <Input
                                   type="file"
+                                  onClick={(e) => { e.currentTarget.value = ''; }}
                                   id={`file-${requirement.id}`}
                                   className="hidden"
                                   onChange={(e) => handleFileSelect(requirement.id, e.target.files?.[0] || null)}
@@ -501,7 +531,7 @@ export default function BulkUploadedEmployees() {
                                   className="cursor-pointer inline-flex items-center justify-center rounded-md text-sm font-medium ring-offset-background transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 border border-input bg-background hover:bg-accent hover:text-accent-foreground h-9 px-3"
                                 >
                                   <Upload className="h-4 w-4 mr-2" />
-                                  Select File
+                                  {docState?.uploaded ? 'Replace' : 'Select File'}
                                 </Label>
                               </div>
                               {docState?.file && (
@@ -524,7 +554,6 @@ export default function BulkUploadedEmployees() {
                                 </div>
                               </div>
                             </div>
-                          )}
                         </div>
                       </div>
                     </CardContent>
@@ -540,17 +569,17 @@ export default function BulkUploadedEmployees() {
             </Button>
             <Button 
               onClick={handleUploadDocuments} 
-              disabled={isUploading || uploadedDocs.every(d => d.uploaded || !d.file)}
+              disabled={isUploading || documentRequirements.length === 0}
             >
               {isUploading ? (
                 <>
                   <Loader2 className="h-4 w-4 mr-2 animate-spin" />
-                  Uploading...
+                  Saving...
                 </>
               ) : (
                 <>
                   <Upload className="h-4 w-4 mr-2" />
-                  Upload Selected
+                  Save
                 </>
               )}
             </Button>
@@ -558,18 +587,25 @@ export default function BulkUploadedEmployees() {
         </DialogContent>
       </Dialog>
 
+      <EditEmployeeDialog
+        open={!!editingEmployee}
+        onOpenChange={(open) => !open && setEditingEmployee(null)}
+        employee={editingEmployee}
+        onSuccess={fetchData}
+      />
+
       {/* Delete Confirmation */}
       <AlertDialog open={!!deleteId} onOpenChange={() => setDeleteId(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Employee?</AlertDialogTitle>
             <AlertDialogDescription>
-              This will permanently delete this bulk uploaded employee and any uploaded documents. This action cannot be undone.
+              This employee is deleted for good. Uploaded documents stay in Company Documents. Someone who already has timesheets is deactivated instead, so their history is kept.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteEmployee} className="bg-destructive text-destructive-foreground">Delete</AlertDialogAction>
+            <AlertDialogAction disabled={!!busyId} onClick={(e) => { e.preventDefault(); handleDeleteEmployee(); }} className="bg-destructive text-destructive-foreground">{busyId ? 'Deleting...' : 'Delete'}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

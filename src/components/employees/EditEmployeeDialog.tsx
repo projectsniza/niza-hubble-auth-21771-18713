@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { supabase } from '@/integrations/supabase/client';
+import { updateRecord } from '@/lib/recordChanges';
 import { useOrganizations, useBranches } from '@/hooks/useOrganizations';
 import { useAuth } from '@/contexts/AuthContext';
 import { logActivity } from '@/hooks/useActivityLogs';
@@ -88,6 +89,10 @@ export default function EditEmployeeDialog({
       toast.error('First name, last name, and email are required');
       return;
     }
+    if (canMove && formData.organization_id !== (employee.organization_id || '') && !formData.branch_id) {
+      toast.error('Select a branch for the new organization');
+      return;
+    }
 
     setIsSubmitting(true);
     try {
@@ -132,8 +137,7 @@ export default function EditEmployeeDialog({
         }
       }
 
-      const { error } = await supabase.from('employees').update(update).eq('id', employee.id);
-      if (error) throw error;
+      await updateRecord('employees', employee.id, update);
 
       // Ending employment blocks the login; any other status restores it.
       if (canMove && formData.status !== employee.status && employee.user_id) {
@@ -165,7 +169,7 @@ export default function EditEmployeeDialog({
       onSuccess();
       onOpenChange(false);
     } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : 'Unknown error';
+      const message = (error as { message?: string } | null)?.message || 'Unknown error';
       toast.error('Failed to update employee: ' + message);
     } finally {
       setIsSubmitting(false);
@@ -340,6 +344,9 @@ export default function EditEmployeeDialog({
                   <SelectContent>
                     <SelectItem value="pending">Pending</SelectItem>
                     <SelectItem value="onboarding">Onboarding</SelectItem>
+                    {/* Set by the contract steps, so only shown for someone who is at that stage */}
+                    {employee?.status === 'awaiting_approval' && <SelectItem value="awaiting_approval">Waiting Approval</SelectItem>}
+                    {employee?.status === 'awaiting_signature' && <SelectItem value="awaiting_signature">Awaiting Signature</SelectItem>}
                     <SelectItem value="active">Active</SelectItem>
                     <SelectItem value="on_leave">On Leave</SelectItem>
                     <SelectItem value="inactive">Inactive</SelectItem>

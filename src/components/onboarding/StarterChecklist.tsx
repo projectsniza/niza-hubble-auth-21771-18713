@@ -8,6 +8,7 @@ import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Download, Save, ArrowLeft, AlertCircle } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import nizaLogo from '@/assets/niza-group-logo.png';
@@ -63,6 +64,8 @@ export default function StarterChecklist({
 }: StarterChecklistProps) {
   const [loading, setLoading] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
+  // Saving is only allowed once the saved answers were read: otherwise a blank form would replace them.
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [formData, setFormData] = useState<FormData>({
     last_name: employeeData.last_name || '',
@@ -90,12 +93,19 @@ export default function StarterChecklist({
   }, [employeeId]);
 
   const loadSavedData = async () => {
-    const { data: checklistData } = await supabase
+    setLoadState('loading');
+    const { data: checklistData, error: loadError } = await supabase
       .from('onboarding_form_responses')
       .select('*')
       .eq('employee_id', employeeId)
       .eq('form_type', 'starter_checklist')
       .maybeSingle();
+    if (loadError) {
+      console.error('Could not load the saved starter checklist:', loadError);
+      setLoadState('failed');
+      return;
+    }
+    setLoadState('ready');
 
     if (checklistData?.form_data) {
       setFormData(prev => ({ ...prev, ...(checklistData.form_data as unknown as FormData) }));
@@ -123,10 +133,11 @@ export default function StarterChecklist({
 
   const updateField = (field: keyof FormData, value: any) => {
     setFormData(prev => ({ ...prev, [field]: value }));
-    if (errors[field]) {
+    const errorKey = field === 'repaying_direct' || field === 'student_loan_type' ? 'has_student_loan' : field;
+    if (errors[errorKey]) {
       setErrors(prev => {
         const newErrors = { ...prev };
-        delete newErrors[field];
+        delete newErrors[errorKey];
         return newErrors;
       });
     }
@@ -169,6 +180,10 @@ export default function StarterChecklist({
     // Student loan question is mandatory
     if (formData.has_student_loan === null) {
       newErrors.has_student_loan = 'Please answer the student loan question';
+    } else if (formData.has_student_loan && formData.repaying_direct === null) {
+      newErrors.has_student_loan = 'Please say whether the loan is repaid directly';
+    } else if (formData.has_student_loan && formData.repaying_direct === false && !formData.student_loan_type) {
+      newErrors.has_student_loan = 'Please choose the student loan type';
     }
 
     // Declaration is mandatory
@@ -220,6 +235,10 @@ export default function StarterChecklist({
       onNext();
     }
   };
+
+  if (loadState !== 'ready') {
+    return <FormLoadNotice name="starter checklist" failed={loadState === 'failed'} onRetry={loadSavedData} onBack={onBack} />;
+  }
 
   const handleDownloadPDF = async () => {
     const doc = new jsPDF();

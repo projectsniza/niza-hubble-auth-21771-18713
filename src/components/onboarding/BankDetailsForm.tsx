@@ -8,6 +8,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Download, Save, ArrowLeft, AlertCircle } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import nizaLogo from '@/assets/niza-group-logo.png';
@@ -55,6 +56,8 @@ export default function BankDetailsForm({
 }: BankDetailsFormProps) {
   const [loading, setLoading] = useState(false);
   const [savedAt, setSavedAt] = useState<string | null>(null);
+  // Saving is only allowed once the saved answers were read: otherwise a blank form would replace them.
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [formData, setFormData] = useState<FormData>({
     your_name: `${employeeData.first_name} ${employeeData.last_name}`,
@@ -76,12 +79,19 @@ export default function BankDetailsForm({
   }, [employeeId]);
 
   const loadSavedData = async () => {
-    const { data: bankData } = await supabase
+    setLoadState('loading');
+    const { data: bankData, error: loadError } = await supabase
       .from('onboarding_form_responses')
       .select('*')
       .eq('employee_id', employeeId)
       .eq('form_type', 'bank_details')
       .maybeSingle();
+    if (loadError) {
+      console.error('Could not load the saved bank details:', loadError);
+      setLoadState('failed');
+      return;
+    }
+    setLoadState('ready');
 
     if (bankData?.form_data) {
       setFormData(prev => ({ ...prev, ...(bankData.form_data as unknown as FormData) }));
@@ -195,6 +205,10 @@ export default function BankDetailsForm({
       onNext();
     }
   };
+
+  if (loadState !== 'ready') {
+    return <FormLoadNotice name="bank details" failed={loadState === 'failed'} onRetry={loadSavedData} onBack={onBack} />;
+  }
 
   const handleDownloadPDF = async () => {
     const doc = new jsPDF();

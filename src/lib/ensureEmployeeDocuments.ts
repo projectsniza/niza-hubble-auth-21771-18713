@@ -4,6 +4,7 @@ import {
   buildStarterChecklistPdf,
   buildBankDetailsPdf,
 } from '@/lib/onboardingPdfs';
+import { isFormComplete } from '@/lib/onboardingRules';
 
 /**
  * Finds or creates the employee's folder inside the Company Documents hierarchy:
@@ -197,6 +198,9 @@ export async function getOrCreateEmployeeFolder(
         .select('id, parent_id, path')
         .eq('parent_id', parentFolderId)
         .eq('name', empName)
+        // Never take over the folder of another employee with the same name
+        .is('employee_id', null)
+        .limit(1)
         .maybeSingle();
       existingEmpFolder = data;
       if (existingEmpFolder && employeeId) {
@@ -260,7 +264,8 @@ export async function getOrCreateEmployeeFolder(
 /**
  * Ensures that all 3 onboarding documents (Application Form, Starter Checklist, Bank Details)
  * exist for the specified employee and are assigned to their Company Documents folder.
- * If any document is missing, it is generated and uploaded automatically.
+ * A missing document is generated and uploaded automatically, but only when that form was really
+ * completed: a form nobody filled in must not appear as an agreed declaration.
  */
 export async function ensureEmployeeDocuments(
   employeeId: string,
@@ -299,10 +304,12 @@ export async function ensureEmployeeDocuments(
     }
 
     // 3. Fetch all existing documents for this employee with comprehensive deduplication
-    const { data: existingDocs } = await supabase
+    const { data: existingDocs, error: existingError } = await supabase
       .from('documents')
       .select('id, title, file_name, file_path, folder_id')
       .eq('employee_id', employeeId);
+    // Without the list every form would be filed a second time.
+    if (existingError) throw existingError;
 
     const hasDoc = (keyword: string) => {
       const lower = keyword.toLowerCase();
@@ -355,20 +362,10 @@ export async function ensureEmployeeDocuments(
     const uploads: Array<{ title: string; doc: any; baseName: string }> = [];
 
     // --- APPLICATION FORM ---
-    if (!hasDoc('Application Form')) {
-      const appData = appRes?.data?.form_data || {
-        organization_id: employee.organization_id,
-        branch_id: employee.branch_id,
-        name: `${employee.first_name || ''} ${employee.last_name || ''}`.trim(),
-        position: employee.job_title || '',
-        phone: employee.phone || '',
-        email: employee.email || '',
-        address: employee.address || '',
-        start_date: employee.join_date || '',
-        declaration_agreed: true,
-      };
+    const applicationForm = appRes?.data?.form_data;
+    if (!hasDoc('Application Form') && isFormComplete('application_form', applicationForm)) {
       try {
-        const doc = await buildApplicationFormPdf(appData as any, orgName, branchName);
+        const doc = await buildApplicationFormPdf(applicationForm as any, orgName, branchName);
         uploads.push({ title: 'Application Form', doc, baseName: 'Application_Form' });
       } catch (e) {
         console.error('Error generating Application Form PDF:', e);
@@ -376,25 +373,10 @@ export async function ensureEmployeeDocuments(
     }
 
     // --- STARTER CHECKLIST ---
-    if (!hasDoc('Starter Checklist')) {
-      const appData = (appRes?.data?.form_data as any) || {};
-      const starterData = starterRes?.data?.form_data || {
-        first_names: employee.first_name || appData.name?.split(' ')?.[0] || '',
-        last_name: employee.last_name || appData.name?.split(' ')?.slice(1)?.join(' ') || '',
-        gender: '',
-        date_of_birth: employee.date_of_birth || '',
-        address: employee.address || appData.address || '',
-        postcode: appData.postcode || '',
-        country: 'United Kingdom',
-        national_insurance: employee.national_insurance_number || '',
-        employment_start_date: employee.join_date || appData.start_date || '',
-        statement: 'A',
-        has_student_loan: false,
-        repaying_direct: false,
-        declaration_agreed: true,
-      };
+    const starterForm = starterRes?.data?.form_data;
+    if (!hasDoc('Starter Checklist') && isFormComplete('starter_checklist', starterForm)) {
       try {
-        const doc = await buildStarterChecklistPdf(starterData as any);
+        const doc = await buildStarterChecklistPdf(starterForm as any);
         uploads.push({ title: 'Starter Checklist', doc, baseName: 'Starter_Checklist' });
       } catch (e) {
         console.error('Error generating Starter Checklist PDF:', e);
@@ -402,22 +384,10 @@ export async function ensureEmployeeDocuments(
     }
 
     // --- BANK DETAILS ---
-    if (!hasDoc('Bank Details')) {
-      const appData = (appRes?.data?.form_data as any) || {};
-      const bankData = bankRes?.data?.form_data || {
-        your_name: `${employee.first_name || ''} ${employee.last_name || ''}`.trim() || appData.name || '',
-        telephone_number: employee.phone || appData.phone || '',
-        bank_name: '',
-        bank_address: '',
-        bank_telephone: '',
-        sort_code: '',
-        account_number: '',
-        building_society_roll: '',
-        account_holder_name: `${employee.first_name || ''} ${employee.last_name || ''}`.trim() || appData.name || '',
-        declaration_agreed: true,
-      };
+    const bankForm = bankRes?.data?.form_data;
+    if (!hasDoc('Bank Details') && isFormComplete('bank_details', bankForm)) {
       try {
-        const doc = await buildBankDetailsPdf(bankData as any);
+        const doc = await buildBankDetailsPdf(bankForm as any);
         uploads.push({ title: 'Bank Details', doc, baseName: 'Bank_Details' });
       } catch (e) {
         console.error('Error generating Bank Details PDF:', e);

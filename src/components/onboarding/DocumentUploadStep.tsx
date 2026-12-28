@@ -11,8 +11,15 @@ import {
   PenTool, Eraser, Eye, Clock, Check, ShieldCheck, RefreshCw, Trash2
 } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
+import { fetchAllPages } from '@/lib/supabasePagination';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
+import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog';
+import FormLoadNotice from '@/components/onboarding/FormLoadNotice';
+import { getOrCreateEmployeeFolder } from '@/lib/ensureEmployeeDocuments';
+import { openStoredFile, saveEmployeeDocument } from '@/lib/employeeDocuments';
+import { changeErrorMessage, updateRecord } from '@/lib/recordChanges';
+import { moveToRecycleBin } from '@/lib/recycleBin';
 
 interface DocumentRequirement {
   id: string;
@@ -48,6 +55,7 @@ interface DocumentUploadStepProps {
   additionalDocuments: AdditionalDocument[];
   onUpdateDocument: (index: number, updates: Partial<AdditionalDocument>) => void;
   onAddDocument: () => void;
+  onRemoveDocument: (index: number) => void;
   onDocumentsSaved?: () => void;
 }
 
@@ -61,6 +69,7 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
   additionalDocuments,
   onUpdateDocument,
   onAddDocument,
+  onRemoveDocument,
   onDocumentsSaved
 }, ref) => {
   const { user } = useAuth();
@@ -69,6 +78,13 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
   const [requirementFiles, setRequirementFiles] = useState<Record<string, File | null>>({});
   const [requirementExpiry, setRequirementExpiry] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  // An unread checklist must not count as "nothing is required"
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [otherDocs, setOtherDocs] = useState<ExistingDoc[]>([]);
+  const [docToDelete, setDocToDelete] = useState<ExistingDoc | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  // Only a Super Admin may delete documents (the database refuses everyone else)
+  const canDelete = user?.role === 'super_admin';
   const [saving, setSaving] = useState(false);
   const [saveProgress, setSaveProgress] = useState(0);
   const [saveStatusText, setSaveStatusText] = useState('');
@@ -77,6 +93,8 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
   const [esignNames, setEsignNames] = useState<Record<string, string>>({});
   const [esignRoles, setEsignRoles] = useState<Record<string, string>>({});
   const [esignHasSignature, setEsignHasSignature] = useState<Record<string, boolean>>({});
+  // Taken when "Confirm Verification" is pressed: the drawing pad is blank again once the window closes
+  const [verifications, setVerifications] = useState<Record<string, { name: string; role: string; signature: string }>>({});
   const canvasRefs = useRef<Record<string, HTMLCanvasElement | null>>({});
   const [drawingReqId, setDrawingReqId] = useState<string | null>(null);
   const [esignDialogReqId, setEsignDialogReqId] = useState<string | null>(null);
@@ -87,6 +105,7 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
 
   const loadRequirementsAndExistingDocs = async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       // 1. Fetch active requirements
       const { data: reqData, error: reqError } = await supabase
@@ -101,34 +120,36 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
 
       // 2. Fetch existing documents uploaded for this employee
       if (employeeId) {
-        const { data: docsData, error: docsError } = await supabase
+        const docsData = await fetchAllPages<any>((from, to) => supabase
           .from('documents')
           .select('id, title, file_name, file_path, file_size, created_at, expiry_date, verified_by_name, verified_by_signature')
-          .eq('employee_id', employeeId);
+          .eq('employee_id', employeeId)
+          .is('replaced_by_id', null)
+          .order('created_at', { ascending: false })
+          .order('id')
+          .range(from, to));
 
-        if (!docsError && docsData) {
-          const matched: Record<string, ExistingDoc> = {};
-          const expiryMap: Record<string, string> = {};
+        const matched: Record<string, ExistingDoc> = {};
+        const expiryMap: Record<string, string> = {};
+        const others: ExistingDoc[] = [];
+        // Newest first, so the first match is the current document
+        docsData.forEach((doc: any) => {
+          const req = reqList.find(r => r.name.toLowerCase().trim() === (doc.title || '').toLowerCase().trim());
+          if (req && !matched[req.id]) {
+            matched[req.id] = doc;
+            if (doc.expiry_date) expiryMap[req.id] = doc.expiry_date;
+          } else {
+            others.push(doc);
+          }
+        });
 
-          docsData.forEach((doc: any) => {
-            const matchedReq = reqList.find(
-              r => r.name.toLowerCase().trim() === (doc.title || '').toLowerCase().trim()
-            );
-            if (matchedReq) {
-              matched[matchedReq.id] = doc;
-              if (doc.expiry_date) {
-                expiryMap[matchedReq.id] = doc.expiry_date;
-              }
-            }
-          });
-
-          setExistingDocs(matched);
-          setRequirementExpiry(prev => ({ ...expiryMap, ...prev }));
-        }
+        setExistingDocs(matched);
+        setOtherDocs(others);
+        setRequirementExpiry(expiryMap);
       }
     } catch (error) {
       console.error('Error fetching requirements and docs:', error);
-      toast.error('Failed to load document requirements');
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -136,6 +157,9 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
 
   const handleRequirementFileChange = (reqId: string, file: File | null) => {
     setRequirementFiles(prev => ({ ...prev, [reqId]: file }));
+    // The old document's date does not belong to its replacement; without a new file it comes back
+    const saved = existingDocs[reqId]?.expiry_date || '';
+    if (existingDocs[reqId]) setRequirementExpiry(prev => ({ ...prev, [reqId]: file ? '' : saved }));
   };
 
   const handleRequirementExpiryChange = (reqId: string, date: string) => {
@@ -144,17 +168,51 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
 
   const handleViewExistingDocument = async (filePath: string) => {
     try {
-      const { data, error } = await supabase.storage
-        .from('documents')
-        .createSignedUrl(filePath, 3600);
-
-      if (error) throw error;
-      if (data?.signedUrl) {
-        window.open(data.signedUrl, '_blank');
-      }
-    } catch (err: any) {
-      toast.error('Could not open document: ' + (err.message || 'File not found'));
+      await openStoredFile(filePath);
+    } catch (err) {
+      toast.error('Could not open document: ' + changeErrorMessage(err, 'File not found'));
     }
+  };
+
+  const handleDeleteDocument = async () => {
+    if (!docToDelete) return;
+    setDeleting(true);
+    try {
+      await moveToRecycleBin({ id: docToDelete.id }, user?.name || user?.email || undefined);
+      setExistingDocs(prev => Object.fromEntries(Object.entries(prev).filter(([, doc]) => doc.id !== docToDelete.id)));
+      setOtherDocs(prev => prev.filter(doc => doc.id !== docToDelete.id));
+      const reqId = Object.keys(existingDocs).find(key => existingDocs[key].id === docToDelete.id);
+      if (reqId && !requirementFiles[reqId]) setRequirementExpiry(prev => ({ ...prev, [reqId]: '' }));
+      toast.success('Document moved to the Recycle Bin (restorable for 90 days)');
+      setDocToDelete(null);
+    } catch (err) {
+      toast.error(changeErrorMessage(err, 'Could not delete this document'));
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const openVerification = (reqId: string) => {
+    const saved = verifications[reqId];
+    setEsignNames(prev => ({ ...prev, [reqId]: saved?.name || prev[reqId] || user?.name || '' }));
+    setEsignRoles(prev => ({ ...prev, [reqId]: saved?.role || prev[reqId] || '' }));
+    // The pad opens blank, so an earlier drawing must not count as signed
+    setEsignHasSignature(prev => ({ ...prev, [reqId]: false }));
+    setEsignDialogReqId(reqId);
+  };
+
+  const confirmVerification = () => {
+    const reqId = esignDialogReqId;
+    const signature = reqId ? getCanvasDataUrl(reqId) : null;
+    const name = reqId ? (esignNames[reqId] || '').trim() : '';
+    const role = reqId ? (esignRoles[reqId] || '').trim() : '';
+    if (!reqId || !signature || !name || !role) {
+      toast.error('Please provide verifier name, role, and signature');
+      return;
+    }
+    setVerifications(prev => ({ ...prev, [reqId]: { name, role, signature } }));
+    toast.success('Verification added. It is stored when you press Save & Continue.');
+    setEsignDialogReqId(null);
   };
 
   // E-signature canvas helpers
@@ -227,151 +285,125 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
   };
 
   // Check if all mandatory requirements are satisfied (either newly selected or already uploaded)
-  const hasAllMandatoryDocuments = () => {
-    const mandatoryReqs = requirements.filter(r => r.is_mandatory);
-    return mandatoryReqs.every(req => {
-      const hasNewFile = !!requirementFiles[req.id];
-      const hasExisting = !!existingDocs[req.id];
-      return hasNewFile || hasExisting;
-    });
+  const hasAllMandatoryDocuments = () =>
+    !loading && !loadFailed && requirements
+      .filter(r => r.is_mandatory)
+      .every(req => !!requirementFiles[req.id] || !!existingDocs[req.id]);
+
+  const verificationColumns = (req: DocumentRequirement) => {
+    const verification = verifications[req.id];
+    if (!verification) return {};
+    return {
+      verified_by_name: verification.name,
+      verified_by_role: verification.role,
+      verified_by_signature: verification.signature,
+      verified_at: new Date().toISOString(),
+      verification_message: req.verification_message || null,
+    };
   };
 
-  const saveDocuments = async (): Promise<boolean> => {
-    const filesToUploadCount = Object.values(requirementFiles).filter(f => !!f).length + 
-      additionalDocuments.filter(d => !!d.file && !!d.title).length;
+  const clearKey = <T,>(setter: React.Dispatch<React.SetStateAction<Record<string, T>>>, key: string) =>
+    setter(prev => Object.fromEntries(Object.entries(prev).filter(([k]) => k !== key)) as Record<string, T>);
 
-    // If nothing new to upload but mandatory docs already exist in DB, we can proceed
-    if (filesToUploadCount === 0) {
-      if (!hasAllMandatoryDocuments()) {
-        toast.error('Please upload all mandatory documents before continuing');
-        return false;
-      }
-      return true;
+  const saveDocuments = async (): Promise<boolean> => {
+    if (saving) return false;
+    if (loading || loadFailed) {
+      toast.error('The document checklist is not loaded yet. Please try again.');
+      return false;
     }
+    if (!hasAllMandatoryDocuments()) {
+      toast.error('Please upload all mandatory documents before continuing');
+      return false;
+    }
+    const halfFilled = additionalDocuments.find(d => !!d.file !== !!d.title.trim());
+    if (halfFilled) {
+      toast.error(halfFilled.file
+        ? `Give "${halfFilled.file.name}" a title, or remove that row`
+        : `Choose a file for "${halfFilled.title}", or remove that row`);
+      return false;
+    }
+
+    const uploads = requirements.filter(req => requirementFiles[req.id]);
+    // Dates and verifications added to a document that is already uploaded
+    const corrections = requirements.filter(req => existingDocs[req.id] && !requirementFiles[req.id]
+      && ((requirementExpiry[req.id] || '') !== (existingDocs[req.id].expiry_date || '') || verifications[req.id]));
+    const extras = additionalDocuments.map((doc, index) => ({ doc, index })).filter(({ doc }) => doc.file);
+    const total = uploads.length + corrections.length + extras.length;
 
     setSaving(true);
     setSaveProgress(10);
     setSaveStatusText('Preparing secure document storage...');
+    let processed = 0;
+    const advance = () => {
+      processed++;
+      setSaveProgress(Math.round((processed / total) * 90));
+    };
+    let oldStillReminding = false;
 
     try {
-      // Get or create employee folder
-      let folderId: string | null = null;
-      const { data: existingFolder } = await supabase
-        .from('folders')
-        .select('id')
-        .eq('employee_id', employeeId)
-        .maybeSingle();
+      const folderId = uploads.length || extras.length
+        ? await getOrCreateEmployeeFolder(employeeId, undefined, user?.id)
+        : null;
 
-      if (existingFolder) {
-        folderId = existingFolder.id;
+      // Each item leaves the "to save" list as soon as it is stored, so a retry never uploads it twice
+      for (const req of uploads) {
+        setSaveStatusText(`Uploading ${req.name}...`);
+        const { document, replaceFailed } = await saveEmployeeDocument({
+          employeeId,
+          folderId,
+          title: req.name,
+          file: requirementFiles[req.id]!,
+          path: `employees/${employeeId}/documents/${req.name.replace(/[^a-z0-9]/gi, '_')}_${employeeId}_${Date.now()}`,
+          userId: user?.id,
+          replacesIds: existingDocs[req.id] ? [existingDocs[req.id].id] : [],
+          extra: { expiry_date: requirementExpiry[req.id] || null, ...verificationColumns(req) },
+        });
+        oldStillReminding = oldStillReminding || replaceFailed;
+        setExistingDocs(prev => ({ ...prev, [req.id]: document }));
+        clearKey(setRequirementFiles, req.id);
+        clearKey(setVerifications, req.id);
+        advance();
       }
 
-      let processed = 0;
-      const totalToUpload = filesToUploadCount;
-
-      // Upload requirement-based documents
-      for (const req of requirements) {
-        const file = requirementFiles[req.id];
-        if (file) {
-          setSaveStatusText(`Uploading ${req.name}...`);
-          const fileExt = file.name.split('.').pop() || 'bin';
-          const fileName = `${req.name.replace(/[^a-z0-9]/gi, '_')}_${employeeId}_${Date.now()}.${fileExt}`;
-          const filePath = `employees/${employeeId}/documents/${fileName}`;
-
-          const { error: uploadError } = await supabase.storage
-            .from('documents')
-            .upload(filePath, file);
-
-          if (uploadError) throw uploadError;
-
-          const insertData: any = {
-            title: req.name,
-            file_name: file.name,
-            file_path: filePath,
-            file_type: file.type,
-            file_size: file.size,
-            employee_id: employeeId,
-            folder_id: folderId,
-            expiry_date: requirementExpiry[req.id] || null,
-            uploaded_by: user?.id
-          };
-
-          // Add e-signature data if required
-          if (req.requires_esignature) {
-            insertData.verified_by_name = esignNames[req.id] || null;
-            insertData.verified_by_role = esignRoles[req.id] || null;
-            insertData.verified_by_signature = getCanvasDataUrl(req.id);
-            insertData.verified_at = new Date().toISOString();
-            insertData.verification_message = req.verification_message || null;
-          }
-
-          const { data: newDocRecord, error: insertError } = await supabase
-            .from('documents')
-            .insert(insertData)
-            .select()
-            .single();
-
-          if (insertError) throw insertError;
-
-          // Update local existing state
-          if (newDocRecord) {
-            setExistingDocs(prev => ({
-              ...prev,
-              [req.id]: newDocRecord
-            }));
-          }
-
-          processed++;
-          setSaveProgress(Math.round((processed / totalToUpload) * 90));
-        }
+      for (const req of corrections) {
+        setSaveStatusText(`Updating ${req.name}...`);
+        const patch = { expiry_date: requirementExpiry[req.id] || null, ...verificationColumns(req) };
+        await updateRecord('documents', existingDocs[req.id].id, patch);
+        setExistingDocs(prev => ({ ...prev, [req.id]: { ...prev[req.id], ...patch } }));
+        clearKey(setVerifications, req.id);
+        advance();
       }
 
-      // Upload additional documents
-      for (const doc of additionalDocuments) {
-        if (doc.file && doc.title) {
-          setSaveStatusText(`Uploading ${doc.title}...`);
-          const fileName = `${doc.title.replace(/[^a-z0-9]/gi, '_')}_${employeeId}_${Date.now()}.${doc.file.name.split('.').pop()}`;
-          const filePath = `employees/${employeeId}/documents/${fileName}`;
-
-          const { error: uploadError } = await supabase.storage
-            .from('documents')
-            .upload(filePath, doc.file);
-
-          if (uploadError) throw uploadError;
-
-          await supabase.from('documents').insert({
-            title: doc.title,
-            file_name: doc.file.name,
-            file_path: filePath,
-            file_type: doc.file.type,
-            file_size: doc.file.size,
-            employee_id: employeeId,
-            folder_id: folderId,
-            expiry_date: doc.expiryDate || null,
-            uploaded_by: user?.id
-          });
-
-          processed++;
-          setSaveProgress(Math.round((processed / totalToUpload) * 90));
-        }
+      for (const { doc, index } of extras) {
+        const title = doc.title.trim();
+        setSaveStatusText(`Uploading ${title}...`);
+        const { document } = await saveEmployeeDocument({
+          employeeId,
+          folderId,
+          title,
+          file: doc.file!,
+          path: `employees/${employeeId}/documents/${title.replace(/[^a-z0-9]/gi, '_')}_${employeeId}_${Date.now()}`,
+          userId: user?.id,
+          extra: { expiry_date: doc.expiryDate || null },
+        });
+        setOtherDocs(prev => [document, ...prev]);
+        onUpdateDocument(index, { title: '', file: null, expiryDate: '' });
+        advance();
       }
 
-      // Update onboarding record
-      await supabase
+      const { error: stepError } = await supabase
         .from('employee_onboarding')
         .update({ documents_uploaded: true })
         .eq('employee_id', employeeId);
+      if (stepError) throw stepError;
 
       setSaveProgress(100);
-      setSaveStatusText('All documents uploaded and verified');
-      toast.success('Documents saved successfully');
-      
-      // Clear staged files
-      setRequirementFiles({});
+      if (total > 0) toast.success('Documents saved successfully');
+      if (oldStillReminding) toast.warning('The new file is saved, but the old one could not be marked as replaced, so it may keep reminding.');
       onDocumentsSaved?.();
       return true;
-    } catch (error: any) {
-      toast.error(error.message || 'Failed to upload documents');
+    } catch (error) {
+      toast.error(changeErrorMessage(error, 'Failed to save documents') + (processed > 0 ? ' What was already saved is kept.' : ''));
       return false;
     } finally {
       setSaving(false);
@@ -408,6 +440,16 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
       </div>
     );
   }
+
+  if (loadFailed) return <FormLoadNotice name="document checklist" failed onRetry={loadRequirementsAndExistingDocs} />;
+
+  const deleteButton = (doc: ExistingDoc) => canDelete && (
+    <Button type="button" variant="ghost" size="sm" className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10"
+      onClick={() => setDocToDelete(doc)} aria-label={`Delete ${doc.title}`}>
+      <Trash2 className="h-3 w-3" />
+      Delete
+    </Button>
+  );
 
   return (
     <div className="space-y-6">
@@ -524,6 +566,7 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                               </span>
                             </Button>
                           </label>
+                          {deleteButton(existing)}
                         </div>
                       </div>
                     )}
@@ -551,8 +594,8 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                     )}
 
                     {/* File Upload Selector (When not staged or replacing) */}
-                    {!stagedFile && (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-1">
+                      {!stagedFile && (
                         <div className="space-y-1.5">
                           <Label className="text-xs font-medium">
                             {existing ? 'Replace Document File' : 'Upload Document File *'}
@@ -573,18 +616,17 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                             </span>
                           </label>
                         </div>
-
-                        <div className="space-y-1.5">
-                          <Label className="text-xs font-medium">Document Expiry Date</Label>
-                          <Input 
-                            type="date"
-                            value={requirementExpiry[req.id] || ''}
-                            onChange={(e) => handleRequirementExpiryChange(req.id, e.target.value)}
-                            className="h-9 text-xs"
-                          />
-                        </div>
+                      )}
+                      <div className="space-y-1.5">
+                        <Label className="text-xs font-medium">Document Expiry Date</Label>
+                        <Input 
+                          type="date"
+                          value={requirementExpiry[req.id] || ''}
+                          onChange={(e) => handleRequirementExpiryChange(req.id, e.target.value)}
+                          className="h-9 text-xs"
+                        />
                       </div>
-                    )}
+                    </div>
 
                     {/* E-Signature Button */}
                     {req.requires_esignature && (hasDoc || stagedFile) && (
@@ -592,20 +634,20 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                         <div className="flex items-center gap-2 text-xs text-muted-foreground">
                           <PenTool className="h-3.5 w-3.5 text-primary" />
                           <span>
-                            {esignHasSignature[req.id] || existing?.verified_by_name 
-                              ? `Verified by: ${esignNames[req.id] || existing?.verified_by_name}` 
+                            {verifications[req.id] || (existing?.verified_by_name && !stagedFile)
+                              ? `Verified by: ${verifications[req.id]?.name || existing?.verified_by_name}` 
                               : 'Admin verification required for this document'}
                           </span>
                         </div>
                         <Button 
                           type="button" 
-                          variant={esignHasSignature[req.id] || existing?.verified_by_name ? "outline" : "default"} 
+                          variant={verifications[req.id] || (existing?.verified_by_name && !stagedFile) ? "outline" : "default"} 
                           size="sm" 
                           className="h-7 text-xs gap-1.5" 
-                          onClick={() => setEsignDialogReqId(req.id)}
+                          onClick={() => openVerification(req.id)}
                         >
                           <PenTool className="h-3 w-3" />
-                          {esignHasSignature[req.id] || existing?.verified_by_name ? 'Update Verification' : 'Add Verification'}
+                          {verifications[req.id] || (existing?.verified_by_name && !stagedFile) ? 'Update Verification' : 'Add Verification'}
                         </Button>
                       </div>
                     )}
@@ -637,26 +679,44 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
               return (
                 <Card key={req.id} className="p-4 border">
                   <div className="space-y-3">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-sm">{req.name}</span>
                         <Badge variant="secondary" className="text-[10px] px-1.5 py-0">Optional</Badge>
                       </div>
-                      {hasDoc && (
-                        <Badge className="text-[10px] bg-emerald-600 text-white">
-                          <Check className="h-2.5 w-2.5 mr-1" />
-                          Attached
-                        </Badge>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {existing && !stagedFile && (
+                          <>
+                            <Button type="button" variant="ghost" size="sm" className="h-7 text-xs gap-1" onClick={() => handleViewExistingDocument(existing.file_path)}>
+                              <Eye className="h-3 w-3" />
+                              View
+                            </Button>
+                            {deleteButton(existing)}
+                          </>
+                        )}
+                        {stagedFile && (
+                          <Button type="button" variant="ghost" size="sm" className="h-7 text-xs gap-1 text-destructive hover:bg-destructive/10" onClick={() => handleRequirementFileChange(req.id, null)}>
+                            <Trash2 className="h-3 w-3" />
+                            Remove
+                          </Button>
+                        )}
+                        {hasDoc && (
+                          <Badge className="text-[10px] bg-emerald-600 text-white">
+                            <Check className="h-2.5 w-2.5 mr-1" />
+                            {stagedFile ? 'Selected for Upload' : 'Attached'}
+                          </Badge>
+                        )}
+                      </div>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       <div className="space-y-1.5">
-                        <Label className="text-xs">Upload File</Label>
+                        <Label className="text-xs">{existing ? 'Replace File' : 'Upload File'}</Label>
                         <input
                           type="file"
                           id={`req-${req.id}`}
                           className="hidden"
+                          onClick={(e) => { e.currentTarget.value = ''; }}
                           onChange={(e) => handleRequirementFileChange(req.id, e.target.files?.[0] || null)}
                         />
                         <label 
@@ -674,6 +734,7 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                         <Input 
                           type="date"
                           value={requirementExpiry[req.id] || ''}
+                          disabled={!hasDoc}
                           onChange={(e) => handleRequirementExpiryChange(req.id, e.target.value)}
                           className="h-8 text-xs"
                         />
@@ -691,15 +752,38 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
       <div className="space-y-4 pt-2">
         <div className="flex items-center justify-between">
           <h3 className="font-semibold text-base">Additional Supporting Documents</h3>
-          <Button variant="outline" size="sm" onClick={onAddDocument} className="gap-1.5 h-8 text-xs">
+          <Button type="button" variant="outline" size="sm" onClick={onAddDocument} className="gap-1.5 h-8 text-xs">
             <Plus className="h-3.5 w-3.5" />
             Add Custom Document
           </Button>
         </div>
 
+        {otherDocs.length > 0 && (
+          <Card className="p-4 border space-y-2">
+            <p className="text-xs font-medium text-muted-foreground">Already on file</p>
+            {otherDocs.map(doc => (
+              <div key={doc.id} className="flex items-center justify-between gap-3 text-xs border rounded-lg px-3 py-2">
+                <div className="min-w-0">
+                  <p className="font-medium truncate">{doc.title}</p>
+                  <p className="text-muted-foreground truncate">
+                    {doc.file_name}{doc.expiry_date ? ` • Expires ${formatDateString(doc.expiry_date)}` : ''}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1 flex-shrink-0">
+                  <Button type="button" variant="ghost" size="sm" className="h-7 text-xs gap-1" onClick={() => handleViewExistingDocument(doc.file_path)}>
+                    <Eye className="h-3 w-3" />
+                    View
+                  </Button>
+                  {deleteButton(doc)}
+                </div>
+              </div>
+            ))}
+          </Card>
+        )}
+
         {additionalDocuments.map((doc, index) => (
           <Card key={index} className="p-4 border">
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_1fr_auto] gap-3 md:items-end">
               <div className="space-y-1.5">
                 <Label className="text-xs">Document Title</Label>
                 <Input 
@@ -709,13 +793,19 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                   className="h-9 text-xs"
                 />
               </div>
-              <div className="space-y-1.5">
+              <div className="space-y-1.5 min-w-0">
                 <Label className="text-xs">File</Label>
-                <Input 
+                <input
                   type="file"
+                  id={`extra-${index}`}
+                  className="hidden"
+                  onClick={(e) => { e.currentTarget.value = ''; }}
                   onChange={(e) => onUpdateDocument(index, { file: e.target.files?.[0] || null })}
-                  className="h-9 text-xs cursor-pointer"
                 />
+                <label htmlFor={`extra-${index}`} className="h-9 flex items-center justify-between border rounded-md px-3 text-xs cursor-pointer hover:bg-muted/50 transition-colors">
+                  <span className="truncate text-muted-foreground">{doc.file ? doc.file.name : 'Select file...'}</span>
+                  <Upload className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0 ml-2" />
+                </label>
               </div>
               <div className="space-y-1.5">
                 <Label className="text-xs">Expiry Date</Label>
@@ -726,6 +816,9 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
                   className="h-9 text-xs"
                 />
               </div>
+              <Button type="button" variant="ghost" size="icon" className="h-9 w-9 text-destructive hover:bg-destructive/10" onClick={() => onRemoveDocument(index)} aria-label="Remove this row">
+                <Trash2 className="h-4 w-4" />
+              </Button>
             </div>
           </Card>
         ))}
@@ -820,14 +913,7 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
               Cancel
             </Button>
             <Button 
-              onClick={() => {
-                if (esignDialogReqId && esignNames[esignDialogReqId] && esignRoles[esignDialogReqId] && esignHasSignature[esignDialogReqId]) {
-                  toast.success('Verification details attached');
-                  setEsignDialogReqId(null);
-                } else {
-                  toast.error('Please provide verifier name, role, and signature');
-                }
-              }}
+              onClick={confirmVerification}
               className="h-9 text-xs"
             >
               Confirm Verification
@@ -835,6 +921,23 @@ const DocumentUploadStep = forwardRef<DocumentUploadStepRef, DocumentUploadStepP
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={!!docToDelete} onOpenChange={(open) => !open && !deleting && setDocToDelete(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete {docToDelete?.title}?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {docToDelete?.file_name} moves to the Recycle Bin and can be restored for 90 days.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={deleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={deleting} onClick={(e) => { e.preventDefault(); handleDeleteDocument(); }} className="bg-destructive text-destructive-foreground">
+              {deleting ? 'Deleting...' : 'Delete'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 });

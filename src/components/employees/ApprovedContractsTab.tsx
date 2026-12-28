@@ -11,6 +11,7 @@ import { format } from 'date-fns';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
 import { buildCompleteContractPdf } from '@/lib/onboardingPdfs';
+import { deleteRecord } from '@/lib/recordChanges';
 import PostApprovalOnboarding from '@/components/onboarding/PostApprovalOnboarding';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import ContractTemplate from '@/components/onboarding/ContractTemplate';
@@ -63,6 +64,7 @@ export default function ApprovedContractsTab() {
   const [isDeleting, setIsDeleting] = useState(false);
   const [contracts, setContracts] = useState<ApprovedContract[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [selectedEmployee, setSelectedEmployee] = useState<string | null>(null);
   const [viewingContract, setViewingContract] = useState<ApprovedContract | null>(null);
   const [viewEmployeeData, setViewEmployeeData] = useState<any>(null);
@@ -81,6 +83,7 @@ export default function ApprovedContractsTab() {
 
   const fetchApprovedContracts = async () => {
     setLoading(true);
+    setLoadFailed(false);
     try {
       const { data, error } = await supabase
         .from('contract_approvals')
@@ -119,7 +122,7 @@ export default function ApprovedContractsTab() {
       setContracts(((data || []) as any[]).filter(c => !employeeHasLeft(c.employee)));
     } catch (error) {
       console.error('Error fetching contracts:', error);
-      toast.error('Could not load approved contracts');
+      setLoadFailed(true);
     } finally {
       setLoading(false);
     }
@@ -129,11 +132,7 @@ export default function ApprovedContractsTab() {
     if (!deletingContract) return;
     setIsDeleting(true);
     try {
-      const { error } = await supabase
-        .from('contract_approvals')
-        .delete()
-        .eq('id', deletingContract.id);
-      if (error) throw error;
+      await deleteRecord('contract_approvals', deletingContract.id);
       toast.success('Approved contract deleted');
       setDeletingContract(null);
       fetchApprovedContracts();
@@ -199,8 +198,17 @@ export default function ApprovedContractsTab() {
     const employee = contract.employee;
     if (!employee) return false;
     const fullName = `${employee.first_name} ${employee.last_name}`.toLowerCase();
-    return fullName.includes(searchQuery.toLowerCase());
+    return fullName.includes(searchQuery.trim().toLowerCase());
   });
+
+  if (loadFailed) {
+    return (
+      <div className="text-center py-8 space-y-3" role="alert">
+        <p className="text-sm font-medium">Approved contracts could not be loaded</p>
+        <Button size="sm" variant="outline" onClick={fetchApprovedContracts}>Try again</Button>
+      </div>
+    );
+  }
 
   if (contracts.length === 0) {
     return (
@@ -244,6 +252,11 @@ export default function ApprovedContractsTab() {
             </TableRow>
           </TableHeader>
           <TableBody>
+            {filteredContracts.length === 0 && (
+              <TableRow>
+                <TableCell colSpan={6} className="text-center py-8 text-muted-foreground">No approved contract matches "{searchQuery.trim()}"</TableCell>
+              </TableRow>
+            )}
             {filteredContracts.map((contract) => (
               <TableRow key={contract.id}>
                 <TableCell className="font-medium">
@@ -272,14 +285,15 @@ export default function ApprovedContractsTab() {
                 </TableCell>
                 <TableCell>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    {contract.employee?.status !== 'active' && (
+                    {contract.employee && (
                       <Button 
                         size="sm"
+                        variant={contract.employee.status === 'active' || contract.employee.status === 'on_leave' ? 'outline' : 'default'}
                         className="h-8 text-xs gap-1.5 font-medium"
                         onClick={() => setSelectedEmployee(contract.employee_id)}
                       >
                         <Upload className="h-3.5 w-3.5" />
-                        Final Upload & Activate
+                        {contract.employee.status === 'active' || contract.employee.status === 'on_leave' ? 'Signed files' : 'Final Upload & Activate'}
                       </Button>
                     )}
                     <Button 
@@ -347,8 +361,8 @@ export default function ApprovedContractsTab() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDeleteContract} disabled={isDeleting}>
+            <AlertDialogCancel disabled={isDeleting}>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={(e) => { e.preventDefault(); handleDeleteContract(); }} disabled={isDeleting}>
               {isDeleting ? 'Deleting...' : 'Delete'}
             </AlertDialogAction>
           </AlertDialogFooter>
