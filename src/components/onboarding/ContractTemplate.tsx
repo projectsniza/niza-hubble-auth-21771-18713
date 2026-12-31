@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Download, Save, Send, PenTool, Upload, Type, ArrowLeft, Undo2 } from 'lucide-react';
+import { HOLIDAY_UNITS, holidayClause, type HolidayUnit } from '@/lib/contractHoliday';
 import { supabase } from '@/integrations/supabase/client';
 import { toast } from 'sonner';
 import { jsPDF } from 'jspdf';
@@ -56,6 +57,7 @@ interface ContractData {
   salary_type: 'hourly' | 'annual';
   place_of_work: string;
   holiday_days: string;
+  holiday_unit?: HolidayUnit;
 
   // Employee acceptance (AGREED by the parties)
   employee_signed_name?: string;
@@ -107,6 +109,7 @@ export default function ContractTemplate({
     salary_type: 'hourly',
     place_of_work: '',
     holiday_days: '',
+    holiday_unit: 'days',
 
     employee_signed_name: '',
     employee_signed_date: '',
@@ -739,8 +742,23 @@ export default function ContractTemplate({
             <h3 className="font-bold mb-2">6. Holiday</h3>
             <p className="mb-2">
               6.1. You will be entitled to{' '}
-              {renderEditableField("Holiday Days", contractData.holiday_days, "holiday_days", "text", "28")}
-              {' '}days' paid holiday in each holiday year, which runs from 1st of April to 31st of March, excluding bank and public holidays which you normally work. Your holiday entitlement includes your statutory basic entitlement. If your employment starts or finishes part way through the holiday year, your holiday entitlement during that year shall be calculated on a pro-rata basis rounded up to the nearest whole day.
+              {readOnly ? (
+                <span>{holidayClause(contractData.holiday_days, contractData.holiday_unit)}</span>
+              ) : (
+                <>
+                  {renderEditableField("Holiday Days", contractData.holiday_days, "holiday_days", "text", "28")}{' '}
+                  <Select value={contractData.holiday_unit || 'days'} onValueChange={(v) => updateField('holiday_unit', v)}>
+                    <SelectTrigger className="inline-flex w-auto min-w-[100px] h-7" aria-label="Holiday entitlement unit">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {HOLIDAY_UNITS.map((u) => <SelectItem key={u.value} value={u.value}>{u.label}</SelectItem>)}
+                    </SelectContent>
+                  </Select>
+                  {' '}paid holiday
+                </>
+              )}
+              {' '}in each holiday year, which runs from 1st of April to 31st of March, excluding bank and public holidays which you normally work. Your holiday entitlement includes your statutory basic entitlement. If your employment starts or finishes part way through the holiday year, your holiday entitlement during that year shall be calculated on a pro-rata basis rounded up to the nearest whole day.
             </p>
             <p className="mb-2">6.2. You acknowledge that the Employer trades on the usual bank holidays in England and Wales and that you may be scheduled to work in accordance with availability unless on Annual Leave.</p>
             <p className="mb-2">6.3. Any hours worked by you on Xmas Day, Boxing Day, New Year's Day and 1 other to be agreed (usually Easter Monday but varies regionally) shall be paid at your usual Salary x 1.5. Any other bank holidays shall be paid at your usual Salary.</p>

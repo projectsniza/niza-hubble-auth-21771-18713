@@ -10,6 +10,7 @@ import { Save, RotateCcw, Upload, History } from 'lucide-react';
 import { supabase } from '@/integrations/supabase/client';
 import { useAuth } from '@/contexts/AuthContext';
 import { toast } from 'sonner';
+import { HOLIDAY_UNITS } from '@/lib/contractHoliday';
 import { diffContract, CONTRACT_FIELD_LABELS, formatLogValue } from '@/lib/contractDiff';
 
 interface EditContractDialogProps {
@@ -92,6 +93,7 @@ export default function EditApprovedContractDialog({ open, onOpenChange, contrac
       salary_type: c.salary_type || 'hourly',
       place_of_work: c.place_of_work || '',
       holiday_days: c.holiday_days ?? '',
+      holiday_unit: c.holiday_unit ?? '',
       registered_number: c.registered_number || '',
       registered_office: c.registered_office || '',
       vat_number: c.vat_number || '',
@@ -293,8 +295,16 @@ export default function EditApprovedContractDialog({ open, onOpenChange, contrac
             </div>
           </div>
           <div className="space-y-2">
-            <Label>Holiday Entitlement (days/year)</Label>
-            <Input value={form.holiday_days ?? ''} onChange={(e) => set('holiday_days', e.target.value)} placeholder="e.g. 28 or Pro rata" />
+            <Label>Holiday Entitlement</Label>
+            <div className="flex gap-2">
+              <Input value={form.holiday_days ?? ''} onChange={(e) => set('holiday_days', e.target.value)} placeholder="e.g. 28 or Basic" />
+              <Select value={form.holiday_unit || 'days'} onValueChange={(v) => set('holiday_unit', v)}>
+                <SelectTrigger className="w-32" aria-label="Holiday entitlement unit"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {HOLIDAY_UNITS.map((u) => <SelectItem key={u.value} value={u.value}>{u.label}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
           <div className="space-y-2">
             <Label>Employer Representative Name</Label>

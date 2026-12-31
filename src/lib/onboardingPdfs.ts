@@ -1,3 +1,4 @@
+import { holidayClause } from '@/lib/contractHoliday';
 import { jsPDF } from 'jspdf';
 import nizaLogo from '@/assets/niza-group-logo.png';
 
@@ -731,7 +732,7 @@ export async function buildCompleteContractPdf({
   const salaryRate = contractData.salary_rate || contractData.salary || contractData.hourly_rate || '………………………';
   const salaryType = contractData.salary_type || 'hourly';
   const placeOfWork = contractData.place_of_work || branchData?.address || employeeData.branches?.address || contractData.work_location || '…………………………………………………….....................';
-  const holidayDays = contractData.holiday_days || '………………………';
+  const holidayWords = holidayClause(contractData.holiday_days, contractData.holiday_unit);
   const contractDateStr = contractData.contract_date || employeeData.join_date || '';
 
   // Page 1 - Header
@@ -808,7 +809,7 @@ export async function buildCompleteContractPdf({
 
   // 6. Holiday
   addSectionTitle('6. Holiday');
-  addText(`6.1. You will be entitled to ${holidayDays} days' paid holiday in each holiday year, which runs from 1st of April to 31st of March, excluding bank and public holidays which you normally work. Your holiday entitlement includes your statutory basic entitlement. If your employment starts or finishes part way through the holiday year, your holiday entitlement during that year shall be calculated on a pro-rata basis rounded up to the nearest whole day.`);
+  addText(`6.1. You will be entitled to ${holidayWords} in each holiday year, which runs from 1st of April to 31st of March, excluding bank and public holidays which you normally work. Your holiday entitlement includes your statutory basic entitlement. If your employment starts or finishes part way through the holiday year, your holiday entitlement during that year shall be calculated on a pro-rata basis rounded up to the nearest whole day.`);
   addText('6.2. You acknowledge that the Employer trades on the usual bank holidays in England and Wales and that you may be scheduled to work in accordance with availability unless on Annual Leave.');
   addText('6.3. You must take all of your entitlement in the holiday year in which it accrues and carrying forward holiday is not permitted.');
   addText('6.4. You must give your Manager not less than 6 weeks\' written notice of your proposed holiday dates. Holidays are to be taken at such time or times as your Manager agrees and your Manager may refuse a request having regard to the reasonable requirements of the business for example, if someone in a similar position to you has already booked your requested holiday dates.');

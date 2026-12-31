@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect } from 'react';
+import { HOLIDAY_UNITS, holidaySummary } from '@/lib/contractHoliday';
 import {
   Dialog,
   DialogContent,
@@ -704,11 +705,21 @@ export default function ContractApprovalDialog({
                 )}
               </div>
               <div className="space-y-2">
-                <Label className="text-muted-foreground">Holiday Entitlement (days/year)</Label>
+                <Label className="text-muted-foreground">Holiday Entitlement</Label>
                 {isEditing ? (
-                  <Input type="text" value={contractContent?.holiday_days ?? ''} onChange={(e) => updateField('holiday_days', e.target.value)} placeholder="e.g. 28 or Pro rata" />
+                  <div className="flex gap-2">
+                    <Input type="text" value={contractContent?.holiday_days ?? ''} onChange={(e) => updateField('holiday_days', e.target.value)} placeholder="e.g. 28 or Basic" />
+                    <select
+                      aria-label="Holiday entitlement unit"
+                      className="border rounded-md px-2 text-sm bg-background"
+                      value={contractContent?.holiday_unit || 'days'}
+                      onChange={(e) => updateField('holiday_unit', e.target.value)}
+                    >
+                      {HOLIDAY_UNITS.map((u) => <option key={u.value} value={u.value}>{u.label}</option>)}
+                    </select>
+                  </div>
                 ) : (
-                  <p className="font-medium">{contractContent?.holiday_days || '28'} days</p>
+                  <p className="font-medium">{holidaySummary(contractContent?.holiday_days, contractContent?.holiday_unit)}</p>
                 )}
               </div>
               <div className="space-y-2 col-span-2">
@@ -1146,9 +1157,9 @@ export default function ContractApprovalDialog({
                       return `${String(dt.getDate()).padStart(2,'0')}/${String(dt.getMonth()+1).padStart(2,'0')}/${dt.getFullYear()}`;
                     })()}</li>
                     <li>Hours per Week: {contractContent?.hours_per_week || '________'}</li>
-                    <li>Salary Rate: £{contractContent?.salary_rate || '________'} per hour</li>
+                    <li>Salary Rate: £{contractContent?.salary_rate || '________'} per {contractContent?.salary_type === 'annual' ? 'annum' : 'hour'}</li>
                     <li>Place of Work: {contractContent?.place_of_work || '________'}</li>
-                    <li>Holiday Entitlement: {contractContent?.holiday_days || '28'} days per year</li>
+                    <li>Holiday Entitlement: {holidaySummary(contractContent?.holiday_days, contractContent?.holiday_unit)}</li>
                   </ul>
                 </div>
 
@@ -1162,7 +1173,7 @@ export default function ContractApprovalDialog({
                 <div><h3 className="font-semibold">3. Hours of work</h3><p>{contractContent?.hours_per_week || '________'} hours per week with standard break entitlements.</p></div>
                 <div><h3 className="font-semibold">4. Salary</h3><p>£{contractContent?.salary_rate || '________'} per {contractContent?.salary_type === 'annual' ? 'annum' : 'hour'}, subject to standard deductions.</p></div>
                 <div><h3 className="font-semibold">5. Place of work and mobility</h3><p>Normal place of work: {contractContent?.place_of_work || '________'}</p></div>
-                <div><h3 className="font-semibold">6. Holiday</h3><p>{contractContent?.holiday_days || '28'} days per year (April-March), standard holiday terms.</p></div>
+                <div><h3 className="font-semibold">6. Holiday</h3><p>{holidaySummary(contractContent?.holiday_days, contractContent?.holiday_unit)} (April-March), standard holiday terms.</p></div>
                 <div><h3 className="font-semibold">7-19.</h3><p>Standard clauses covering sickness, disciplinary, grievance, pension, termination, data protection, policies, and entire agreement.</p></div>
 
                 {/* Signatures section - matching reference PDF layout */}

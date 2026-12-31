@@ -12,6 +12,7 @@ export const CONTRACT_FIELD_LABELS: Record<string, string> = {
   salary_type: 'Pay basis',
   place_of_work: 'Place of work',
   holiday_days: 'Holiday entitlement',
+  holiday_unit: 'Holiday entitlement unit',
   registered_number: 'Registered number',
   registered_office: 'Registered office',
   vat_number: 'VAT number',
